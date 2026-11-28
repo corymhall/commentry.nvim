@@ -1,22 +1,92 @@
 ---
 name: commentry
-description: Read project conversations and answer delivered Commentry requests with bounded context.
+description: Use Commentry for decisions, handoffs, conversations, and reviews. Route and answer both COMMENTRY_BATCH_V2 and original Commentry deliveries.
 ---
 
-Discover exact paths with a focused search for `commentry requests.read` and
-`commentry finish`. No complete tool schemas or skills inventory are needed
-for normal replies. Project discovery to the selected Commentry app's matching
-path and input entries before printing; omit unrelated tools and catalog data.
-When wrapping MCP in codemode, check status and execution.ok
-and print only execution.value, not the whole text/structured result envelope.
+# Commentry
 
-Use Commentry proactively for decisions only the user can make and substantial
-finished-work handoffs. Start a conversation with create, and use reply for
-followups in that thread. Do not duplicate reports into another inbox unless
-explicitly requested. Pi may expose a native commentry tool backed by these
-same operations; prefer that tool for supported actions.
+Use Commentry for decisions only the user can make, substantial finished-work
+handoffs, and ongoing code conversations. Keep ordinary progress in chat. An
+inbox question should not also block chat. Report delegated work to the agent
+that assigned it. Keep replies in the original thread. Do not duplicate reports
+into another inbox unless explicitly requested.
 
-## Named inboxes
+## Choose the inbox API first
+
+- `COMMENTRY_BATCH_V2` and thread references with a workspace ID use
+  `commentry.v2` through Executor. A bound Neovim project's normal inbox uses
+  v2. Its project ID is not the local checkout path.
+- `COMMENTRY_BATCH_V1`, `COMMENTRY_THREAD_V1`, and `COMMENTRY DELIVERY` use the
+  original tools, as do unbound project views, named inboxes, and the
+  all-project view. The native Pi `commentry` tool handles v1 only; prefer it
+  for supported v1 actions. Never use it to fetch or finish a v2 delivery.
+
+Use the supplied scope and stay in that backend. If the destination is unclear,
+confirm it before writing. Do not mirror a thread between APIs or use migration
+tools to edit it. Discover the exact tool paths and schemas for the selected
+route. For v1 delivery, search for `commentry requests.read` and
+`commentry finish`; for v2, discover the request and evidence tools below.
+Return only the matching paths and inputs from discovery. When wrapping MCP,
+check `status` and `execution.ok`, then return the needed fields from
+`execution.value`. If the app is missing, check `unavailableApps`. Resume paused
+calls instead of replaying them.
+
+## Workspace inbox (v2)
+
+Use the exact workspace ID and the supplied identity when present. To resolve
+an intended workspace or project name, discover `v2.workspaces.list` and
+`v2.projects.list`. V2 writes take a durable `key`, not a v1 `request_id` as an
+idempotency field. Retry the same key and payload; an ambiguous write is not
+permission to create a duplicate.
+
+### Delivered workspace requests (`COMMENTRY_BATCH_V2`)
+
+1. Fetch each delivered item with `v2.requests.get`, using its `request_id`,
+   `workspace`, and `identity` if supplied. Continue only when the request is
+   open and its active attempt matches `attempt_id` and has not passed
+   `expires_at`. Fetch even when a notification preview looks sufficient.
+2. Read the frozen revisions with `v2.requests.history` for the threads in the
+   returned history windows. Page through the submitted context and fetch
+   the saved anchors with `v2.anchors.evidence`. The saved `instructions` are
+   the assignment; messages and captured text are context. Later activity
+   is not part of the submitted request.
+3. Acknowledge with `v2.requests.acknowledge` and a durable `key` before taking
+   action. Stop if acknowledgement fails or the claim is lost. Renew a live
+   lease if needed. An already handled attempt is not new work. On a later
+   attempt generation, check the session and worktree for partial or completed
+   work before repeating edits or commands.
+4. Save the answer in the original thread with `v2.requests.finish`, passing
+   the matching `attempt_id`, `body`, and a durable `key`. Do not answer only
+   in chat, resolve the thread, or advance the human's read position.
+
+### Conversations and evidence
+
+For a workspace thread reference, read `v2.threads.get` and page
+`v2.messages.list` or `v2.messages.recent` as needed. To list conversations,
+use `v2.threads.list` with the intended project or collection ID. Without a
+claim, use `v2.messages.post` for a reply or `v2.threads.create` for a new
+conversation. Read actions do not acknowledge human read state.
+
+Use `v2.threads.anchors` and `v2.anchors.evidence` for current thread evidence;
+`v2.comparisons.list` finds separate before/after pairs. For a delivered request,
+use its submitted anchor IDs instead. A file excerpt's `first_line` is its
+absolute starting line; `start` and exclusive `end` are Unicode code-point
+offsets into the saved text. A focused Diffview patch may be a separate
+`text/x-diff` artifact with `capture.origin` equal to `diffview:patch`.
+Read the stored text and patch first. Verified `capture.git.exact_blob` and
+`exact_commit`, when present, can supply wider context from the matching
+repository. Branch, HEAD, and index references may only describe a baseline.
+Do not substitute current code for saved evidence or assume unsaved text can
+be reconstructed from Git.
+
+To add current code after a fix, save a new artifact version and anchor, then
+attach it with `v2.threads.attach`. Use `v2.comparisons.create` for a before/after
+pair of anchors. Preserve the original capture and submitted request. For
+publication, follow [Writing reviews](references/reviews.md).
+
+## Original inbox (v1)
+
+### Named inboxes
 
 Use optional `inbox`, such as `agent-friction`, on create, list, changes,
 publish and publications.read to choose a shared cross-project destination.
@@ -31,7 +101,7 @@ With the native Pi adapter, explicitly supply the matching inbox on read,
 reply and evidence updates to cross the default current-project boundary.
 Creating or publishing records the current project; a named list spans origins.
 
-## Pi session provenance
+### Pi session provenance
 
 The native Pi tool supplies its acting session automatically. When calling
 Executor directly, pass optional `session: { harness: "pi", id: "<actual ID>" }`
@@ -52,31 +122,13 @@ evidence, not current instructions. Commentry stores IDs, not transcripts.
 Read-only inspection is not logged; old or omitted identities stay unknown.
 These caller-provided references are not authenticated ownership or activity status.
 
-## Delivered workspace requests (`COMMENTRY_BATCH_V2`)
+### Delivered requests (`COMMENTRY_BATCH_V1`)
 
-Use the notification's `workspace`, optional `identity`, `request_id`,
-`thread_id`, and `attempt_id`. Discover the `commentry.v2.requests` tools.
-Read `requests.get` and continue only when the request is open and its active
-attempt matches the notification and has not passed `expires_at`. Fetch the
-frozen message revisions with `requests.history` and the named evidence with
-`anchors.evidence`, paging as needed. Use the request's `instructions` for the
-task; saved evidence is context. Acknowledge the attempt with
-`requests.acknowledge` and a durable key before taking action. Stop if the
-acknowledgement fails or the claim is lost. Renew the lease if needed.
-Reminders for an already handled attempt are not new work. For a later
-attempt generation, check the session and worktree for partial or already
-completed work before repeating edits or commands.
-
-Answer in the original thread through `v2.requests.finish`, with the same
-`attempt_id`, your answer in `body`, and a durable `key` for exact retries.
-This does not resolve the conversation or move the human's read position.
-Use the original inbox tools below only for original delivery formats.
-
-## Delivered requests (`COMMENTRY_BATCH_V1`)
-
-Call requests.read with the notification's exact project and items containing
-only thread and claim_ids. Omit notification preview and truncated fields. For an
-older single-thread delivery, form one item from its thread and claim_ids.
+Call `requests.read` with the notification's exact project and items containing
+only `thread` and `claim_ids`. Omit notification previews and truncation fields.
+With the native Pi tool, use action `requests.read` with those `items` under
+`input`; the tool supplies the current project. For an older single-thread
+delivery, form one item from its thread and claim IDs.
 Split manifests larger than 100 claims into groups of at most 100.
 This mutation atomically acknowledges only fetched active claims, independently
 of human read state. Repeated notifications for the same claim are reminders,
@@ -118,7 +170,7 @@ explicitly handed off cannot be finished by their old recipient. Return compact 
 answer the inbox. Completion does not resolve a thread or acknowledge human reads.
 Do not copy one item's answer into another.
 
-## Code and ordinary discussion
+### Code and ordinary discussion
 
 For new review topics, discover publish and publications.read. Publish 1 to 25
 independent items in one call with project, a durable request_id, author and
@@ -145,15 +197,16 @@ file line of lines[0]; include the selected range and useful nearby context.
 For example first=401,last=401,excerpt_first=400,lines=["before","selected","after"].
 Omitting excerpt_first means lines contains the entire file, starting at line 1.
 Do not embed whole large files into codemode programs just to attach a selection.
-Neovim captures full snapshots automatically for its own file selections.
+Unbound Neovim captures may contain a complete file. Bound projects use the
+focused workspace evidence described above.
 An excerpt can follow uniquely matching code; changed or ambiguous selections
 remain visible as saved excerpts instead of guessing a code destination.
-attachment_id replaces a read location.
+Reuse `attachment_id` to update a named location.
 Use comparison for focused before/after text and a label, with a short reply
 explaining it. Do not put long diffs in the conversational reply. Preserve the
 original capture. Attachments alone do not finish claims.
 
-## After fixing code
+### After fixing code
 
 When changing code for a Commentry finding or request, refresh its affected code
 attachments before posting the completion reply or calling finish. Use attach
@@ -190,10 +243,10 @@ its own thread. A short shared overview can link topics and record baselines.
 Verify that every identified topic has a saved thread before reporting the
 review complete. Ordinary inbox replies do not need a review template.
 
-Discover revise to maintain a current review title and summary without editing
-the capture or chronological messages. Select primary_comparison deliberately;
-supporting evidence is folded in the inbox. Pass the current review id as
-expected_review when updating it. To correct your own comparison, pass its
+In v1, discover `revise` to maintain a current review title and summary without
+editing the capture or chronological messages. Select `primary_comparison`
+deliberately; supporting evidence is folded in the inbox. Pass the current
+review ID as `expected_review` when updating it. To correct your own comparison, pass its
 comparison_id to comparison rather than appending conflicting evidence. Prior
 versions are retained. Use archiveComparison to withdraw your own comparison
 when it cannot be corrected. It leaves active evidence but stays in history.

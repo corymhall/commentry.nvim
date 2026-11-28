@@ -21,18 +21,26 @@ with one diff does not replace them. For stacked branches, distinguish the
 branch's own changes from differences inherited from its parent. Do not publish
 inherited differences as newly introduced review topics.
 
-Publish new topics together using publish with a durable request_id and a
-unique key for each topic. Include the summary, source, comparisons and primary
-choice in that call. Keep the manifest unchanged for recovery after a lost
-response. Existing topics still use reply, finish, attach or revise as appropriate.
+## Publish and verify
 
-Before reporting completion, match the identified topic keys and intended
-evidence to the complete publication receipt. A successful receipt confirms
-the atomic save; do not read back full threads just to repeat that check.
-After a lost response, recover the receipt with publications.read. If inspecting
-existing state for another reason, project only the relevant fields.
-If a topic could not be saved, report that gap instead of calling the whole
-review complete.
+Choose the inbox API before publishing. Discover the exact inputs for that API.
+
+- **Original inbox (v1):** Use `publish` with a durable `request_id` and a
+  unique `key` per topic. Include each summary, source, comparisons, and
+  primary choice in the call. Recover a lost receipt with `publications.read`
+  or retry the exact original payload.
+- **Workspace inbox (v2):** Use `v2.threads.publish` with a durable `key` and
+  a unique `item_key` per topic. Include the first message and the immutable
+  evidence anchors prepared for each thread. Retry the exact saved payload
+  with the same key after a lost response. If a topic needs a separate
+  before/after comparison, save it with `v2.comparisons.create` after publication;
+  that comparison is not part of the publication transaction.
+
+Before reporting completion, match each intended topic key to the publication
+receipt and verify any separate evidence writes. Do not read back full threads
+just to repeat a successful receipt check. If inspecting existing state for
+another reason, project only the relevant fields. Report any topic or evidence
+that could not be saved.
 
 ## Explain the topic
 
@@ -73,17 +81,20 @@ the reviewer to approve an implementation they cannot inspect. Do not create
 constructed diffs simply to fill an attachment slot. A plain explanation may
 be enough for an open question.
 
-Use comparison for before/after text and attach for a navigable implementation
-location. Tests can be supporting evidence, but do not substitute a test location
+Use a comparison for before/after text and attach evidence for a navigable
+implementation location. In v2, use immutable artifact or message anchors.
+Tests can be supporting evidence, but do not substitute a test location
 for the implementation being reviewed. Add extra comparisons only when they
 answer a distinct verification question. Avoid copying commit IDs, worktree
 paths, validation logs and an entire review report into every message.
 Name a related finding by its readable title before its thread ID. Do not make
 the reader interpret a bare ID to understand the relationship.
 
-For new topics, publish selects primary_comparison using its item-local key.
-For existing topics, use the discovered revise tool to set the current review title and summary and
-select primary_comparison after saving the chosen comparison. Read the current
+### Original inbox review revisions (v1)
+
+For v1 topics, `publish` selects `primary_comparison` using its item-local key.
+For existing topics, use `revise` to set the current review title and summary
+and select the primary comparison after saving it. Read the current
 review id and pass expected_review when revising an existing summary. The
 current summary is shown before discussion, while the original capture and
 conversation remain available. Do not copy the same summary into a reply too.

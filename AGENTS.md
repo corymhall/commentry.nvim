@@ -91,6 +91,7 @@ Run commands from repo root.
 - Keep changes deterministic and offline-safe for CI/headless runs.
 - Pi transport is local-only. Never fall back to terminal paste after a native submission error.
 - Skills and startup guidance use Commentry by default. Plannotator remains explicit opt-in.
+- Keep inbox workflow instructions in the Executor app skill. The local skill only points to it.
 - Keep local transport, Neovim rendering and credentials out of the Executor app.
 - Keep README/docs claims aligned with actual behavior.
 - Preserve ASCII unless a file already requires Unicode.
