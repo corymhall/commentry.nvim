@@ -130,7 +130,7 @@ type Thread struct {
 	ManualUnread      bool         `json:"manual_unread"`
 }
 
-// Request is the shared CLI and Neovim JSON protocol.
+// Request is the original inbox API payload.
 type Request struct {
 	Inbox   string   `json:"inbox,omitempty"`
 	Session *Session `json:"session,omitempty"`
@@ -144,7 +144,6 @@ type Request struct {
 	PrimaryComparison *string       `json:"primary_comparison,omitempty"`
 	ExpectedReview    string        `json:"expected_review,omitempty"`
 	Action            string        `json:"action"`
-	DeferDelivery     bool          `json:"defer_delivery,omitempty"`
 	AttachmentID      string        `json:"attachment_id,omitempty"`
 	Mode              string        `json:"mode,omitempty"`
 	ClaimIDs          []string      `json:"claim_ids,omitempty"`

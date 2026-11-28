@@ -19,16 +19,15 @@ workflow. Use the existing app ID on updates. A Git commit or saved source alone
 does not activate a deployment. Do not upload node_modules, credentials, test
 fixtures or lockfiles. The canonical source lives in this repository.
 
-Connect a machine with `commentry executor login --url ORIGIN --organization ORG
---app APP_ID`. The browser device flow requests `executor offline_access` for
-that origin's API. Private session files live in the selected Commentry directory.
-Pending sign-ins resume after interruption; refresh-token rotation is serialized
-across CLI processes. Configured remote failures never write to legacy SQLite.
+Connect a machine with the official `executor login --host ORIGIN`.
+Use `executor search --namespace commentry` to discover tool paths.
+Neovim, Pi and the local runtime adapter share the selected Executor host and
+sign-in. Use the packaged `commentry` skill for the agent workflow.
 
-Use the packaged `commentry` skill for the agent workflow. Native tools have
-explicit input and output schemas. `rpc` preserves the CLI protocol; its queue
-operation persists a snapshot but never reaches local Rex. `finish` completes
-only supplied active claims and preserves the conversation's resolution state.
+Named tools have explicit input and output schemas. The original inbox RPC
+tool handles editor actions such as editing pending comments and saving queue
+requests. A runtime host invokes local delivery after a queue request is saved.
+`finish` completes the supplied claims and preserves thread resolution.
 
 Named cross-project inboxes use optional `inbox` on create, list, changes and
 publish, and on publication receipt lookups. `project` remains the originating
@@ -45,11 +44,10 @@ reloading the native Pi extension to enable automatic attribution. Direct
 Executor callers must supply their actual session explicitly. Read-only tools
 do not record visits. Existing untagged history stays unknown.
 
-For cutover, keep clients idle, export and back up the old database, import the
-snapshot, verify it, then select the remote backend. Imports preserve IDs,
-timestamps and original captures. A conflicting existing thread aborts its
-entire batch. The legacy Go store remains available for explicit export and
-offline tests, and does not share writes with a configured Executor inbox.
+To import a previously exported inbox, call
+`executor call tools.commentry.migration.import --input-file inbox-backup.json`.
+Imports preserve IDs, timestamps and original captures. A conflicting thread
+aborts the batch. Local SQLite is used for isolated tests.
 
 ## Conversation API v2
 

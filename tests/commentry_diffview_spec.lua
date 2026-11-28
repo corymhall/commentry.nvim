@@ -139,7 +139,7 @@ describe("Diffview inbox capture", function()
     assert.are.same(1, occurrences)
     -- Sending freezes the pending comment before replies can be added.
     assert.is_true(first.pending)
-    assert(Store.enqueue(first.id, nil, { defer_delivery = true }))
+    assert(Store.enqueue(first.id))
     -- Resolution and replies operate on these exact inbox threads.
     assert(Store.update(first.id, { kind = "reply", author = "Agent", body = "The replacement handles retries." }))
     Diffview.refresh()

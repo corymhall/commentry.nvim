@@ -1,172 +1,108 @@
-// Package executor connects the local Commentry client to its Executor app.
+// Package executor lets local runtime commands call the Commentry MCP tools.
 package executor
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
-	"net/http"
-	"net/url"
-	"os"
-	"path/filepath"
+	"os/exec"
 	"strings"
 	"time"
 )
 
-// Config identifies the hosted app. Tokens are kept in a separate private file.
-type Config struct {
-	URL          string `json:"url"`
-	Organization string `json:"organization"`
-	App          string `json:"app"`
-}
-
-// Client invokes authenticated app operations without replaying failed calls.
+// Client uses the host and sign-in selected by the official Executor CLI.
 type Client struct {
-	Config    Config
 	Directory string
 }
 
-// Open reads an explicitly configured Executor destination. A missing config
-// returns [os.ErrNotExist] so the caller can support a legacy local export.
-func Open(directory string) (*Client, error) {
-	// #nosec G304 -- The caller selects the Commentry configuration directory.
-	data, err := os.ReadFile(filepath.Join(directory, "executor.json"))
-	if err != nil {
-		return nil, err
-	}
-	var config Config
-	if err = json.Unmarshal(data, &config); err != nil {
-		return nil, fmt.Errorf("read Executor configuration: %w", err)
-	}
-	if err = config.validate(); err != nil {
-		return nil, err
-	}
-	return &Client{Config: config, Directory: directory}, nil
-}
+// App is the deployed app slug used in Executor tool paths.
+const App = "commentry"
 
-func (c Config) validate() error {
-	u, err := url.Parse(c.URL)
-	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || strings.Trim(u.Path, "/") != "" {
-		return fmt.Errorf("executor URL must be an origin")
-	}
-	loopback := u.Hostname() == "127.0.0.1" || u.Hostname() == "localhost" || u.Hostname() == "::1"
-	if u.Scheme != "https" && (u.Scheme != "http" || !loopback) {
-		return fmt.Errorf("executor requires HTTPS, except for loopback tests")
-	}
-	if c.Organization == "" || c.App == "" {
-		return fmt.Errorf("executor organization and app are required")
-	}
-	return nil
-}
-
-// SaveConfig atomically selects the remote app after authentication passes.
-func SaveConfig(directory string, config Config) error {
-	if err := config.validate(); err != nil {
-		return err
-	}
-	return writeJSON(directory, "executor.json", config)
-}
-
-func writeJSON(directory, name string, value any) error {
-	if err := os.MkdirAll(directory, 0o700); err != nil {
-		return err
-	}
-	data, err := json.MarshalIndent(value, "", "  ")
-	if err != nil {
-		return err
-	}
-	file, err := os.CreateTemp(directory, ".executor-*")
-	if err != nil {
-		return err
-	}
-	filename := file.Name()
-	defer func() { _ = os.Remove(filename) }()
-	if err = file.Chmod(0o600); err == nil {
-		_, err = file.Write(data)
-	}
-	closeErr := file.Close()
-	if err != nil {
-		return err
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	return os.Rename(filename, filepath.Join(directory, name))
-}
-
-// Call executes one app tool. Failed mutations are never replayed.
+// Call invokes a tool once and surfaces failed or paused executions.
 func (c *Client) Call(ctx context.Context, tool string, input, result any) error {
-	token, err := c.accessToken(ctx)
+	data, err := json.Marshal(input)
 	if err != nil {
 		return err
 	}
-	body, err := json.Marshal(map[string]any{"tool": tool, "input": input})
-	if err != nil {
-		return err
+	path := "tools." + App + "." + tool
+	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
+	defer cancel()
+	// #nosec G204 -- No shell is used. Tool paths come from this package's callers.
+	command := exec.CommandContext(ctx, "executor", "call", path, "--input-file", "-")
+	command.Stdin = bytes.NewReader(data)
+	if c.Directory != "" {
+		command.Env = append(command.Environ(), "COMMENTRY_INBOX_DIR="+c.Directory)
 	}
-	endpoint := strings.TrimRight(c.Config.URL, "/") + "/api/organizations/" + url.PathEscape(c.Config.Organization) + "/apps/" + url.PathEscape(c.Config.App) + "/tools/call"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
-	if err != nil {
-		return err
+	var stderr bytes.Buffer
+	command.Stderr = &stderr
+	raw, commandErr := command.Output()
+	if ctx.Err() != nil {
+		return fmt.Errorf("inspect the inbox before retrying an interrupted Executor write: %w", ctx.Err())
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Content-Type", "application/json")
-	client := http.Client{Timeout: 30 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
-	response, err := client.Do(req)
-	if err != nil {
-		return fmt.Errorf("executor call failed; inspect before retrying a write: %w", err)
+	var response callResponse
+	if err = json.Unmarshal(raw, &response); err != nil {
+		if message := strings.TrimSpace(stderr.String()); message != "" {
+			return fmt.Errorf("call to Executor %s: %s", tool, message)
+		}
+		if commandErr != nil {
+			return fmt.Errorf("run executor (install the official CLI and put it on PATH): %w", commandErr)
+		}
+		return fmt.Errorf("inspect the inbox before retrying a write after an invalid Executor response: %w", err)
 	}
-	return toolResponse(response, tool, result)
+	return response.decode(path, commandErr, result)
 }
 
-func toolResponse(response *http.Response, tool string, result any) error {
-	defer func() { _ = response.Body.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(response.Body, 16*1024*1024+1))
-	if err != nil {
-		return fmt.Errorf("executor response interrupted; inspect before retrying: %w", err)
+type callResponse struct {
+	Status    string          `json:"status"`
+	RequestID string          `json:"requestId"`
+	Error     json.RawMessage `json:"error"`
+	Execution struct {
+		OK    bool            `json:"ok"`
+		Error json.RawMessage `json:"error"`
+		Value struct {
+			Path  string          `json:"path"`
+			OK    bool            `json:"ok"`
+			Error json.RawMessage `json:"error"`
+			Value json.RawMessage `json:"value"`
+		} `json:"value"`
+	} `json:"execution"`
+}
+
+func (r callResponse) decode(path string, commandErr error, result any) error {
+	if r.Status == "approval-required" || r.Status == "input-required" {
+		return fmt.Errorf("continue the Executor %s request (%s) with executor resume", r.Status, r.RequestID)
 	}
-	if len(raw) > 16*1024*1024 {
-		return fmt.Errorf("executor response exceeds 16 MiB")
+	outcome := r.Execution.Value
+	for _, failure := range []json.RawMessage{r.Error, r.Execution.Error, outcome.Error} {
+		if len(failure) != 0 && string(failure) != "null" {
+			return fmt.Errorf("call to Executor %s: %s", path, errorMessage(failure))
+		}
 	}
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		if response.StatusCode == http.StatusUnauthorized {
-			return fmt.Errorf("executor sign-in expired; run commentry executor login")
-		}
-		var failure struct {
-			Message string `json:"message"`
-			Error   struct {
-				Message string `json:"message"`
-			} `json:"error"`
-		}
-		_ = json.Unmarshal(raw, &failure)
-		message := failure.Message
-		if message == "" {
-			message = failure.Error.Message
-		}
-		if message == "" {
-			message = http.StatusText(response.StatusCode)
-		}
-		return fmt.Errorf("executor %s failed with status %d: %s", tool, response.StatusCode, message)
+	if commandErr != nil {
+		return fmt.Errorf("inspect the inbox before retrying a write after %s exited unexpectedly: %w", path, commandErr)
 	}
-	if result == nil {
-		return nil
+	if r.Status != "completed" || !r.Execution.OK || !outcome.OK || outcome.Path != path {
+		return fmt.Errorf("no successful result for %s (status %q). Inspect the inbox before retrying a write", path, r.Status)
 	}
-	if err = json.Unmarshal(raw, result); err != nil {
-		return fmt.Errorf("invalid Executor response; inspect before retrying a write: %w", err)
+	if result != nil {
+		if err := json.Unmarshal(outcome.Value, result); err != nil {
+			return fmt.Errorf("inspect the inbox before retrying a write after an invalid %s result: %w", path, err)
+		}
 	}
 	return nil
 }
 
-func decodeResponse(response *http.Response, result any) error {
-	defer func() { _ = response.Body.Close() }()
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return fmt.Errorf("executor authorization returned HTTP %d", response.StatusCode)
+func errorMessage(raw json.RawMessage) string {
+	var value struct {
+		Message string `json:"message"`
 	}
-	return json.NewDecoder(io.LimitReader(response.Body, 1024*1024)).Decode(result)
+	if json.Unmarshal(raw, &value) == nil && value.Message != "" {
+		return value.Message
+	}
+	var message string
+	if json.Unmarshal(raw, &message) == nil {
+		return message
+	}
+	return string(raw)
 }
-
-// IsUnconfigured distinguishes a legacy store from an unusable configuration.
-func IsUnconfigured(err error) bool { return errors.Is(err, os.ErrNotExist) }

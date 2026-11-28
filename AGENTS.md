@@ -23,12 +23,12 @@ This file defines the operating contract for humans and AI agents working in thi
 - `scripts/docs`: docs runner wrapper.
 - `main.go`: standalone Go CLI entrypoint.
 - `cmd/`: Cobra command factories. Keep inbox logic independent of Cobra.
-- `inbox/`: Go inbox protocol/client and legacy SQLite export backend.
-- `executor/`: Authenticated Executor API client and browser device login.
+- `inbox/`: Go inbox client and isolated legacy SQLite test store.
+- `executor/`: Local Go adapter to the official Executor CLI.
 - `integrations/executor/`: TypeScript app, SQL migrations, and agent skill.
 - `integrations/pi/`: Native Pi extension and private local receiver.
-- `pibridge/`: Go native transport and authenticated thin-tool adapter.
-- `lua/commentry/inbox/store.lua`: Neovim adapter to the Go JSON interface.
+- `pibridge/`: Go native transport to the local Pi process.
+- `lua/commentry/inbox/store.lua`: Neovim adapter to Executor and local runtime commands.
 - `.golangci.yml`: Go lint, modernization, and formatter configuration.
 - `hk.pkl`: Go checks and optional git hooks, adapted from Evaler.
 - `.agents/skills/cobra-viper/`: Go CLI architecture guidance, shared with Claude via symlink.
@@ -60,7 +60,7 @@ Run commands from repo root.
 - Read `.agents/skills/cobra-viper/SKILL.md` when implementing commands.
 - Build commands with factories and pass command contexts into domain code.
 - Add Viper when configuration requires it. Commands currently use Cobra flags and environment variables.
-- Executor owns the configured inbox database. Each mutation and change record must share a transaction. `modernc.org/sqlite` remains for legacy export and offline tests.
+- Executor owns the inbox database. Each mutation and change record must share a transaction. `modernc.org/sqlite` serves isolated offline tests.
 - The Executor app uses its pinned `apps` version and synchronous `ctx.sql.transaction`. Keep local Git and Rex operations in the client.
 - Run `mise run setup_executor` before formatting or linting on a fresh checkout. Node tests use isolated SQLite and never need the network.
 - Keep original captures immutable, incoming versions distinct from read acknowledgements, and queue claims atomic.
@@ -82,6 +82,7 @@ Run commands from repo root.
 
 ## Key Invariants
 
+- Follow the [Executor and client ownership rules](docs/backend-architecture.md) when changing the app, CLI, or runtime adapters.
 - All conversations, including Diffview captures, use the inbox backend. Do not reintroduce a separate draft store or branch-scoped comment identity.
 - Captures retain the displayed text and Git provenance. Diffview scratch-buffer names are not filesystem paths.
 - `:Commentry` must remain the single user-facing command entrypoint.

@@ -122,7 +122,7 @@ local ok, err = xpcall(function()
         assert(store.update(question, {kind = "revise", title = "Timeouts fail without an explanation", author = "Codex", body = "When retries reach the deadline, callers receive nil with no reason. They cannot distinguish a timeout from another failure.\n\nThe local fix returns a timeout error. Please review the visible result beside this thread. Implementation and test evidence are folded below it.", primary_comparison = example.id}))
         assert(store.update(question, {kind = "reply", author = "You", body = "Will callers still receive partial results?"}))
         vim.api.nvim_buf_set_lines(buf, 0, 0, false, {"-- Requests share one deadline across all attempts."})
-        assert(store.enqueue(question, nil, {defer_delivery = true}))
+        assert(store.enqueue(question))
         _G.commentry_capture_claim = assert(store.claim(capture.project, "Agent"))
         _G.commentry_capture_question = question
         _G.commentry_capture_view = require("commentry.inbox").open(nil, {thread = question})

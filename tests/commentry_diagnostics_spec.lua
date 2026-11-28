@@ -48,8 +48,8 @@ describe("commentry.diagnostics", function()
 
     assert.is_truthy(text:find("commentry.nvim diagnostics", 1, true))
     assert.is_truthy(text:find("log.level=info", 1, true))
-    assert.is_truthy(text:find("inbox.connection=", 1, true))
-    assert.is_truthy(text:find("inbox.executable=", 1, true))
+    assert.is_truthy(text:find("inbox.executor=", 1, true))
+    assert.is_truthy(text:find("runtime.commentry=", 1, true))
     assert.is_truthy(text:find("diffview.attached=true", 1, true))
   end)
 

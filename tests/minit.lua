@@ -1,5 +1,7 @@
 #!/usr/bin/env -S nvim -l
 
+assert(vim.env.COMMENTRY_TEST_EXECUTOR == "1", "Run mise run test_lua to use the isolated Executor fixture")
+
 vim.env.LAZY_STDPATH = ".tests"
 vim.env.LAZY_PATH = vim.fs.normalize("~/projects/lazy.nvim")
 

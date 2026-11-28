@@ -175,49 +175,32 @@ picker for overlapping threads. It is installed only if that key is free.
 `<Plug>(CommentryThread)` is also available for your own mapping.
 Inbox refresh loads new attachments and replies.
 
-The CLI equivalent is `commentry attach t-THREAD --label Implementation
---source-file capture.json --author codex`. The source JSON uses the file capture
-shape, with a project-relative path, one-based first/last lines, the entire
-file's lines, and optional filetype, modified and Git metadata.
-
 ### Executor backend
 
-The Commentry Executor app owns inbox conversations, captures, comparisons,
-read state, request claims and agent selections in its SQLite database. Agents
-use the same operations through Executor codemode. The local Go CLI handles
-capture, Git context, native Pi delivery and Rex terminal delivery, and forwards inbox operations
-to the configured app. Executor never starts or controls local terminals.
+The Commentry Executor app owns inbox conversations, evidence, read state,
+request claims and agent selections in its SQLite database. Neovim, Pi and
+the local runtime adapter invoke the same MCP tools through the official
+Executor CLI. The [architecture invariants](docs/backend-architecture.md)
+define the boundary for these and future clients.
 
-Deploy the app source in `integrations/executor` to your Executor instance,
-then sign this machine in:
-
-```sh
-commentry executor login --url https://YOUR_EXECUTOR \
-  --organization ORGANIZATION --app APP_ID
-commentry executor status
-```
-
-Login prints a browser link and code. Approve it in Executor. Credentials stay
-in the local private session file and refresh automatically. No credentials are
-included in agent prompts. The session grants Executor API account access.
-Neovim keeps using the CLI and needs no separate account configuration.
-
-For an existing local inbox, export it before login, keep a backup, then import
-that snapshot after connecting:
+Deploy the app in `integrations/executor` with the slug `commentry`.
+[Install the official Executor CLI](https://executor.sh/docs/run/cli/from-a-shell),
+add it to PATH and sign in to the app's host:
 
 ```sh
-commentry executor export > inbox-backup.json
-# Run executor login, then:
-commentry executor import --file inbox-backup.json
+executor login --host https://YOUR_EXECUTOR
+executor search --namespace commentry
 ```
 
-Import preserves thread/message IDs, timestamps, original captures, read state,
-resolution state and requests. A conflicting existing thread aborts the batch.
-Keep other inbox clients idle during export and cutover. Existing local SQLite
-files stay untouched. An unconfigured directory uses the legacy local backend
-for migration and offline tests; once configured, unavailable Executor calls
-fail visibly and never fall back to local writes. Offline capture is deferred.
-`--directory` selects the local connection/configuration directory.
+Approve the browser link and code printed by login. Executor manages the
+credentials and uses the most recently signed-in host by default. Set
+`EXECUTOR_HOST` in the client environment to select a specific host when you
+use more than one. Neovim, Pi and subprocesses inherit that selection.
+
+To import an existing legacy JSON export, call
+`executor call tools.commentry.migration.import --input-file inbox-backup.json`.
+The import preserves IDs, history and captures and aborts on conflicts.
+Running clients report errors when Executor is unavailable.
 
 In codemode, discover tools in the installed app namespace, normally
 `commentry`. Use `publish`, `publications.read`, `list`, `read`, `create`, `reply`, `finish`, `attach`, `comparison`,
@@ -256,11 +239,10 @@ e-REQUEST`, adding `--handoff` only for an intentional change of agent.
 A reminder is not a guarantee against an agent independently repeating effects.
 
 Context reads include bounded recent history, available sections, and the
-current and submitted last message IDs, separate from the frozen submission. Large context
-still requires continuation. Legacy local clients acknowledge with
-`commentry acknowledge t-THREAD --claim-id claim-ID`.
+current and submitted last message IDs, separate from the frozen submission.
+Use `requests.context` to continue through larger sections.
 
-Use a durable `request_id` on `reply` and `finish`, or CLI `--request-id`.
+Use a durable `request_id` on `reply` and `finish`.
 Exact retries return the original receipt without another message; changed
 content at the same ID is rejected. Finish saves the answer and completes the
 specified claims atomically, without resolving the thread. Answer in the original
@@ -274,7 +256,7 @@ messages. List previews leave unread state intact. `Enter`, or moving into the
 conversation panel, marks the displayed activity read. Agent comparisons appear
 automatically as labeled sections in the source pane.
 A newer concurrent reply
-stays unread. `u` explicitly toggles read/unread. Agent CLI reads never consume
+stays unread. `u` explicitly toggles read/unread. Executor reads never consume
 the human reader's unread state.
 
 The default filter is **open**, excluding resolved threads in both project and
@@ -322,8 +304,8 @@ pi install /absolute/path/to/commentry.nvim/integrations/pi
 
 Install the shared `skills/commentry` skill in your agent's skill directory if
 it is not already discoverable. Restart Pi or use `/reload`. The extension
-activates its `commentry` tool only in interactive or RPC sessions with a
-configured Executor connection. Authentication stays in the Go client.
+activates its `commentry` tool in interactive or RPC sessions when the official
+Executor CLI can reach the app.
 
 In Rex, the extension owns a private Unix socket for its foreground process.
 The CLI verifies the target, Pi session, project and inbox directory before
@@ -445,9 +427,9 @@ dofile("/path/to/agents.lua").setup({
 ```
 
 Commentry retains immutable request snapshots, thread IDs and claim IDs for
-reply attribution. Delivered requests include instructions for `commentry finish`
-or JSON RPC. This saves the answer and completes the specific claim atomically.
-Pending means locally waiting for delivery. Sent means submitted to the harness.
+reply attribution. Delivered requests contain the IDs for Executor's
+`requests.read` and `finish` tools. Finishing saves the answer and completes
+the specific claim atomically. Pending means saved in Executor and waiting for delivery. Sent means submitted to the harness.
 Terminal writes and status changes do not automatically complete a request.
 Completion does not resolve a conversation. Agents can attach focused comparisons
 while preserving the original capture.
@@ -468,11 +450,12 @@ commentry agent --project . list
 commentry agent --project . attach 'TARGET_ID_FROM_LIST'
 commentry agent --project . status
 commentry agent --project . dispatch
+commentry agent --project . dispatch --thread t-THREAD --queue-id e-REQUEST
 commentry agent --project . steer t-THREAD
-commentry agent --project . detach
-commentry retry t-THREAD --queue-id e-REQUEST
-commentry finish t-THREAD --claim-id claim-ID --author codex --body 'Reply'
 ```
+
+Use the targeted dispatch command for a request already saved through Executor.
+It submits that request through the project's selected local agent.
 
 Agent payloads retain original selection coordinates. `excerpt_first` identifies
 the original file line represented by `lines[0]` in a focused excerpt.
@@ -544,100 +527,41 @@ outside Git. Inbox scope is project-wide across branches. Captured branch
 information is provenance, not a filter. Separate worktrees currently have
 separate project scopes.
 
-### Capture and agent replies outside Neovim
+### Shell access
 
-Build the Go client with `mise run build`, or install it with
-`mise run install-commentry`. The checked build fails if a different `commentry`
-executable appears first on PATH. Install the new binary or adjust PATH, and
-ensure Neovim uses the same PATH. The `commentry` executable must be on PATH for
-Neovim, Rex and external tools. For a checkout build, add the checkout's `bin/`
-directory to PATH.
+Use the Executor CLI for inbox operations. Discover the deployed tool paths with
+`executor search --namespace commentry`. Pass JSON inline or on stdin:
 
-`commentry rpc` reads one JSON request from standard input and returns one JSON
-response. `scripts/commentry-inbox` forwards to that binary. Neither interface
-requires Neovim to run.
-Use an absolute project directory to choose a project, or omit it on creation
-to use the invoking directory. For example, from this checkout:
-
-```bash
-./scripts/commentry-inbox <<'JSON'
-{"action":"create","title":"Explain this output","text":"Found two matching excerpts.","body":"Show both candidate locations."}
+```sh
+executor call tools.commentry.list --input '{"project":"/absolute/project/path"}'
+executor call tools.commentry.read --input '{"thread":"t-THREAD"}'
+executor call tools.commentry.reply --input-file - <<'JSON'
+{"thread":"t-THREAD","author":"Agent","body":"Here is the answer.","request_id":"reply-42"}
 JSON
+executor call tools.commentry.changes --input '{"cursor":0}'
 ```
 
-The response contains `{"ok":true,"result":"t-..."}`. Use that returned ID:
+For a completed call, check `execution.ok` and `execution.value.ok` before
+reading `execution.value.value`. A paused execution returns its request ID
+for `executor resume`. Save the cursor from `changes` to resume reading
+committed activity. Neovim polls the revision while the inbox is idle.
 
-```json
-{"action":"list","project":"/absolute/project/path"}
-{"action":"read","thread":"t-..."}
-{"action":"reply","thread":"t-...","author":"Agent","body":"Here are the two candidates."}
-{"action":"comparison","thread":"t-...","author":"Agent","label":"Split implementation","before":"old code\n","after":"new code\n"}
-{"action":"resolve","thread":"t-...","resolved":true}
-{"action":"list","project":"/absolute/project/path","filter":"unread","summary":true}
-{"action":"read-state","thread":"t-...","read":true,"seen":"e-incoming-version-from-read"}
-{"action":"queue","thread":"t-..."}
-{"action":"claim","project":"/absolute/project/path","author":"Agent"}
-{"action":"complete","thread":"t-...","claim_id":"claim-..."}
-{"action":"cancel","thread":"t-...","queue_id":"e-queued-request"}
+The existing editor inbox uses `tools.commentry.rpc` for actions such as
+saving a pending comment, editing it and staging a request. For example:
+
+```sh
+executor call tools.commentry.rpc --input '{"action":"queue","thread":"t-THREAD"}'
+commentry agent --project . dispatch --thread t-THREAD --queue-id e-REQUEST
 ```
 
-To create an editable human comment through RPC, include `pending: true` in
-`create` and omit `author` or use `"You"`. Read the thread, then pass its initial
-`messages[0].id` as `expected_message` to `edit-pending` with a new `body`, or to
-`discard-pending`. Each edit changes that message ID. Stale edits and discards
-are rejected. Captured source is never replaced. The first successful `queue`
-transaction clears `pending` permanently. Existing conversations and agent
-publications are not made editable by this API.
+Use the saved request ID from the first call in the local dispatch. New clients
+can use the [conversation API v2](integrations/executor/README.md#conversation-api-v2)
+for shared state.
 
-Omit `project` from `list` to list every project. Comparison text is recorded
-verbatim. All attached comparisons appear automatically in the source pane,
-each labeled with its author and timestamp. This never
-overwrites the original capture or edits source files. Authors are
-caller-provided labels. Failed requests return
-`ok: false` and exit nonzero. `summary: true` excludes full buffer snapshots from
-list output. Claims are serialized and project-scoped; a claim returns an
-immutable message and a claim ID. Completing it does not resolve its thread.
-Cancelled work cannot later be completed. SQLite transactions serialize claims
-and recover unfinished writes after a crash. A committed claim remains visible
-until completed, explicitly cancelled, or explicitly marked failed after uncertain delivery. It is never automatically reassigned.
-
-Executor owns the configured inbox database. The local connection files live
-at `stdpath("data")/commentry/inbox/executor.json` and
-`executor-session.json`. The standalone CLI defaults to
-`$XDG_DATA_HOME/nvim/commentry/inbox` or `~/.local/share/nvim/commentry/inbox`,
-respecting `NVIM_APPNAME`. Set `COMMENTRY_INBOX_DIR` or pass `--directory` to
-select another connection directory. Neovim passes its actual data directory.
-Mutations and change records commit in the same Executor SQLite transaction.
-The legacy `inbox.sqlite3` is retained for explicit export and isolated tests.
-Earlier prototype event files remain untouched. There is no deletion interface.
-
-The same operations have shell commands with JSON output:
-
-```bash
-./bin/commentry create --project . --title 'Explain this' --body 'How does this work?'
-./bin/commentry list --project . --filter unread --summary
-./bin/commentry reply t-THREAD --author Codex --body 'Here is the explanation.'
-./bin/commentry queue t-THREAD
-./bin/commentry claim --project . --author Codex
-./bin/commentry complete t-THREAD --claim-id claim-CLAIM
-./bin/commentry comparison t-THREAD --author Codex --label 'Updated code' --before-file old.lua --after-file new.lua
-./bin/commentry watch --project . --after 0 --timeout 60s
-```
-
-`watch` streams JSON lines containing committed changes, an opaque integer
-`cursor`, and the latest `revision`. It emits an initial page, then waits for
-activity until interrupted or the optional timeout expires. Resume with
-`--after CURSOR`, using a cursor from the same database. `changes --after CURSOR`
-returns one page of up to 100 changes. `revision` reads the latest sequence.
-The equivalent JSON requests use `action: "changes"` with `cursor`, or
-`action: "revision"`. Reading threads and watching changes never marks them read.
-Use `read-state --read --seen e-VERSION` to acknowledge the version displayed,
-or `read-state --read=false` to mark unread. Author labels are not authentication.
-Neovim detects committed revisions automatically while the inbox is idle.
-
-OpenCode support, anchor reattachment, branch comparison mode and an OS-wide
-capture shortcut remain follow-up work. Removing local connection files does
-not delete the Executor inbox.
+Install the local runtime CLI with `mise run install-commentry`. The checked
+build compares the executable on PATH with the current build. `commentry context`
+resolves the canonical local project and runtime data directory. `--directory`
+and `COMMENTRY_INBOX_DIR` select local runtime data such as the Pi receiver context.
 
 ## Install
 
@@ -645,7 +569,8 @@ Required:
 
 - Neovim 0.10+
 - [`nui.nvim`](https://github.com/MunifTanjim/nui.nvim) for padded, resizable popups
-- The Commentry CLI on PATH, configured with `commentry executor login`
+- The official Executor CLI on PATH, signed in with `executor login --host ORIGIN`
+- The local Commentry CLI on PATH for capture and agent controls
 - The Commentry Executor app
 
 Optional integrations:
@@ -798,14 +723,15 @@ is no automatic import. All new comments go through the shared inbox backend.
 - Legacy Speckit archive (read-only history): `docs/archive/speckit/`
 
 The Executor app owns the configured inbox database and inbox operations.
-The Go CLI owns the JSON protocol adapter, browser login, capture and Rex delivery.
+Executor's CLI owns sign-in and MCP transport. The local Go CLI owns capture,
+project discovery, Rex integration and native agent delivery.
 Go tooling is adapted from `~/personal/evaler`,
 including Go 1.26.5, golangci-lint v2, its lint and formatter rules, hk 1.55,
 and the Cobra/Viper skill in `.agents/skills/cobra-viper`.
-The legacy export backend uses the pure Go `modernc.org/sqlite` driver.
+The offline test fixture uses the legacy store and its pure Go `modernc.org/sqlite` driver.
 The Executor app pins its `apps` framework version and uses synchronous SQL
 transactions. Viper is not needed yet.
-Lua tests build the client automatically. `mise run build_go` compiles it without
+Lua tests build the client and an isolated Executor CLI fixture. `mise run build_go` compiles it without
 running checks.
 
 Use `mise run format_go`, `mise run lint_go`, and `mise run test_go` for Go-only

@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -10,10 +11,18 @@ import (
 	"testing"
 
 	"github.com/corymhall/commentry.nvim/inbox"
+	"github.com/corymhall/commentry.nvim/internal/executortest"
 )
 
-// TestMain supplies a fake Rex CLI without a running server.
+// TestMain supplies CLI fixtures without a running Rex or Executor server.
 func TestMain(m *testing.M) {
+	if filepath.Base(os.Args[0]) == "executor" {
+		if err := executortest.Run(os.Args[1:]); err != nil {
+			_, _ = fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	if filename := os.Getenv("COMMENTRY_TEST_REX_FIXTURE"); filename != "" {
 		if err := fakeRexAction(filename); err != nil {
 			_, _ = fmt.Fprintln(os.Stderr, err)
@@ -25,9 +34,10 @@ func TestMain(m *testing.M) {
 }
 
 type rexFixture struct {
-	Agent  rexAgent   `json:"agent"`
-	Others []rexAgent `json:"others,omitempty"`
-	Reject bool       `json:"reject"`
+	Agent            rexAgent   `json:"agent"`
+	Others           []rexAgent `json:"others,omitempty"`
+	Reject           bool       `json:"reject"`
+	ReplaceOnInspect bool       `json:"replace_on_inspect,omitempty"`
 }
 
 func fakeRexAction(filename string) error {
@@ -52,15 +62,44 @@ func fakeRexAction(filename string) error {
 	case "agent_list":
 		return json.NewEncoder(os.Stdout).Encode(map[string]any{"agents": append([]rexAgent{fixture.Agent}, fixture.Others...)})
 	case "agent_get":
-		if args["target"] != fixture.Agent.ID {
-			return fmt.Errorf("agent changed")
-		}
-		return json.NewEncoder(os.Stdout).Encode(fixture.Agent)
+		return fakeRexInspect(filename, fixture, args["target"])
 	case "agent_queue", "agent_steer", "agent_focus":
 		return fakeRexDelivery(filename, action, args, fixture.Reject)
 	default:
 		return fmt.Errorf("unexpected action %s", action)
 	}
+}
+
+func fakeRexInspect(filename string, fixture rexFixture, target string) error {
+	if fixture.ReplaceOnInspect && target == fixture.Agent.ID {
+		if err := replaceFixtureSelection(filename, fixture); err != nil {
+			return err
+		}
+	}
+	for _, a := range append([]rexAgent{fixture.Agent}, fixture.Others...) {
+		if a.ID == target {
+			return json.NewEncoder(os.Stdout).Encode(a)
+		}
+	}
+	return fmt.Errorf("agent changed")
+}
+
+func replaceFixtureSelection(filename string, fixture rexFixture) error {
+	ctx := context.Background()
+	store, err := inbox.OpenLegacy(ctx, filepath.Join(filepath.Dir(filename), "data"))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = store.Close() }()
+	selected, err := store.Agent(ctx, fixture.Agent.CWD)
+	if err != nil || selected.ID != fixture.Agent.ID {
+		return err
+	}
+	replacement := fixture.Others[0]
+	return store.RegisterAgent(ctx, inbox.Agent{
+		ID: replacement.ID, Project: replacement.CWD, Harness: replacement.Harness,
+		RexSession: replacement.Session, RexBlock: replacement.Block,
+	}, selected.ID)
 }
 
 func fakeRexDelivery(filename, action string, args map[string]string, reject bool) error {
@@ -111,9 +150,13 @@ func fakeRex(t *testing.T) *fixture {
 	if err = os.Symlink(binary, filepath.Join(root, "rex")); err != nil {
 		t.Fatal(err)
 	}
+	if err = os.Symlink(binary, filepath.Join(root, "executor")); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("PATH", root+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("COMMENTRY_TEST_REX_FIXTURE", f.file)
-	f.store, err = inbox.Open(t.Context(), f.directory)
+	t.Setenv("COMMENTRY_TEST_EXECUTOR", "1")
+	f.store, err = inbox.OpenLegacy(t.Context(), f.directory)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -288,6 +331,27 @@ func TestSteerScopeAndNativeMode(t *testing.T) {
 	}
 }
 
+// TestSteerKeepsItsTarget prevents steering a replacement selection.
+func TestSteerKeepsItsTarget(t *testing.T) {
+	f := fakeRex(t)
+	if _, err := Attach(t.Context(), f.directory, f.project, f.agent.ID); err != nil {
+		t.Fatal(err)
+	}
+	replacement := f.native.Agent
+	replacement.ID = "session/block/456"
+	f.native.Others = []rexAgent{replacement}
+	f.native.ReplaceOnInspect = true
+	f.save(t)
+	thread := f.execute(t, inbox.Request{Action: "create", Project: f.project, Body: "Steer the selected session"}).(string)
+	if _, err := Steer(t.Context(), f.directory, f.project, thread); err == nil {
+		t.Fatal("steer accepted after the selection changed")
+	}
+	current := f.execute(t, inbox.Request{Action: "read", Thread: thread}).(inbox.Thread)
+	if len(current.Queue) != 1 || current.Queue[0].Status != "pending" || len(f.deliveries(t)) != 0 {
+		t.Fatalf("steer consumed work after session replacement: %+v", current.Queue)
+	}
+}
+
 // TestUncertainDeliveryIsNotReplayed protects against duplicate effects.
 func TestUncertainDeliveryIsNotReplayed(t *testing.T) {
 	f := fakeRex(t)
@@ -297,8 +361,9 @@ func TestUncertainDeliveryIsNotReplayed(t *testing.T) {
 	}
 	f.native.Reject = true
 	f.save(t)
-	if _, err := Dispatch(t.Context(), f.directory, f.project, "", ""); err == nil {
-		t.Fatal("accepted a rejected delivery")
+	queued := f.execute(t, inbox.Request{Action: "read", Thread: thread}).(inbox.Thread).Queue[0]
+	if sent, err := Dispatch(t.Context(), f.directory, f.project, thread, queued.ID); sent != 0 || err == nil {
+		t.Fatalf("targeted request did not report uncertain delivery: %d, %v", sent, err)
 	}
 	current := f.execute(t, inbox.Request{Action: "read", Thread: thread}).(inbox.Thread)
 	if current.Queue[0].Status != "failed" || current.Queue[0].Error == "" {

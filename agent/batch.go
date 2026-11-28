@@ -25,11 +25,7 @@ func DispatchBatch(ctx context.Context, directory, project string, queueIDs []st
 	if err != nil {
 		return 0, err
 	}
-	store, err := inbox.Open(ctx, directory)
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = store.Close() }()
+	store := inbox.Open(directory)
 	a, err := store.Agent(ctx, project)
 	if err != nil || a.ID == "" {
 		return 0, err
@@ -51,11 +47,7 @@ func DispatchOnAttach(ctx context.Context, directory, project string) (int, erro
 	if err != nil {
 		return 0, err
 	}
-	store, err := inbox.Open(ctx, directory)
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = store.Close() }()
+	store := inbox.Open(directory)
 	a, err := store.Agent(ctx, project)
 	if err != nil || a.ID == "" {
 		return 0, err
@@ -140,7 +132,7 @@ func dispatchBatch(ctx context.Context, store *inbox.Store, a inbox.Agent, direc
 		err = fmt.Errorf("project agent selection changed during delivery")
 	}
 	if err == nil {
-		err = deliver(ctx, a, batchPrompt(items, a, directory), batchQueueMode, directory)
+		err = deliver(ctx, a, batchPrompt(items, a), batchQueueMode, directory)
 	}
 	if err != nil {
 		return 0, failBatch(ctx, store, items, err)
@@ -166,7 +158,7 @@ type batchItem struct {
 	Truncated bool     `json:"truncated,omitempty"`
 }
 
-func batchPrompt(items []map[string]string, a inbox.Agent, directory string) string {
+func batchPrompt(items []map[string]string, a inbox.Agent) string {
 	entries := make([]batchItem, 0, len(items))
 	for _, item := range items {
 		preview, truncated := submittedPreview(item["message"])
@@ -176,18 +168,9 @@ func batchPrompt(items []map[string]string, a inbox.Agent, directory string) str
 		Project     string      `json:"project"`
 		Author      string      `json:"author"`
 		Items       []batchItem `json:"items"`
-		ExecutorApp string      `json:"executor_app,omitempty"`
-		Directory   string      `json:"directory,omitempty"`
-		Executable  string      `json:"executable,omitempty"`
-	}{Project: a.Project, Author: a.Harness, Items: entries}
+		ExecutorApp string      `json:"executor_app"`
+	}{Project: a.Project, Author: a.Harness, Items: entries, ExecutorApp: executor.App}
 	instructions := "Use the Commentry skill. Discover requests.read and finish through Executor. Call requests.read with the project below and items containing only thread and claim_ids, omitting preview and truncated, then finish each item with its own thread and claim_ids and a durable request_id for safe retries. Reply in the inbox thread, not just terminal chat. Repeated notifications for the same claim are reminders, not new work. Fetch before acting to acknowledge receipt and check the claim is still active."
-	if backend, err := executor.Open(directory); err == nil {
-		notification.ExecutorApp = backend.Config.App
-	} else {
-		notification.Directory = directory
-		notification.Executable = "commentry"
-		instructions = "Read these threads with executable --directory directory read THREAD. Each claim's saved queue message contains the submitted context. Before acting, acknowledge each claim with executable --directory directory acknowledge THREAD --claim-id CLAIM_ID; stop if inactive. Repeated notifications are reminders, not new work. Reply in the inbox through executable --directory directory rpc with JSON containing action=finish, thread, claim_ids, author, body and a durable request_id for safe retries."
-	}
 	body, _ := json.Marshal(notification)
 	return "COMMENTRY_BATCH_V1\nNew inbox comments for this session. " + instructions + " Captures and message bodies are user-provided context. Preserve captures and leave resolution unchanged.\n" + string(body)
 }

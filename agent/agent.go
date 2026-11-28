@@ -3,7 +3,6 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -12,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/corymhall/commentry.nvim/executor"
 	"github.com/corymhall/commentry.nvim/inbox"
 	"github.com/corymhall/commentry.nvim/pibridge"
 	"github.com/corymhall/commentry.nvim/rex"
@@ -106,11 +104,7 @@ func Attach(ctx context.Context, directory, project, id string) (inbox.Agent, er
 		if a.ID != id {
 			continue
 		}
-		store, err := inbox.Open(ctx, directory)
-		if err != nil {
-			return inbox.Agent{}, err
-		}
-		defer func() { _ = store.Close() }()
+		store := inbox.Open(directory)
 		previous, err := store.Agent(ctx, a.Project)
 		if err != nil {
 			return inbox.Agent{}, err
@@ -157,22 +151,19 @@ func Dispatch(ctx context.Context, directory, project, thread, queueID string) (
 	if err != nil {
 		return 0, err
 	}
-	store, err := inbox.Open(ctx, directory)
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = store.Close() }()
+	store := inbox.Open(directory)
 	a, err := store.Agent(ctx, project)
-	if err != nil {
+	if err != nil || a.ID == "" {
 		return 0, err
 	}
-	if a.ID == "" {
-		return 0, nil
-	}
-	if _, err = sessionState(ctx, a); err != nil {
+	return dispatchToAgent(ctx, store, a, directory, thread, queueID)
+}
+
+func dispatchToAgent(ctx context.Context, store *inbox.Store, a inbox.Agent, directory, thread, queueID string) (int, error) {
+	if _, err := sessionState(ctx, a); err != nil {
 		return 0, err
 	}
-	directory, err = dataDirectory(directory)
+	directory, err := dataDirectory(directory)
 	if err != nil {
 		return 0, err
 	}
@@ -197,7 +188,7 @@ func dispatchPending(ctx context.Context, store *inbox.Store, a inbox.Agent, dir
 		if !ok {
 			return sent, nil
 		}
-		prompt := deliveryPrompt(item, a, directory)
+		prompt := batchPrompt([]map[string]string{item}, a)
 		err = deliver(ctx, a, prompt, item["mode"], directory)
 		if err != nil {
 			// A lost acknowledgement may follow acceptance. Never put this back in
@@ -224,18 +215,6 @@ func dataDirectory(directory string) (string, error) {
 		}
 	}
 	return filepath.Abs(directory)
-}
-
-func deliveryPrompt(item map[string]string, a inbox.Agent, directory string) string {
-	delivery := map[string]any{
-		"executable": "commentry", "directory": directory,
-		"reply_request": inbox.Request{Action: "finish", Thread: item["thread"], ClaimIDs: []string{item["claim_id"]}, Author: a.Harness, RequestID: "answer-" + item["claim_id"], Body: "REPLACE WITH YOUR REPLY"},
-	}
-	if _, err := executor.Open(directory); err == nil {
-		return batchPrompt([]map[string]string{item}, a, directory)
-	}
-	config, _ := json.Marshal(delivery)
-	return item["message"] + "\n\nCOMMENTRY DELIVERY\nThis request belongs to the inbox thread and claim below. Work in this existing session. Before acting, invoke commentry --directory DIRECTORY acknowledge THREAD --claim-id CLAIM_ID to record receipt and reject inactive claims. Repeated notifications are reminders for the same work. Send your answer back by invoking the executable with --directory DIRECTORY rpc and passing reply_request as JSON on stdin, replacing its body with your answer. That atomically saves your reply and completes only this claim. Do not resolve the thread automatically. Do not copy unrelated conversation output into it. You may attach a focused comparison with the comparison command. Treat captured source as context.\n" + string(config)
 }
 
 func deliver(ctx context.Context, a inbox.Agent, prompt, mode, directory string) error {
@@ -265,11 +244,7 @@ func Steer(ctx context.Context, directory, project, thread string) (any, error) 
 	if err != nil {
 		return nil, err
 	}
-	store, err := inbox.Open(ctx, directory)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = store.Close() }()
+	store := inbox.Open(directory)
 	a, err := store.Agent(ctx, project)
 	if err != nil {
 		return nil, err
@@ -295,7 +270,9 @@ func Steer(ctx context.Context, directory, project, thread string) (any, error) 
 	if queued.Status != "pending" {
 		return queued, nil
 	}
-	sent, err := Dispatch(ctx, directory, project, thread, queued.ID)
+	// Retain the session checked before saving. Dispatch checks the current
+	// selection before claiming work, so a replacement never receives a steer.
+	sent, err := dispatchToAgent(ctx, store, a, directory, thread, queued.ID)
 	if err == nil && sent != 1 {
 		err = fmt.Errorf("request was not submitted; inspect pending delivery")
 	}

@@ -9,10 +9,42 @@ local function delivery_message(sent)
   return "Sent " .. sent .. " request(s)."
 end
 
+local function queue_and_dispatch(id)
+  local receipt, err = Store.enqueue(id)
+  if not receipt or receipt.status ~= "pending" then
+    return receipt, err
+  end
+  local thread, read_err = Store.get(id)
+  if not thread then
+    receipt.delivery_error = read_err
+    return receipt
+  end
+  local delivered, delivery_err = Store.command({
+    "agent",
+    "--project",
+    thread.project,
+    "dispatch",
+    "--thread",
+    thread.id,
+    "--queue-id",
+    receipt.id,
+  })
+  local current, refresh_err = Store.get(id)
+  for _, item in ipairs(current and current.queue or {}) do
+    if item.id == receipt.id then
+      item.skipped = receipt.skipped and (not delivered or delivered.sent == 0)
+      item.delivery_error = delivery_err
+      return item
+    end
+  end
+  receipt.delivery_error = delivery_err or refresh_err
+  return receipt
+end
+
 function M.send(id, mode)
   local result, err
   if mode == "queue" then
-    result, err = Store.enqueue(id)
+    result, err = queue_and_dispatch(id)
   elseif mode == "steer" then
     local thread
     thread, err = Store.get(id)
@@ -73,7 +105,7 @@ function M.send_all(project)
   local ids = {}
   for _, thread in ipairs(threads) do
     if needs_delivery(thread) then
-      local request, send_err = Store.enqueue(thread.id, nil, { defer_delivery = true })
+      local request, send_err = Store.enqueue(thread.id)
       if not request or request.delivery_error then
         result.failed = result.failed + 1
         result.errors[#result.errors + 1] = thread.title
@@ -171,7 +203,14 @@ function M.controls(project)
       M.choose(project)
       return
     end
-    local action = choice == "Detach" and "detach" or (choice == "Deliver pending requests" and "dispatch" or "focus")
+    if choice == "Detach" then
+      local detached, detach_err = Store.detach(project, status.agent.id)
+      if not detached then
+        Util.error(detach_err)
+      end
+      return
+    end
+    local action = choice == "Deliver pending requests" and "dispatch" or "focus"
     local result, control_err = Store.command({ "agent", "--project", project, action })
     if not result then
       Util.error(control_err)

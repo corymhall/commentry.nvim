@@ -2,7 +2,8 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-export PATH="$ROOT/bin:$PATH"
+export PATH="$ROOT/bin/test-executor:$ROOT/bin:$PATH"
+export COMMENTRY_TEST_EXECUTOR=1
 CACHE_ROOT="$ROOT/tmp/ui-cache"
 NVIM_CACHE="$CACHE_ROOT/nvim"
 OUT_DIR="$ROOT/tmp/ui-capture-rpc"
@@ -445,6 +446,8 @@ if [[ $COLUMNS_OVERRIDE -eq 0 || $LINES_OVERRIDE -eq 0 ]]; then
     COMMENTRY_UI_LINES=$preset_lines
   fi
 fi
+
+mise run --cd "$ROOT" build_go ::: build_test_executor
 
 if [[ $ALL_PRESETS -eq 1 ]]; then
   mkdir -p "$OUT_DIR"

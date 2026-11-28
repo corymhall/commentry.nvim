@@ -1,0 +1,54 @@
+# Executor and client ownership
+
+Executor exposes the shared Commentry contract through MCP. Neovim, Pi, a web
+UI and agents can present different workflows over the same durable records.
+
+## Executor and the MCP contract
+
+- Own shared state, access control and durable IDs for projects, conversations,
+  evidence, participants, requests and session references. Authorize each
+  operation against the authenticated caller's access.
+- Keep original evidence immutable. Store revisions and anchors so any client
+  can recover the exact evidence a discussion or request used.
+- Enforce shared state transitions at the API, including read acknowledgement,
+  resolution, assignment, claims, leases and completion. Keep human read
+  position, conversation resolution and work progress independent.
+- Commit a mutation with its change records and any retry receipt in one
+  transaction. Expose stable cursors for catching up and idempotency keys for
+  retryable writes. Let a reader acknowledge the version it displayed.
+- Store session references and durable activity so another client can find the
+  same conversation and identify the runtime that can continue its work.
+  A session reference identifies a harness, host and session when available.
+
+## Clients and runtime hosts
+
+- Own presentation, navigation, keybindings, window layout, local preferences
+  and disposable caches. A client can poll the change feed or expose a watch
+  stream over it.
+- Read the clipboard, editor, worktree and Git state on the device that has
+  them. Send the captured bytes and provenance through MCP. Resolve a local
+  checkout path on its host. Use stable project IDs in the v2 API.
+- Discover, verify, focus and resume sessions where they run. Treat live process
+  state, terminal I/O and private sockets as host capabilities. A host claims
+  saved work before invoking a local runtime. Report acknowledgement and
+  completion to Executor.
+- Keep transport acceptance, agent acknowledgement and a saved answer distinct.
+  Inspect the existing session before retrying an uncertain submission. Resume
+  a paused Executor call using its request ID. Reuse the same idempotency key
+  when retrying an API write with a known receipt contract.
+
+## Command boundary
+
+The MCP tool contract applies to every frontend. Shell users and the current
+local clients use the official `executor` CLI for sign-in, tool discovery and
+invocation. Other frontends can use Executor's interface for their environment.
+
+Use `commentry` for local project context, capture, Rex and agent delivery.
+A local command can coordinate state and a local effect when both are
+required. Save a request through MCP, then use `commentry agent dispatch`
+with its thread and request IDs on the agent's host. The Executor app validates
+and records the claim, and the host submits it to the selected runtime.
+
+Neovim and Pi currently use the original inbox operations exposed by the app.
+The [conversation API v2](../integrations/executor/README.md#conversation-api-v2)
+is available to clients designing around workspaces and durable project IDs.

@@ -42,28 +42,20 @@ func DefaultDirectory() (string, error) {
 	return filepath.Join(base, app, "commentry", "inbox"), nil
 }
 
-// Open selects the configured Executor app or an unconfigured legacy inbox.
-func Open(ctx context.Context, directory string) (*Store, error) {
+// Open connects local delivery to the app selected by Executor's CLI.
+func Open(directory string) *Store {
+	return &Store{remote: &executor.Client{Directory: directory}}
+}
+
+// OpenLegacy opens an explicitly selected SQLite inbox for offline use.
+func OpenLegacy(ctx context.Context, directory string) (*Store, error) {
 	if directory == "" {
-		var err error
-		directory, err = DefaultDirectory()
-		if err != nil {
-			return nil, err
-		}
+		return nil, fmt.Errorf("legacy inbox requires an explicit data directory")
 	}
 	directory, err := filepath.Abs(directory)
 	if err != nil {
 		return nil, err
 	}
-	remote, err := executor.Open(directory)
-	if err == nil {
-		return &Store{remote: remote}, nil
-	}
-	if !executor.IsUnconfigured(err) {
-		return nil, err
-	}
-	// Unconfigured directories retain the legacy store for explicit migration
-	// and isolated offline tests. A configured Executor never falls back here.
 	if err = os.MkdirAll(directory, 0o700); err != nil {
 		return nil, fmt.Errorf("create inbox directory: %w", err)
 	}

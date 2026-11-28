@@ -13,8 +13,12 @@ depends = ["test_lua", "test_go", "test_executor", "test_pi"]
 
 [tasks.test_lua]
 description = "Run mini.test suite"
-depends = ["build_go"]
+depends = ["build_go", "build_test_executor"]
 run = "./scripts/test"
+
+[tasks.build_test_executor]
+description = "Build the isolated Executor CLI fixture"
+run = "go build -o bin/test-executor/executor ./tests/testdata/executor"
 
 [tasks.test_go]
 description = "Run Go tests"
@@ -111,14 +115,14 @@ description = "Run isolated Commentry consumer trial fixtures"
 run = "node --import ./tests/executor_loader.mjs --disable-warning=ExperimentalWarning scripts/agent-trial.ts"
 
 [tasks.test_pi]
-description = "Test the private Pi receiver with isolated local sockets"
+description = "Test Pi tool calls and the private local receiver"
 run = "node --test tests/pi*.test.ts"
 
 [tasks.lint_pi]
-description = "Type-check the native receiver and its socket tests"
-run = "integrations/executor/node_modules/.bin/tsc --ignoreConfig --noEmit --strict --skipLibCheck --module nodenext --moduleResolution nodenext --target es2022 --types node --typeRoots integrations/executor/node_modules/@types --allowImportingTsExtensions integrations/pi/receiver.ts tests/pi_receiver.test.ts"
+description = "Type-check the Pi tool adapter, receiver and tests"
+run = "integrations/executor/node_modules/.bin/tsc --ignoreConfig --noEmit --strict --skipLibCheck --module nodenext --moduleResolution nodenext --target es2022 --types node --typeRoots integrations/executor/node_modules/@types --allowImportingTsExtensions integrations/pi/executor.ts integrations/pi/receiver.ts tests/pi*.test.ts"
 
 [tasks.smoke_pi]
 description = "Offline native-delivery smoke with an installed Pi host, no model calls"
-depends = ["build_go"]
+depends = ["build_go", "build_test_executor"]
 run = "node scripts/pi-smoke.mjs"

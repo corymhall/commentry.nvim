@@ -44,21 +44,58 @@ if options.text ~= nil then
   vim.api.nvim_set_current_win(body_win)
 end
 local function request(input)
-  local result = vim
-    .system({ "commentry", "--directory", options.directory, "rpc" }, {
-      text = true,
-      stdin = vim.json.encode(input),
-    })
-    :wait(15000)
-  local ok, value = pcall(vim.json.decode, result.stdout or "")
-  if result.code ~= 0 or not ok or type(value) ~= "table" or not value.ok then
-    vim.notify(
-      (ok and type(value) == "table" and value.error) or (result.stderr or "Unable to save comment"),
-      vim.log.levels.ERROR
-    )
-    return nil
+  local path = "tools.commentry.rpc"
+  local launched, result = pcall(function()
+    return vim
+      .system({ "executor", "call", path, "--input-file", "-" }, {
+        text = true,
+        stdin = vim.json.encode(input),
+        env = { COMMENTRY_INBOX_DIR = options.directory },
+      })
+      :wait(35000)
+  end)
+  if not launched then
+    vim.notify("Unable to run Executor. Install the official CLI and add executor to PATH.", vim.log.levels.ERROR)
+    return
   end
-  return value.result
+  local ok, reply = pcall(vim.json.decode, result.stdout or "")
+  reply = ok and type(reply) == "table" and reply or {}
+  local execution = type(reply.execution) == "table" and reply.execution or {}
+  local outcome = type(execution.value) == "table" and execution.value or {}
+  if result.code == 0 and reply.status == "completed" and execution.ok and outcome.ok and outcome.path == path then
+    return outcome.value
+  end
+  local err = reply.error or execution.error or outcome.error
+  if reply.status == "approval-required" or reply.status == "input-required" then
+    err = ("Executor %s (%s). Continue with executor resume."):format(reply.status, reply.requestId or "?")
+  elseif type(err) == "table" then
+    err = err.message
+  end
+  local stderr = vim.trim(result.stderr or "")
+  vim.notify(
+    type(err) == "string" and err or (stderr ~= "" and stderr or "Check the inbox before retrying this Executor call."),
+    vim.log.levels.ERROR
+  )
+end
+
+local function local_command(args)
+  local argv = { "commentry", "--directory", options.directory }
+  vim.list_extend(argv, args)
+  local launched, result = pcall(function()
+    return vim.system(argv, { text = true }):wait(40000)
+  end)
+  if not launched then
+    return nil, "Unable to run commentry. Check that the local CLI is on PATH."
+  end
+  local ok, value = pcall(vim.json.decode, result.stdout or "")
+  if ok and type(value) == "table" then
+    if result.code == 0 and value.ok then
+      return value.result
+    end
+    return nil, value.error or "Local Commentry command failed."
+  end
+  local stderr = vim.trim(result.stderr or "")
+  return nil, stderr ~= "" and stderr or "Local Commentry command failed."
 end
 local function save(queue)
   if not thread then
@@ -71,10 +108,25 @@ local function save(queue)
     vim.bo[body].modifiable = false
   end
   if queue then
-    -- Retain the receipt so another Ctrl-d cannot replay uncertain delivery.
-    queued = queued or request({ action = "queue", thread = thread })
     if not queued then
-      return
+      queued = request({ action = "queue", thread = thread })
+      if not queued then
+        return
+      end
+      -- Retain the receipt so another Ctrl-d cannot replay uncertain delivery.
+      if queued.status == "pending" then
+        local _, err = local_command({
+          "agent",
+          "--project",
+          options.project,
+          "dispatch",
+          "--thread",
+          thread,
+          "--queue-id",
+          queued.id,
+        })
+        queued.delivery_error = err
+      end
     end
     if queued.delivery_error then
       vim.wo[body_win].statusline = " Saved / delivery failed. Inspect inbox. Ctrl-s Close"
@@ -105,7 +157,12 @@ for key, action in pairs({
           vim.notify("Choose an existing project directory", vim.log.levels.ERROR)
           return
         end
-        options.project = path
+        local location, err = local_command({ "context", "--project", path })
+        if not location then
+          vim.notify(err, vim.log.levels.ERROR)
+          return
+        end
+        options.project = location.project
         header()
       end
     end)

@@ -43,11 +43,7 @@ func Notify(ctx context.Context, directory, project, thread, queueID string, han
 	if err != nil {
 		return 0, err
 	}
-	store, err := inbox.Open(ctx, directory)
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = store.Close() }()
+	store := inbox.Open(directory)
 	a, err := store.Agent(ctx, project)
 	if err != nil {
 		return 0, err
@@ -101,7 +97,7 @@ func notifyClaim(ctx context.Context, store *inbox.Store, a inbox.Agent, directo
 		return 0, fmt.Errorf("project agent changed during notification")
 	}
 	item := map[string]string{"thread": thread, "claim_id": q.ClaimID, "queue_id": q.ID, "message": q.Message, "mode": "queue"}
-	if err = deliver(ctx, a, deliveryPrompt(item, a, directory), "queue", directory); err != nil {
+	if err = deliver(ctx, a, batchPrompt([]map[string]string{item}, a), "queue", directory); err != nil {
 		return 0, err
 	}
 	return 1, nil

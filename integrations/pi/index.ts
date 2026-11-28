@@ -3,25 +3,17 @@ import type {
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { startReceiver } from "./receiver.ts";
+import {
+  callCommentry,
+  callExecutor,
+  operations,
+  runJSON,
+} from "./executor.ts";
 
-const operations = [
-  "requests.read",
-  "requests.context",
-  "list",
-  "read",
-  "create",
-  "reply",
-  "finish",
-  "publish",
-  "attach",
-  "comparison",
-  "revise",
-] as const;
 const briefing =
   "Commentry is the default project inbox. Use commentry for decisions only the user can make and substantial finished-work handoffs, then continue independent work. Read the Commentry skill before publishing review topics. Answer delivered requests in their original thread with finish, not only terminal chat. Fetch requests even when a preview is sufficient. Use durable request_id values for safe retries. Keep captures, human read state and resolution unchanged. Plannotator is opt-in; do not duplicate reports into both inboxes.";
 
@@ -33,52 +25,22 @@ function executable() {
   );
 }
 
-// Authentication and all backend rules stay in the existing Go client. Input
-// goes through stdin, never shell interpolation or process arguments.
-async function runCLI<T = unknown>(
-  cwd: string,
-  args: string[],
-  input?: unknown,
-  signal?: AbortSignal,
-) {
-  return new Promise<T>((resolve, reject) => {
-    const child = execFile(
-      executable(),
-      args,
-      { cwd, signal, timeout: 35000, maxBuffer: 4 * 1024 * 1024 },
-      (error, stdout, stderr) => {
-        let result;
-        try {
-          result = JSON.parse(stdout);
-        } catch {
-          return reject(
-            new Error(
-              stderr.trim() || error?.message || "Invalid Commentry response",
-            ),
-          );
-        }
-        if (error || !result.ok)
-          return reject(
-            new Error(
-              result.error ||
-                stderr.trim() ||
-                error?.message ||
-                "Commentry failed",
-            ),
-          );
-        resolve(result.result);
-      },
+async function runLocal<T>(cwd: string, args: string[]) {
+  const { reply, failure } = await runJSON(executable(), args, cwd);
+  const response = reply as { ok?: boolean; result?: T; error?: string } | null;
+  if (failure || !response?.ok) {
+    throw new Error(
+      response?.error || failure || "Local Commentry command failed",
     );
-    child.stdin?.on("error", () => {}); // execFile reports an early child failure.
-    child.stdin?.end(input === undefined ? undefined : JSON.stringify(input));
-  });
+  }
+  return response.result as T;
 }
 
-type Backend = { project: string; directory: string; configured: boolean };
+type Location = { project: string; directory: string };
 
 export default function commentry(pi: ExtensionAPI) {
   let current: ExtensionContext | undefined;
-  let backend: Backend | undefined;
+  let location: Location | undefined;
   let receiver: Awaited<ReturnType<typeof startReceiver>> | undefined;
   let briefed = false;
 
@@ -94,36 +56,18 @@ export default function commentry(pi: ExtensionAPI) {
     }),
     async execute(_id, params, signal, _update, ctx) {
       if (
-        !backend?.configured ||
+        !location ||
         current?.sessionManager.getSessionId() !==
           ctx.sessionManager.getSessionId()
       ) {
         throw new Error("Commentry is not connected for this session");
       }
-      const result = await runCLI(
+      const result = await callCommentry(
         ctx.cwd,
-        [
-          "--directory",
-          backend.directory,
-          "pi",
-          "--project",
-          backend.project,
-          "rpc",
-        ],
-        {
-          ...params,
-          input: {
-            ...params.input,
-            ...(!["list", "read", "requests.context"].includes(params.action)
-              ? {
-                  session: {
-                    harness: "pi",
-                    id: ctx.sessionManager.getSessionId(),
-                  },
-                }
-              : {}),
-          },
-        },
+        location.project,
+        ctx.sessionManager.getSessionId(),
+        params.action,
+        params.input,
         signal,
       );
       return {
@@ -135,22 +79,19 @@ export default function commentry(pi: ExtensionAPI) {
 
   pi.on("session_start", async (_event, ctx) => {
     current = ctx;
+    location = undefined;
     briefed = false;
     if (!ctx.hasUI) return; // A one-shot run cannot receive later notifications.
     try {
-      const location = await runCLI<Backend>(ctx.cwd, [
-        "pi",
+      const local = await runLocal<Location>(ctx.cwd, [
+        "context",
         "--project",
         ctx.cwd,
-        "context",
       ]);
+      await callExecutor(ctx.cwd, "revision", {});
       // Shutdown can race asynchronous startup. Do not resurrect a receiver.
       if (current !== ctx) return;
-      backend = location;
-      if (!backend.configured) {
-        ctx.ui.setStatus("commentry", "Commentry: not configured");
-        return;
-      }
+      location = local;
       pi.setActiveTools([...new Set([...pi.getActiveTools(), "commentry"])]);
       const session = process.env.REX_SESSION,
         block = process.env.REX_BLOCK;
@@ -159,8 +100,8 @@ export default function commentry(pi: ExtensionAPI) {
           {
             target: `${session}/${block}/${process.pid}`,
             session: ctx.sessionManager.getSessionId(),
-            project: backend.project,
-            directory: backend.directory,
+            project: location.project,
+            directory: location.directory,
           },
           (text, mode) => {
             pi.sendUserMessage(text, {
@@ -180,6 +121,11 @@ export default function commentry(pi: ExtensionAPI) {
         receiver ? "Commentry: native" : "Commentry: tools only",
       );
     } catch (error) {
+      if (current !== ctx) return;
+      ctx.ui.setStatus(
+        "commentry",
+        location ? "Commentry: tools only" : "Commentry: disconnected",
+      );
       ctx.ui.notify(
         `Commentry: ${error instanceof Error ? error.message : String(error)}`,
         "warning",
@@ -187,7 +133,7 @@ export default function commentry(pi: ExtensionAPI) {
     }
   });
   pi.on("before_agent_start", () => {
-    if (!backend?.configured || briefed) return;
+    if (!location || briefed) return;
     briefed = true;
     return {
       message: {
@@ -199,7 +145,7 @@ export default function commentry(pi: ExtensionAPI) {
   });
   pi.on("session_shutdown", async () => {
     current = undefined;
-    backend = undefined;
+    location = undefined;
     await receiver?.close();
     receiver = undefined;
   });
@@ -207,17 +153,17 @@ export default function commentry(pi: ExtensionAPI) {
     description: "Open the current project's Commentry inbox in Neovim",
     handler: async (_args, ctx) => {
       try {
-        if (!backend?.configured)
+        if (!location)
           throw new Error(
-            "Commentry is not configured; run commentry executor login",
+            "Connect to Executor with executor login --host ORIGIN, then reload this Pi session",
           );
-        await runCLI(ctx.cwd, [
+        await runLocal(ctx.cwd, [
           "--directory",
-          backend.directory,
+          location.directory,
           "rex",
           "inbox",
           "--project",
-          backend.project,
+          location.project,
         ]);
       } catch (error) {
         ctx.ui.notify(String(error), "error");

@@ -16,7 +16,7 @@ import (
 
 func openStore(t *testing.T, directory string) *inbox.Store {
 	t.Helper()
-	store, err := inbox.Open(t.Context(), directory)
+	store, err := inbox.OpenLegacy(t.Context(), directory)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -251,7 +251,7 @@ func TestProjectCancellation(t *testing.T) {
 }
 
 func writeAndClaim(ctx context.Context, directory, project, id string, index int) (claim string, err error) {
-	other, err := inbox.Open(ctx, directory)
+	other, err := inbox.OpenLegacy(ctx, directory)
 	if err != nil {
 		return "", err
 	}
@@ -410,7 +410,7 @@ func TestConcurrentFirstOpen(t *testing.T) {
 	for i := range 8 {
 		go func() {
 			<-ready
-			store, err := inbox.Open(t.Context(), directory)
+			store, err := inbox.OpenLegacy(t.Context(), directory)
 			if err == nil {
 				_, err = store.Execute(t.Context(), inbox.Request{Action: "create", Project: project, Body: fmt.Sprintf("Comment %d", i)})
 				err = errors.Join(err, store.Close())

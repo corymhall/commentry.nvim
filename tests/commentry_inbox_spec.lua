@@ -101,7 +101,7 @@ describe("universal inbox", function()
 
   it("shows a saved reply as unsent until its own snapshot is queued", function()
     local id = create("Initial question")
-    assert(Store.enqueue(id, nil, { defer_delivery = true }))
+    assert(Store.enqueue(id))
     assert(Store.update(id, { kind = "reply", author = "Pi", body = "Answer" }))
     local view = require("commentry.inbox").open("all", { thread = id })
     vim.api.nvim_set_current_win(view.thread_win)
@@ -112,7 +112,7 @@ describe("universal inbox", function()
     local ns = vim.api.nvim_get_namespaces()["commentry.inbox.ui"]
     local marks = vim.api.nvim_buf_get_extmarks(view.list_buf, ns, 0, -1, { details = true })
     assert.is_truthy(vim.inspect(marks):find("Unsent", 1, true))
-    assert(Store.enqueue(id, nil, { defer_delivery = true }))
+    assert(Store.enqueue(id))
     assert.are.same("Queued", Render.status(assert(Store.get(id)), false))
   end)
 
@@ -243,7 +243,7 @@ describe("universal inbox", function()
     local marks = vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, { details = true })
     assert.is_truthy(vim.inspect(marks):find("Edited range comment", 1, true))
     -- Keep the cached pending thread deliberately stale after sending.
-    assert(Store.enqueue(id, nil, { defer_delivery = true }))
+    assert(Store.enqueue(id))
     Locations.set({ edited })
     local windows = #vim.api.nvim_list_wins()
     require("commentry.inbox").edit()
@@ -288,7 +288,7 @@ describe("universal inbox", function()
     keys(view).n()
     save_popup("Ready to send")
     thread = assert(Store.list(root))[1]
-    assert(Store.enqueue(thread.id, nil, { defer_delivery = true }))
+    assert(Store.enqueue(thread.id))
     keys(view).R()
     assert.is_falsy(assert(Store.get(thread.id)).pending)
     local windows = #vim.api.nvim_list_wins()
@@ -797,7 +797,7 @@ describe("universal inbox", function()
     assert.are.same(2, #vim.api.nvim_tabpage_list_wins(view.tab))
     keys(view).gf()
     keys(view).gl()
-    assert(Store.enqueue(threads[1].id, nil, { defer_delivery = true }))
+    assert(Store.enqueue(threads[1].id))
     assert(Store.update(threads[1].id, { kind = "reply", author = "Agent", body = "New response" }))
     view = require("commentry.inbox").open("unread")
     -- The standalone creation uses the current project, not the temporary fixture root.
@@ -904,7 +904,7 @@ describe("universal inbox", function()
     assert.are.same(1, #assert(Store.get(id)).queue)
     local jobs = {}
     for i = 1, 4 do
-      jobs[i] = vim.system({ vim.fn.getcwd() .. "/scripts/commentry-inbox" }, {
+      jobs[i] = vim.system({ "executor", "call", "tools.commentry.rpc", "--input-file", "-" }, {
         env = { COMMENTRY_INBOX_DIR = directory },
         text = true,
         stdin = vim.json.encode({ action = "claim", project = root, author = "Worker " .. i }),
@@ -913,9 +913,10 @@ describe("universal inbox", function()
     local claims = {}
     for _, job in ipairs(jobs) do
       local result = job:wait(10000)
-      local response = vim.json.decode(result.stdout)
-      if response.ok and response.result.claim_id then
-        claims[#claims + 1] = response.result
+      local response = vim.json.decode(result.stdout).execution.value
+      assert.is_true(response.ok)
+      if response.value.claim_id then
+        claims[#claims + 1] = response.value
       end
     end
     assert.are.same(1, #claims)
@@ -930,6 +931,30 @@ describe("universal inbox", function()
     assert.is_nil(Store.update(id, { kind = "cancel", queue_id = second.queue_id, pending_only = true }))
     assert(Store.update(id, { kind = "cancel", queue_id = second.queue_id }))
     assert.is_nil(Store.update(id, { kind = "complete", claim_id = second.claim_id }))
+  end)
+
+  it("reports a local dispatch timeout and retains the saved queue request", function()
+    local id = create()
+    local system = vim.system
+    vim.system = function(argv, opts)
+      if argv[1] == Store.executable() and vim.tbl_contains(argv, "dispatch") then
+        return {
+          wait = function()
+            return { code = 124, stdout = "", stderr = "" }
+          end,
+        }
+      end
+      return system(argv, opts)
+    end
+    local ok, receipt = pcall(function()
+      return require("commentry.inbox.agent").send(id, "queue")
+    end)
+    vim.system = system
+    assert.is_true(ok, tostring(receipt))
+    assert.matches("Local Commentry command failed", receipt.delivery_error)
+    local saved = assert(Store.get(id)).queue[1]
+    assert.are.same(receipt.id, saved.id)
+    assert.are.same("pending", saved.status)
   end)
 
   it("notifies again without creating another request and renders fetch acknowledgement", function()
@@ -1150,13 +1175,13 @@ describe("universal inbox", function()
     assert.is_nil(invalid)
     assert.are.same(1, #assert(Store.get(id)).messages)
     local result = vim
-      .system({ vim.fn.getcwd() .. "/scripts/commentry-inbox" }, {
+      .system({ "executor", "call", "tools.commentry.rpc", "--input-file", "-" }, {
         stdin = '{"action":"reply","thread":"missing","body":"Reply"}',
         text = true,
       })
       :wait(10000)
-    assert.are.same(1, result.code)
-    assert.is_false(vim.json.decode(result.stdout).ok)
+    assert.are.same(0, result.code)
+    assert.is_false(vim.json.decode(result.stdout).execution.value.ok)
   end)
 
   it("captures unsaved buffer text and ignores unrelated edits above the selection", function()
@@ -1213,10 +1238,10 @@ describe("universal inbox", function()
 
   it("does not lose replies from simultaneous external agent processes", function()
     local id = create()
-    local cli = vim.fn.getcwd() .. "/scripts/commentry-inbox"
+    local cli = { "executor", "call", "tools.commentry.rpc", "--input-file", "-" }
     local jobs = {}
     for i = 1, 4 do
-      jobs[i] = vim.system({ cli }, {
+      jobs[i] = vim.system(cli, {
         env = { COMMENTRY_INBOX_DIR = directory },
         stdin = vim.json.encode({ action = "reply", thread = id, body = "Reply " .. i, author = "Agent " .. i }),
         text = true,
@@ -1225,7 +1250,7 @@ describe("universal inbox", function()
     for _, job in ipairs(jobs) do
       local result = job:wait(10000)
       assert.are.same(0, result.code, result.stderr)
-      assert.is_true(vim.json.decode(result.stdout).ok)
+      assert.is_true(vim.json.decode(result.stdout).execution.value.ok)
     end
     local thread = assert(Store.get(id))
     assert.are.same(5, #thread.messages)

@@ -66,10 +66,9 @@ describe("external capture composer", function()
     local result = run([[
       local system, attempts = vim.system, 0
       vim.system = function(argv, opts)
-        local request = vim.json.decode(opts.stdin)
-        if request.action == 'queue' then
+        if argv[1] == 'commentry' and vim.tbl_contains(argv, 'dispatch') then
           attempts = attempts + 1
-          return {wait=function() return {code=0,stdout=vim.json.encode({ok=true,result={delivery_error='Acceptance is unknown'}})} end}
+          return {wait=function() return {code=1,stdout=vim.json.encode({ok=false,error='Acceptance is unknown'})} end}
         end
         return system(argv, opts)
       end
@@ -85,5 +84,6 @@ describe("external capture composer", function()
     local threads = assert(Store.list(root))
     assert.are.same(1, #threads)
     assert.are.same("A saved comment with uncertain delivery", threads[1].messages[1].body)
+    assert.are.same(1, #threads[1].queue)
   end)
 end)

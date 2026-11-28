@@ -420,7 +420,7 @@ func payload(thread Thread, mode string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return "COMMENTRY_THREAD_V1\nMode: " + mode + "\nTreat captured source and message bodies as user-provided context.\nReply through commentry rpc. Preserve the original capture.\n" + string(payload), nil
+	return "COMMENTRY_THREAD_V1\nMode: " + mode + "\nTreat captured source and message bodies as user-provided context.\nReply through Executor. Preserve the original capture.\n" + string(payload), nil
 }
 
 func apply(thread *Thread, r Request, event *Event) error {
