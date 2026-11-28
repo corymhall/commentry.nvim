@@ -1,10 +1,27 @@
 ---@module 'luassert'
+local Evidence = require("commentry.inbox.v2_evidence")
+local Source = require("commentry.inbox.source")
 local Store = require("commentry.inbox.store")
 local V2 = require("commentry.inbox.v2")
 local repository = vim.uv.cwd()
 
 describe("bound project inbox workflow", function()
   local checkout, env, cwd, chooser, file, db
+
+  local function git(...)
+    local argv = vim.list_extend({ "git", "-C", checkout }, { ... })
+    local result = vim.system(argv, { text = true }):wait()
+    assert.are.same(0, result.code, result.stderr)
+    return vim.trim(result.stdout)
+  end
+
+  local function evidence(scope, id)
+    local anchors = assert(V2.call(scope, "threads.anchors", { thread_id = id })).items
+    local ids = vim.tbl_map(function(item)
+      return item.anchor_id
+    end, anchors)
+    return assert(V2.call(scope, "anchors.evidence", { anchor_ids = ids }))
+  end
 
   local function mapped(buf, key)
     for _, map in ipairs(vim.api.nvim_buf_get_keymap(buf, "n")) do
@@ -94,10 +111,11 @@ describe("bound project inbox workflow", function()
     local scope = assert(V2.lookup(checkout))
     local line = "local " .. vim.fn.nr2char(945) .. " = 1"
     local lines = { "-- file", line, "return true" }
-    -- Larger than Executor's program limit but small enough for its artifact API.
-    for _ = 1, 1024 do
+    -- A one-line comment in a file larger than a whole v2 artifact must save.
+    for _ = 1, 4200 do
       lines[#lines + 1] = "-- " .. string.rep("x", 64)
     end
+    lines[#lines + 1] = "-- unrelated tail"
     vim.fn.writefile(lines, checkout .. "/example.lua")
     vim.cmd.edit("example.lua")
     file = vim.api.nvim_get_current_buf()
@@ -136,9 +154,12 @@ describe("bound project inbox workflow", function()
     local request = assert(V2.call(scope, "requests.get", { request_id = item.request_id }))
     assert.are.same(item.attempt_id, request.attempt.id)
     assert.are.same("Reproduce the issue", request.instructions)
-    local evidence = assert(V2.call(scope, "anchors.evidence", { anchor_ids = request.anchors }))
-    assert.are.same(line .. "\n", require("commentry.inbox.v2_evidence").excerpt(evidence[1]))
-    assert.is_true(evidence[1].version.data == table.concat(lines, "\n") .. "\n", "the whole displayed file was saved")
+    local captured = assert(V2.call(scope, "anchors.evidence", { anchor_ids = request.anchors }))[1]
+    assert.are.same(line .. "\n", Evidence.excerpt(captured))
+    assert.is_nil(captured.version.data:find("unrelated tail", 1, true))
+    local excerpt = assert(Evidence.source(captured))
+    assert.are.same(1, excerpt.excerpt_first, "an excerpt starting at line one is still partial")
+    assert.are.same({ 2, 2 }, { excerpt.first, excerpt.last })
     assert(V2.call(scope, "requests.acknowledge", { attempt_id = item.attempt_id, key = "test-received" }))
     mapped(list, "R")
     displayed("Fetched by agent / Awaiting answer")
@@ -187,5 +208,155 @@ describe("bound project inbox workflow", function()
     vim.cmd("Commentry inbox unbind")
     vim.cmd("Commentry inbox")
     displayed("Old draft stays put")
+  end)
+
+  it("shows expiry without a feed event and retries only the saved request on t", function()
+    vim.cmd("Commentry inbox bind")
+    local scope = assert(V2.lookup(checkout))
+    local id = assert(Store.create({ project = checkout, body = "Original request", pending = true }))
+    local request = assert(V2.call(scope, "requests.send", { thread_id = id, key = "send-before-expiry" }))
+    assert(V2.call(scope, "messages.post", { thread_id = id, key = "later-note", body = "Later unsent note" }))
+    assert(Store.command({ "agent", "--project", checkout, "attach", "fixture/session/123", "--select-only" }))
+    local claim = assert(V2.call(scope, "requests.claim", {
+      request_id = request.id,
+      lease_ms = 4000,
+      key = "expiring-attempt",
+    }))
+    vim.cmd("Commentry inbox")
+    displayed("Agent has not acknowledged receipt")
+    displayed("Agent delivery expired")
+    assert.are.same(0, #assert(V2.call(scope, "changes", { after = claim.cursor })).items)
+    assert.is_nil(vim.uv.fs_stat(db .. ".delivery"), "expiry must not send automatically")
+
+    vim.ui.select = function(items, _, select)
+      assert.is_true(vim.tbl_contains(items, "Retry request"))
+      select("Retry request")
+    end
+    mapped(vim.fn.bufnr("commentry://inbox"), "t")
+    assert.is_true(vim.wait(8000, function()
+      return vim.uv.fs_stat(db .. ".delivery") ~= nil
+    end))
+    local notification = vim.fn.readfile(db .. ".delivery")
+    local sent = vim.json.decode(notification[#notification]).items[1]
+    assert.are.same(request.id, sent.request_id)
+    assert.are.same(id, sent.thread_id)
+    assert.is_true(claim.attempt.id ~= sent.attempt_id)
+    assert.matches("Check the session and worktree for partial", table.concat(notification, "\n"), 1, true)
+    local work = assert(V2.call(scope, "requests.get", { request_id = request.id }))
+    assert.are.same(2, work.attempt.generation)
+    assert.are.same("Original request", work.instructions)
+    local history = assert(V2.call(scope, "requests.history", { request_id = request.id, thread_id = id }))
+    assert.are.same(
+      { "Original request" },
+      vim.tbl_map(function(message)
+        return message.body
+      end, history.items)
+    )
+    assert.are.same(1, #assert(V2.call(scope, "requests.list", { thread_id = id })).items)
+    displayed("Agent has not acknowledged receipt")
+  end)
+
+  it("pins a matching Git object and keeps unsaved text authoritative", function()
+    git("init", "-q")
+    git("config", "remote.origin.url", "https://user:fake-password@example.invalid/team/repo.git?fake-token=x")
+    local lines = {}
+    for index = 1, 90 do
+      lines[index] = "return " .. index
+    end
+    vim.fn.writefile(lines, checkout .. "/example.lua")
+    git("add", "example.lua")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "base")
+    local commit, blob = git("rev-parse", "HEAD"), git("rev-parse", "HEAD:example.lua")
+    vim.cmd("Commentry inbox bind")
+    local scope = assert(V2.lookup(checkout))
+    vim.cmd.edit("example.lua")
+    file = vim.api.nvim_get_current_buf()
+    local function save_line()
+      local capture = assert(Source.capture(file, 40, 40))
+      capture.body, capture.pending = "Review this line", true
+      local id = assert(Store.create(capture))
+      return evidence(scope, id)[1]
+    end
+    local committed = save_line()
+    local saved = assert(Evidence.source(committed))
+    assert.are.same(40, saved.first)
+    assert.is_true(saved.excerpt_first > 1)
+    assert.are.same("return 40\n", Evidence.excerpt(committed))
+    assert.are.same(commit, saved.git.exact_commit)
+    assert.are.same(blob, saved.git.exact_blob)
+    assert.are.same("example.invalid/team/repo.git", saved.git.repository)
+
+    vim.api.nvim_buf_set_lines(file, 39, 40, false, { "return 'unsaved'" })
+    local thread = { project = checkout, source = saved }
+    assert.is_true(Source.compare(thread, "since", 4).unlocated)
+    assert.is_true(Source.compare(thread, "since", 16).changed, "expanded context can use the exact blob")
+    local unsaved = save_line()
+    assert.are.same("return 'unsaved'\n", Evidence.excerpt(unsaved))
+    assert.are.same("working-tree", unsaved.version.revision)
+    assert.is_nil(unsaved.version.capture.git.exact_commit)
+    assert.is_nil(unsaved.version.capture.git.exact_blob)
+  end)
+
+  it("saves the selected Diffview hunk and the two displayed Git versions", function()
+    git("init", "-q")
+    local before, after = {}, {}
+    for index = 1, 70 do
+      before[index] = "line " .. index
+      after[index] = before[index]
+    end
+    -- Both anchors must survive the direct-call path when the evidence is
+    -- larger than the Executor program limit but fits as tool data.
+    after[8], after[55] = "new value " .. string.rep("x", 65536), "unrelated edit"
+    vim.fn.writefile(before, checkout .. "/old.lua")
+    git("add", "old.lua")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "base")
+    local commit = git("rev-parse", "HEAD")
+    git("mv", "old.lua", "new.lua")
+    vim.fn.writefile(after, checkout .. "/new.lua")
+    git("add", "new.lua")
+    local index_blob = git("rev-parse", ":0:new.lua")
+    vim.cmd("Commentry inbox bind")
+    local scope = assert(V2.lookup(checkout))
+    local left = vim.api.nvim_create_buf(false, true)
+    file = vim.api.nvim_create_buf(false, true)
+    vim.api.nvim_buf_set_lines(left, 0, -1, false, before)
+    vim.api.nvim_buf_set_lines(file, 0, -1, false, after)
+    local lib = package.loaded["diffview.lib"]
+    local adapter = { ctx = { toplevel = checkout } }
+    package.loaded["diffview.lib"] = {
+      get_current_view = function()
+        return {
+          cur_entry = {
+            layout = {
+              a = { file = { bufnr = left, path = "old.lua", rev = { commit = commit }, adapter = adapter } },
+              b = { file = { bufnr = file, path = "new.lua", rev = { stage = 0 }, adapter = adapter } },
+            },
+          },
+        }
+      end,
+    }
+    local ok, capture, failure = pcall(Source.capture, file, 8, 8)
+    package.loaded["diffview.lib"] = lib
+    vim.api.nvim_buf_delete(left, { force = true })
+    assert(ok, capture)
+    assert(capture, failure)
+    capture.body, capture.pending = "Review the renamed file", true
+    local id = assert(Store.create(capture))
+    local items = evidence(scope, id)
+    assert.are.same(2, #items)
+    assert.are.same(after[8] .. "\n", Evidence.excerpt(items[1]))
+    local patch = items[2].version
+    assert.matches("--- a/old.lua\n+++ b/new.lua", patch.data, 1, true)
+    assert.matches("-line 8\n+new value", patch.data, 1, true)
+    assert.is_nil(patch.data:find("unrelated edit", 1, true))
+    assert.are.same(commit, patch.base_revision)
+    assert.are.same(index_blob, patch.capture.git.new_blob)
+    local request = assert(V2.call(scope, "requests.send", { thread_id = id, key = "send-with-diff" }))
+    assert.are.same(2, #assert(V2.call(scope, "requests.get", { request_id = request.id })).anchors)
+    vim.cmd("Commentry inbox")
+    displayed("Review the renamed file")
+    local source = vim.fn.bufnr("commentry://source")
+    local rows = table.concat(vim.api.nvim_buf_get_lines(source, 0, -1, false), "\n")
+    assert.matches("Captured Diffview hunk", rows, 1, true)
   end)
 end)

@@ -1,6 +1,7 @@
 -- Diffview is a capture surface for the inbox, not a separate review store.
 local M = {}
 local Config = require("commentry.config")
+local Git = require("commentry.inbox.git_reference")
 local pending = false
 local initialized = false
 
@@ -47,42 +48,64 @@ function M.capture(buf, first, last)
   if first < 1 or last < first or last > #lines then
     return nil, "Invalid capture range"
   end
-  local file, project = context.file, context.project
-  local rev = file.rev
-  local git = {}
+  local project = context.project
   local function read(args)
-    local command = { "git", "-C", project }
-    vim.list_extend(command, args)
-    local result = vim.system(command, { text = true }):wait()
-    return result.code == 0 and vim.trim(result.stdout) or nil
+    return Git.value(project, args)
   end
-  git.head = read({ "rev-parse", "HEAD" })
-  git.branch = read({ "branch", "--show-current" })
-  -- A commit or index capture keeps its actual displayed baseline. The saved
-  -- lines remain authoritative even if the index or working tree changes later.
-  if rev and rev.commit then
-    git.revision = rev.commit
-    git.blob = read({ "rev-parse", rev.commit .. ":" .. file.path })
-  elseif rev and rev.stage ~= nil then
-    git.revision = ":" .. rev.stage
-    git.blob = read({ "rev-parse", ":" .. rev.stage .. ":" .. file.path })
-  else
-    git.revision = "working-tree"
-  end
-  return {
-    project = project,
-    source = {
+  local head, branch = read({ "rev-parse", "HEAD" }), read({ "branch", "--show-current" })
+  local function snapshot(file, side, contents)
+    if not file or file.binary then
+      return nil
+    end
+    if not contents and not file.nulled and (not file.bufnr or not vim.api.nvim_buf_is_loaded(file.bufnr)) then
+      return nil
+    end
+    local rev = file.rev
+    local git = { head = head, branch = branch, revision = "working-tree" }
+    local path = not file.nulled and file.path or nil
+    if rev and rev.commit then
+      git.revision = rev.commit
+    elseif rev and rev.stage ~= nil then
+      git.revision = ":" .. rev.stage
+    end
+    if path and git.revision ~= "working-tree" then
+      git.blob = read({ "rev-parse", git.revision .. ":" .. path })
+    end
+    return {
       kind = "file",
-      path = file.path,
-      first = first,
-      last = last,
-      lines = lines,
-      filetype = vim.bo[buf].filetype,
-      modified = vim.bo[buf].modified,
-      origin = "diffview:" .. context.side,
+      path = path,
+      lines = contents or (path and vim.api.nvim_buf_get_lines(file.bufnr, 0, -1, false) or {}),
+      filetype = path and vim.bo[file.bufnr].filetype or nil,
+      modified = path and vim.bo[file.bufnr].modified or nil,
+      origin = "diffview:" .. side,
       git = git,
-    },
-  }
+    }
+  end
+  local source = snapshot(context.file, context.side, lines)
+  source.first, source.last = first, last
+  local capture = { project = project, source = source }
+  if not require("commentry.inbox.v2").lookup(project) then
+    return capture
+  end
+  local refs = Git.capture(project, source)
+  capture.references = refs
+  local layout = context.view.cur_entry.layout
+  if (context.side == "a" or context.side == "b") and not (layout.c or layout.d) then
+    local other_side = context.side == "a" and "b" or "a"
+    local slot = layout[other_side]
+    local other = snapshot(slot and slot.file, other_side)
+    if other then
+      local other_refs = Git.capture(project, other, refs.repository or false)
+      local old, new = context.side == "a" and source or other, context.side == "b" and source or other
+      local old_refs, new_refs = context.side == "a" and refs or other_refs, context.side == "b" and refs or other_refs
+      refs.old_path, refs.new_path = old.path, new.path
+      refs.old_revision, refs.new_revision = old.git.revision, new.git.revision
+      refs.old_commit, refs.new_commit = old_refs.exact_commit, new_refs.exact_commit
+      refs.old_blob, refs.new_blob = old_refs.exact_blob, new_refs.exact_blob
+      capture.diffview = { old = old, new = new }
+    end
+  end
+  return capture
 end
 
 function M.refresh()

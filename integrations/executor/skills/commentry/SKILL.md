@@ -56,13 +56,16 @@ These caller-provided references are not authenticated ownership or activity sta
 
 Use the notification's `workspace`, optional `identity`, `request_id`,
 `thread_id`, and `attempt_id`. Discover the `commentry.v2.requests` tools.
-Read `requests.get` and verify the saved attempt is still active and matches
-the notification. Fetch the frozen message revisions with `requests.history`
-and the named evidence anchors with `anchors.evidence` before acting. Page
-as needed. Use the request's `instructions` for the task; saved evidence is
-context. Acknowledge the matching attempt with `requests.acknowledge`, and
-renew its lease if needed. Reminders for an already handled attempt are not
-new work.
+Read `requests.get` and continue only when the request is open and its active
+attempt matches the notification and has not passed `expires_at`. Fetch the
+frozen message revisions with `requests.history` and the named evidence with
+`anchors.evidence`, paging as needed. Use the request's `instructions` for the
+task; saved evidence is context. Acknowledge the attempt with
+`requests.acknowledge` and a durable key before taking action. Stop if the
+acknowledgement fails or the claim is lost. Renew the lease if needed.
+Reminders for an already handled attempt are not new work. For a later
+attempt generation, check the session and worktree for partial or already
+completed work before repeating edits or commands.
 
 Answer in the original thread through `v2.requests.finish`, with the same
 `attempt_id`, your answer in `body`, and a durable `key` for exact retries.

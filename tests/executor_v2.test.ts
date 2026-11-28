@@ -1105,6 +1105,61 @@ test("requests pin a long history by position without growing a thread row", asy
   assert.equal(old.items.length, 1);
 });
 
+test("thread summaries report lease deadlines and retry cannot revoke a live lease", async (t) => {
+  t.mock.timers.enable({
+    apis: ["Date"],
+    now: new Date("2026-01-01T00:00:00Z"),
+  });
+  const { api } = await fixture(t);
+  const { id: thread_id } = await api("threads.create", {
+    title: "Keep the original assignment",
+    message: { body: "Original instructions" },
+  });
+  const request = await api("requests.send", { thread_id });
+  const { attempt, cursor } = await api("requests.claim", {
+    request_id: request.id,
+    lease_ms: 1000,
+  });
+  const summary = (await api("threads.list")).items[0];
+  assert.equal(summary.delivery, "not_fetched");
+  assert.equal(summary.delivery_attempt_id, attempt.id);
+  assert.equal(summary.delivery_expires_in_ms, 1000);
+  const retry = {
+    request_id: request.id,
+    expected_route: request.cursor,
+    expected_attempt: attempt.id,
+    expired_only: true,
+  };
+  await assert.rejects(
+    api("requests.assign", retry),
+    /delivery has not expired/,
+  );
+  t.mock.timers.tick(1000);
+  assert.deepEqual((await api("changes", { after: cursor })).items, []);
+  const { thread } = await api("threads.get", { thread_id });
+  assert.equal(thread.delivery, "needs_attention");
+  assert.equal(thread.delivery_attempt_id, attempt.id);
+  assert.equal(thread.delivery_expires_in_ms, null);
+
+  await api("requests.assign", retry);
+  const { attempt: next } = await api("requests.claim", {
+    request_id: request.id,
+  });
+  assert.equal(next.generation, 2);
+  assert.notEqual(next.id, attempt.id);
+  const { items } = await api("requests.attempts", { request_id: request.id });
+  assert.deepEqual(
+    items.map(({ status }) => status),
+    ["expired", "active"],
+  );
+  assert.equal((await api("requests.list", { thread_id })).items.length, 1);
+  assert.equal(
+    (await api("requests.history", { thread_id, request_id: request.id }))
+      .items[0].body,
+    "Original instructions",
+  );
+});
+
 test("leases expire and a handoff preserves frozen context while revoking the observed attempt", async (t) => {
   t.mock.timers.enable({
     apis: ["Date"],

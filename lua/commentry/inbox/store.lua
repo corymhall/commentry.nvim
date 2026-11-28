@@ -94,20 +94,24 @@ function M.locations(project)
 end
 
 function M.create(input, opts)
-  input = vim.deepcopy(input or {})
-  input.project = Source.project(input.project ~= "" and input.project or nil)
+  input = input or {}
+  local project = Source.project(input.project ~= "" and input.project or nil)
   if not input.inbox and not (opts and opts.legacy) then
-    local scope, err = V2.lookup(input.project)
+    local scope, err = V2.lookup(project)
     if err then
       return nil, err
     end
     if scope then
+      -- The v2 serializer only reads these buffers and clips the evidence.
       return V2.create(scope, input, opts and opts.key or V2.key())
     end
   end
+  input = vim.deepcopy(input)
+  input.project = project
   if input.source and type(input.source.git) == "table" and vim.tbl_isempty(input.source.git) then
     input.source.git = vim.empty_dict()
   end
+  input.references, input.diffview = nil, nil
   input.action = "create"
   return request("rpc", input, opts)
 end

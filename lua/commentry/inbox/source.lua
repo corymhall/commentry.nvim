@@ -1,3 +1,4 @@
+local Git = require("commentry.inbox.git_reference")
 local M = {}
 
 local function relative(root, path)
@@ -8,12 +9,7 @@ local function relative(root, path)
   end
 end
 
-local function git(root, args)
-  local command = { "git", "-C", root }
-  vim.list_extend(command, args)
-  local result = vim.system(command, { text = true }):wait()
-  return result.code == 0 and vim.trim(result.stdout) or nil
-end
+local git = Git.value
 
 function M.project(directory)
   local path = vim.fs.normalize(vim.fn.fnamemodify(directory or vim.fn.getcwd(), ":p"))
@@ -39,23 +35,26 @@ function M.capture(bufnr, first, last)
   if not relative_path then
     return nil, "File is outside the current project"
   end
-  return {
-    project = project,
-    source = {
-      kind = "file",
-      path = relative_path,
-      first = first,
-      last = last,
-      lines = contents,
-      filetype = vim.bo[bufnr].filetype,
-      modified = vim.bo[bufnr].modified,
-      git = {
-        head = git(project, { "rev-parse", "HEAD" }),
-        branch = git(project, { "branch", "--show-current" }),
-        blob = git(project, { "rev-parse", "HEAD:" .. relative_path }),
-      },
+  local head = git(project, { "rev-parse", "HEAD" })
+  local source = {
+    kind = "file",
+    path = relative_path,
+    first = first,
+    last = last,
+    lines = contents,
+    filetype = vim.bo[bufnr].filetype,
+    modified = vim.bo[bufnr].modified,
+    git = {
+      head = head,
+      branch = git(project, { "branch", "--show-current" }),
+      blob = head and git(project, { "rev-parse", head .. ":" .. relative_path }) or nil,
     },
   }
+  local capture = { project = project, source = source }
+  if require("commentry.inbox.v2").lookup(project) then
+    capture.references = Git.capture(project, source)
+  end
+  return capture
 end
 
 local function slice(contents, first, last)
@@ -107,9 +106,27 @@ local function map_line(line, hunks, ending)
   return math.max(1, line + offset)
 end
 
+local function expand_excerpt(thread, source)
+  local original = Git.lines(thread.project, source.git and source.git.exact_blob)
+  if not original then
+    return source
+  end
+  for index, line in ipairs(source.lines) do
+    if original[source.excerpt_first + index - 1] ~= line then
+      return source
+    end
+  end
+  local full = vim.tbl_extend("force", source, { lines = original })
+  full.excerpt_first = nil
+  return full
+end
+
 function M.compare(thread, mode, context)
   context = context or 4
   local source = thread.source
+  if source.excerpt_first and context > 4 then
+    source = expand_excerpt(thread, source)
+  end
   if source.kind ~= "file" then
     return { lines = source.lines, label = "Original capture / no file anchor", filetype = "text", outdated = false }
   end
@@ -207,7 +224,10 @@ function M.sections(thread, context)
       collapsed = collapsed or false,
     }
   end
-  local comparisons = thread.comparisons or {}
+  local comparisons, patches = {}, {}
+  for _, event in ipairs(thread.comparisons or {}) do
+    table.insert(event.patch and patches or comparisons, event)
+  end
   local primary = comparisons[1]
   for _, event in ipairs(comparisons) do
     if event.id == thread.primary_comparison then
@@ -293,6 +313,12 @@ function M.sections(thread, context)
       source.kind == "file" or #source.lines > 6
     )
   end
+  for _, event in ipairs(patches) do
+    add("patch:" .. event.id, event.label, "Saved with the original selection", {
+      lines = vim.split(event.patch, "\n", { plain = true }),
+      filetype = "diff",
+    }, nil, true)
+  end
   if #sections == 0 then
     add("empty", "Project conversation", "No code or excerpt attached", { lines = {}, filetype = "text" })
   end
@@ -340,7 +366,14 @@ function M.locate(thread, contents)
         return nil
       end
       for start = 1, #current - #block + 1 do
-        if vim.deep_equal(slice(current, start, start + #block - 1), block) then
+        local matches = true
+        for index, line in ipairs(block) do
+          if current[start + index - 1] ~= line then
+            matches = false
+            break
+          end
+        end
+        if matches then
           if found then
             return nil
           end

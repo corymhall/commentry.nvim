@@ -145,7 +145,7 @@ function M.send_all(project)
   return result
 end
 
-function M.workspace_delivery(project, scope, action, id, mode, done)
+function M.workspace_delivery(project, scope, action, id, mode, done, attempt)
   local args = {
     "agent",
     "--project",
@@ -166,6 +166,9 @@ function M.workspace_delivery(project, scope, action, id, mode, done)
   end
   if mode then
     vim.list_extend(args, { "--mode", mode })
+  end
+  if attempt then
+    vim.list_extend(args, { "--attempt-id", attempt })
   end
   Store.command(args, { timeout = 120000 }, function(result, err)
     if not result then

@@ -159,6 +159,16 @@ An anchor points to exactly one version or message revision. Optional
 in text. Comparisons point to an ordered pair of anchors. Metadata reads omit
 artifact content. Clients fetch one version at a time.
 
+New Neovim captures use `text/plain; excerpt=1` for a partial file, including
+excerpts starting on line 1. `first_line` locates the saved text and the anchor
+selects the exact captured code. In `capture.git`, `exact_blob` and
+`exact_commit` are verified pointers when present; `head` and `revision` can
+instead describe a working-tree or index baseline. `repository` contains a
+credential-free origin identity when available. A `text/x-diff` artifact
+with origin `diffview:patch` retains the focused patch and its old and new
+paths and Git provenance. Read the saved evidence first. Use the pointers
+for extra context only when the corresponding objects are available.
+
 `requests.create` accepts a thread, instructions, and an optional recipient
 actor or session. Leaving the recipient empty makes it available for claims.
 Steering requires a session recipient. An ordered list of history windows can
@@ -173,12 +183,17 @@ lease is active. `finish` adds a result message and settles the active
 attempt in one transaction. Expired and superseded attempts cannot finish.
 `requests.assign` compares the request's `route_seq` and observed
 `expected_attempt` before changing the route. It revokes that active attempt
-and preserves the submitted context. The request keeps its mode if omitted.
+and preserves the submitted context. Use `expired_only: true` to reject a
+retry when that attempt is still live. The request keeps its mode if omitted.
 Session registrations and bindings carry the runtime's opaque session ID.
 An external client drives invocation
 and uses the request ID to correlate work with its runtime submission.
 
 Thread lists return summaries. Reuse `next` as `after_id` when present.
+`delivery_attempt_id` identifies the attempt shown in a summary.
+`delivery_expires_in_ms` is the time remaining at the server's read, or null
+when there is no live lease. Clients can recheck after that interval even if
+the change feed is quiet. A deadline passing does not itself create an event.
 `messages.list` reads forward with `after`. `messages.recent` starts with
 newest messages and reads backward with `before`. Pass the first page's
 `snapshot` with subsequent pages for the same historical view. Use the

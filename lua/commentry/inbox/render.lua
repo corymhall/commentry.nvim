@@ -76,7 +76,7 @@ local delivery_status = {
   needs_attention = {
     "Needs attention",
     "Warning",
-    "Agent delivery expired. Inspect the existing agent before trying again.",
+    "Agent delivery expired. Inspect partial work before retrying with t.",
   },
 }
 

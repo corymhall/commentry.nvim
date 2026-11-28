@@ -22,6 +22,8 @@ type ThreadSummary = Omit<Thread, "draft_state"> & {
   unread: number;
   unsent: number;
   delivery: string | null;
+  delivery_attempt_id: string | null;
+  delivery_expires_in_ms: number | null;
 };
 type RequestRow = {
   id: string;
@@ -877,6 +879,12 @@ export function resolveThread(
 }
 
 const viewer = "WITH viewer(actor,now) AS (VALUES (?,?))";
+const threadDelivery = `LEFT JOIN v2_requests work
+  ON (work.workspace_id,work.id)=(t.workspace_id,(
+    SELECT w.id FROM v2_requests w WHERE (w.workspace_id,w.thread_id)=(t.workspace_id,t.id)
+    AND w.state='open' ORDER BY w.created_seq LIMIT 1))
+  LEFT JOIN v2_attempts attempt ON (attempt.workspace_id,attempt.request_id)=(work.workspace_id,work.id)
+    AND attempt.status='active'`;
 const threadProjection = `t.id,t.title,t.project_id,t.actor_id,t.resolved,t.last_change,
   t.draft_state='pending' AS pending,
   (exists(SELECT 1 FROM v2_unread_overrides u
@@ -893,12 +901,11 @@ const threadProjection = `t.id,t.title,t.project_id,t.actor_id,t.resolved,t.last
     FROM v2_messages m WHERE (m.workspace_id,m.thread_id,m.actor_id)=(t.workspace_id,t.id,viewer.actor)
       AND NOT EXISTS(SELECT 1 FROM v2_requests w WHERE w.workspace_id=m.workspace_id AND w.result_message_id=m.id)
     ORDER BY m.position DESC LIMIT 1),0) AS unsent,
-  (SELECT CASE WHEN a.id IS NULL THEN 'queued'
-    WHEN a.expires_at<=viewer.now THEN 'needs_attention'
-    WHEN a.received_at IS NULL THEN 'not_fetched' ELSE 'awaiting_answer' END
-    FROM v2_requests w LEFT JOIN v2_attempts a ON (a.workspace_id,a.request_id)=(w.workspace_id,w.id) AND a.status='active'
-    WHERE (w.workspace_id,w.thread_id)=(t.workspace_id,t.id) AND w.state='open'
-    ORDER BY w.created_seq LIMIT 1) AS delivery`;
+  CASE WHEN work.id IS NULL THEN NULL WHEN attempt.id IS NULL THEN 'queued'
+    WHEN attempt.expires_at<=viewer.now THEN 'needs_attention'
+    WHEN attempt.received_at IS NULL THEN 'not_fetched' ELSE 'awaiting_answer' END AS delivery,
+  attempt.id AS delivery_attempt_id,
+  CASE WHEN attempt.expires_at>viewer.now THEN attempt.expires_at-viewer.now END AS delivery_expires_in_ms`;
 
 function summary(t: ThreadSummary) {
   return {
@@ -914,7 +921,7 @@ export function threadGet(ctx: Scope, thread: string) {
   const snapshot = head(ctx);
   const found = ctx.sql
     .exec<ThreadSummary>(
-      `${viewer} SELECT ${threadProjection} FROM v2_threads t CROSS JOIN viewer
+      `${viewer} SELECT ${threadProjection} FROM v2_threads t CROSS JOIN viewer ${threadDelivery}
        WHERE t.workspace_id=? AND t.id=? AND t.draft_state<>'discarded'`,
       ctx.actor,
       Date.now(),
@@ -957,7 +964,7 @@ export function threadList(
   const project = input.project_id ? " AND t.project_id=?" : "";
   const items = ctx.sql
     .exec<ThreadSummary>(
-      `${viewer} SELECT ${threadProjection} FROM ${from.tables} CROSS JOIN viewer
+      `${viewer} SELECT ${threadProjection} FROM ${from.tables} CROSS JOIN viewer ${threadDelivery}
        WHERE ${from.predicate}${project} AND t.draft_state<>'discarded'
        ORDER BY ${from.sort} LIMIT ?`,
       ctx.actor,
@@ -2157,6 +2164,7 @@ export function assign(
     request_id: string;
     expected_route: number;
     expected_attempt?: string;
+    expired_only?: boolean;
   },
 ) {
   const request = row<RequestRow>(ctx, "requests", input.request_id);
@@ -2169,8 +2177,8 @@ export function assign(
     "request assignment has changed",
   );
   const active = ctx.sql
-    .exec<{ id: string }>(
-      "SELECT id FROM v2_attempts WHERE workspace_id=? AND request_id=? AND status='active'",
+    .exec<{ id: string; expires_at: number }>(
+      "SELECT id,expires_at FROM v2_attempts WHERE workspace_id=? AND request_id=? AND status='active'",
       ctx.workspace,
       request.id,
     )
@@ -2179,8 +2187,14 @@ export function assign(
     active?.id === input.expected_attempt,
     "request attempt has changed",
   );
+  if (input.expired_only)
+    requireThat(
+      active && active.expires_at <= Date.now(),
+      "delivery has not expired",
+    );
   const mode = recipient(ctx, { ...input, mode: input.mode ?? request.mode });
-  if (active) endActiveAttempt(ctx, request, "canceled");
+  if (active)
+    endActiveAttempt(ctx, request, input.expired_only ? "expired" : "canceled");
   const cursor = change(ctx, "request.assigned", request.id, request.thread_id);
   ctx.sql.exec(
     "UPDATE v2_requests SET recipient_actor_id=?,recipient_session_id=?,mode=?,route_seq=? WHERE workspace_id=? AND id=?",

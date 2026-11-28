@@ -121,6 +121,8 @@ const thread = object({
   pending: boolean(),
   unsent: boolean(),
   delivery: nullableText,
+  delivery_attempt_id: nullableText,
+  delivery_expires_in_ms: nullableNumber,
 });
 const messageFields = {
   body: string(),
@@ -829,11 +831,12 @@ export const v2 = router<Query, Mutation>({
     ),
     assign: writeTool(
       "requests.assign",
-      "Change the recipient and revoke a matched active lease. The mode stays the same unless supplied.",
+      "Change the recipient and revoke a matched active lease. Use expired_only to retry only an expired attempt. The mode stays the same unless supplied.",
       writeInput({
         request_id: text,
         expected_route: number(),
         expected_attempt: optionalText,
+        expired_only: boolean().optional(),
         ...recipient,
       }),
       cursor,

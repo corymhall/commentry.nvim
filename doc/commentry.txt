@@ -46,7 +46,16 @@ BOUND WORKSPACE PROJECTS                           *commentry.inbox-v2*
     capture, pending comment, reply and agent delivery controls. Reopening
     the view restores the last selection without marking it read. Press
     Enter to mark the displayed version read. Neovim checks for updates
-    while the inbox is active.
+    while the inbox is active. Expired deliveries show Needs attention
+    without a manual refresh. After checking for partial work, press t to
+    retry the saved request with the attached agent. Expiry does not resend.
+
+    New file comments save the selection and up to 16 nearby lines on each
+    side. Press e for expanded context. A verified Git blob can supply the
+    original file from the local repository, without a fetch. Two-sided
+    Diffview captures also retain the focused patch when it fits, folded in
+    the source pane. The selected text must fit within 256 KiB. Existing
+    captures and the original inbox are unchanged.
 
 :Commentry inbox unbind
     Remove the local checkout binding, without changing any inbox data.
@@ -68,9 +77,12 @@ NAMED INBOXES
     read state and resolution work normally. These inboxes share the configured
     backend and do not introduce cross-account sharing or new permissions.
 
-    CLI submission and listing: >
-      commentry create --inbox agent-friction --project /path/to/project --body "Slow discovery"
-      commentry list --inbox agent-friction
+    Executor CLI submission and listing: >
+      printf '%s\n' '{"inbox":"agent-friction","project":"/path/to/project",' \
+        '"body":"Slow discovery"}' |
+        executor call tools.commentry.create --input-file -
+      printf '%s\n' '{"inbox":"agent-friction"}' |
+        executor call tools.commentry.list --input-file -
 <
     Executor create/list/changes and publication manifests accept optional inbox.
     Publish with a durable request_id for safe retries. Receipt lookups use the
@@ -178,8 +190,8 @@ Agents may instead attach an excerpt with excerpt_first, the absolute file line
 of lines[0]. first/last remain absolute selection coordinates, contained within
 the excerpt. Omitted excerpt_first means the entire file starts at line 1.
 Unchanged excerpts follow unique code matches. Changed or ambiguous matches
-stay visible as saved excerpts and gf does not guess a destination. Neovim's
-file selections continue to capture full snapshots automatically.
+stay visible as saved excerpts and gf does not guess a destination. Unbound
+Neovim inboxes continue to capture full snapshots automatically.
 
 The source pane contains saved comparisons, every code attachment and original
 context together. The chosen primary comparison appears first and supporting

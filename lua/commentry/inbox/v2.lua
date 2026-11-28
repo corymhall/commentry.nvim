@@ -236,6 +236,7 @@ function M.summary(thread, checkout, scope)
     pending = thread.pending,
     unsent = thread.unsent,
     delivery = type(thread.delivery) == "string" and thread.delivery or nil,
+    delivery_attempt_id = type(thread.delivery_attempt_id) == "string" and thread.delivery_attempt_id or nil,
   }
 end
 
@@ -263,12 +264,14 @@ local create_program = [[
 const api = tools.commentry.v2;
 const access = { workspace: input.workspace, identity: input.identity };
 const draft = input.draft;
-let anchor;
-if (input.capture) {
-  const v = await api.artifacts.save({ ...access, ...input.capture, key: draft.key + '/capture' });
-  anchor = await api.anchors.create({ ...access, version_id: v.id, start: input.start, end: input.end, key: draft.key + '/anchor' });
+if (input.evidence) {
+  draft.anchors = [];
+  for (const entry of input.evidence) {
+    const v = await api.artifacts.save({ ...access, ...entry.capture, key: entry.key + '/capture' });
+    const anchor = await api.anchors.create({ ...access, version_id: v.id, start: entry.start, end: entry.end, key: entry.key + '/anchor' });
+    draft.anchors.push(anchor.id);
+  }
 }
-if (anchor) draft.anchors = [anchor.id];
 return await api.threads.create({ ...access, ...draft });
 ]]
 
@@ -277,14 +280,24 @@ function M.title(body)
 end
 
 function M.create(scope, input, key)
-  local capture, start, finish = Evidence.capture(input.source)
+  local capture, start, finish, evidence_err = Evidence.capture(input.source, input.references)
+  if evidence_err then
+    return nil, evidence_err
+  end
+  local evidence, patch_warning = {}, nil
+  if capture then
+    evidence[1] = { capture = capture, start = start, ["end"] = finish, key = key }
+    local patch
+    patch, patch_warning = Evidence.patch(input.diffview, input.source, input.references)
+    if patch then
+      evidence[#evidence + 1] = { capture = patch, key = key .. "/patch" }
+    end
+  end
   local origin = input.source and input.source.origin and input.source.origin:match("^thread:(.+)$")
   local args = {
     workspace = scope.workspace,
     identity = scope.identity,
-    capture = capture,
-    start = start,
-    ["end"] = finish,
+    evidence = #evidence > 0 and evidence or nil,
     draft = {
       key = key,
       title = M.title(input.body),
@@ -301,24 +314,28 @@ function M.create(scope, input, key)
   if #program <= 65536 then
     result, err = Executor.execute(program)
   else
-    if capture then
-      capture.key = key .. "/capture"
-      local version, save_err = M.call(scope, "artifacts.save", capture)
+    for _, entry in ipairs(evidence) do
+      local artifact = vim.tbl_extend("force", entry.capture, { key = entry.key .. "/capture" })
+      local version, save_err = M.call(scope, "artifacts.save", artifact)
       if not version then
         return nil, save_err
       end
       local anchor, anchor_err = M.call(scope, "anchors.create", {
         version_id = version.id,
-        start = start,
-        ["end"] = finish,
-        key = key .. "/anchor",
+        start = entry.start,
+        ["end"] = entry["end"],
+        key = entry.key .. "/anchor",
       })
       if not anchor then
         return nil, anchor_err
       end
-      args.draft.anchors = { anchor.id }
+      args.draft.anchors = args.draft.anchors or {}
+      args.draft.anchors[#args.draft.anchors + 1] = anchor.id
     end
     result, err = M.call(scope, "threads.create", args.draft)
+  end
+  if result and patch_warning then
+    require("commentry.util").warn(patch_warning)
   end
   return result and result.id or nil, err
 end

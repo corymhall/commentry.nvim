@@ -654,6 +654,10 @@ local function refresh_workspace(view, select_id, opts)
     cached[id] = history.cursor
   end
   local thread = selected(view)
+  -- A quiet change feed cannot report the passage of time. Recheck the
+  -- catalog at the next normal-mode poll after a reported deadline.
+  local expiry_due = sync.delivery_check and vim.uv.now() >= sync.delivery_check
+  local use_feed = opts.poll and (not expiry_due or vim.api.nvim_get_mode().mode ~= "n")
   sync.catalog = true
   if not view.location_threads then
     view.loading = true
@@ -667,7 +671,7 @@ local function refresh_workspace(view, select_id, opts)
       selected = thread and thread.id,
       default_open = view.filter == "open",
       pinned = view.pin_id,
-      after = opts.poll and sync.cursor or nil,
+      after = use_feed and sync.cursor or nil,
       cached = cached,
     },
     sync.members,
@@ -693,8 +697,14 @@ local function refresh_workspace(view, select_id, opts)
         local saved = sync.cursor == nil and sync.saved.cursor
         sync.cursor = type(saved) == "number" and math.max(0, math.min(math.floor(saved), result.cursor))
           or result.cursor
-        local found
+        local found, next_delivery
+        local now = vim.uv.now()
         local threads = vim.tbl_map(function(row)
+          local remaining = row.delivery_expires_in_ms
+          if type(remaining) == "number" and remaining > 0 then
+            local deadline = now + remaining
+            next_delivery = next_delivery and math.min(next_delivery, deadline) or deadline
+          end
           if row.id == select_id then
             found = true
           end
@@ -708,6 +718,7 @@ local function refresh_workspace(view, select_id, opts)
           end
           return summary
         end, result.threads)
+        sync.delivery_check = next_delivery
         if select_id and not found then
           sync.opening = nil
           if opts.focus then
@@ -1287,15 +1298,24 @@ function M.open(scope, opts)
             return
           end
           if thread.workspace then
-            if thread.delivery ~= "needs_attention" then
+            local attempt = thread.delivery_attempt_id
+            if thread.delivery ~= "needs_attention" or not attempt then
               Util.info("No expired deliveries in this thread")
               return
             end
-            vim.ui.select({ "Keep failed", "Retry request" }, {
+            vim.ui.select({ "Keep expired", "Retry request" }, {
               prompt = "Inspect partial work before retrying the same request",
             }, function(choice)
               if choice == "Retry request" then
-                Agent.workspace_delivery(thread.project, thread.workspace, "handoff", thread.id, nil, refresh_delivery)
+                Agent.workspace_delivery(
+                  thread.project,
+                  thread.workspace,
+                  "retry",
+                  thread.id,
+                  nil,
+                  refresh_delivery,
+                  attempt
+                )
               end
             end)
             return
@@ -1316,7 +1336,7 @@ function M.open(scope, opts)
           end
           Util.info("No failed requests in this thread")
         end,
-        "Retry a failed request after inspecting partial work",
+        "Retry a failed or expired request after inspecting partial work",
       },
       d = {
         function()
@@ -1489,7 +1509,7 @@ function M.open(scope, opts)
               "gn      Notify again or explicitly hand off outstanding work",
               "S       Attach an existing project agent",
               "a       Attached agent status and delivery",
-              "t       Retry a failed request",
+              "t       Retry a failed or expired request",
               "d       Remove the oldest pending queue request",
               "Ctrl-d  Save and send from the composer",
             })

@@ -53,12 +53,18 @@ For a bound checkout, Neovim's regular project inbox uses the
 [conversation API v2](../integrations/executor/README.md#conversation-api-v2).
 It loads thread summaries separately from selected history and evidence, keeps
 an incremental cursor, and acknowledges only displayed history. Neovim encodes
-code selections as anchors into immutable artifact versions. Pending drafts and
-explicit unread flags are shared workspace state.
+code selections as anchors into immutable excerpts. It can record a verified
+Git blob and commit for wider context, and saves intersecting Diffview hunks
+as a second evidence anchor. Clients resolve Git pointers locally; Executor
+stores the saved excerpt and provenance without reading a repository. Pending
+drafts and explicit unread flags are shared workspace state.
 
 The host adapter uses `commentry agent inbox-v2` for v2 sends, claims, and
-native delivery. Agent selection is shared with the original local controls;
-attaching from a bound inbox does not dispatch original requests. Agents fetch
-and finish a `COMMENTRY_BATCH_V2` delivery through the v2 API. Unbound project
+native delivery. Neovim rechecks delivery at the next poll after a reported
+lease deadline. An explicit retry matches the expired attempt and claims the
+same saved work again. Agent selection is shared with the original local
+controls; attaching from a bound inbox does not dispatch original requests.
+Agents fetch and finish a `COMMENTRY_BATCH_V2` delivery through the v2 API.
+Unbound project
 inboxes, named inboxes, the all-project legacy view, and Pi's original inbox
 tools remain separate. Neither a deploy nor a checkout binding migrates history.

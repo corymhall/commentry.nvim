@@ -29,11 +29,14 @@ Neovim's current project as its origin. Named inboxes support replies, read stat
 and resolution, but no agent queue or delivery. They share the configured backend;
 this does not introduce cross-account sharing or new permissions.
 
-Submit through the CLI or Executor API independently of any harness hook:
+Submit and list items through Executor, without a harness hook:
 
 ```sh
-commentry create --inbox agent-friction --project /path/to/project --author agent --body "Discovery required five calls."
-commentry list --inbox agent-friction
+printf '%s\n' '{"inbox":"agent-friction","project":"/path/to/project",' \
+  '"author":"agent","body":"Discovery required five calls."}' |
+  executor call tools.commentry.create --input-file -
+printf '%s\n' '{"inbox":"agent-friction"}' |
+  executor call tools.commentry.list --input-file -
 ```
 
 JSON requests and publication manifests accept the same optional `inbox` field.
@@ -137,7 +140,7 @@ For example, a selection at line 401 can use `first=401`, `last=401`,
 `excerpt_first=400` and three lines of text. Omitting `excerpt_first` retains
 the complete-file format. Excerpts follow uniquely matching code. Changed or
 ambiguous locations remain saved excerpts instead of guessing a destination.
-Neovim's own file captures continue to save complete snapshots automatically.
+Neovim's original (unbound) inbox continues to save complete file snapshots.
 
 The source pane shows saved agent comparisons, every attached code location,
 and the original context together. A review's chosen primary comparison appears
@@ -217,6 +220,20 @@ Opening the inbox restores the previous selection without marking it read.
 `:Commentry inbox THREAD_ID` opens a specific workspace conversation. The
 inbox checks for updates while active. Read positions and explicit unread
 flags follow the Executor membership across clients.
+
+An expired delivery shows **Needs attention** at the next inbox refresh, even
+if the conversation did not change. After checking for partial work, press
+`t` to send the same saved request to the attached agent with a fresh claim.
+Expiry never resends work automatically.
+
+New file comments save the exact selected text and up to 16 nearby lines on
+both sides, rather than uploading the entire file. A matching local Git blob
+is recorded as a pointer to the full version. Press `e` in the inbox to use
+it as the baseline when available; this does not fetch from a remote. Unsaved
+changes still use the captured text. For two-sided Diffview captures, the
+intersecting hunks are saved as folded evidence in the source pane. Oversized
+hunks can be omitted without losing the selection. The selection itself must
+fit within one 256 KiB artifact. Existing captures are unchanged.
 
 Binding does not move existing inbox history. Unbound checkouts, `inbox all`,
 and named inboxes still use the original operations. `:Commentry inbox unbind`
