@@ -3,10 +3,18 @@
 import { registerHooks } from "node:module";
 
 const app = new URL("../integrations/executor/", import.meta.url).href;
+const tests = new URL("./", import.meta.url).href;
 registerHooks({
   resolve(specifier, context, nextResolve) {
+    if (specifier === "apps/host" && context.parentURL?.startsWith(tests)) {
+      return nextResolve(specifier, {
+        ...context,
+        parentURL: new URL("index.ts", app).href,
+      });
+    }
     if (
       context.parentURL?.startsWith(app) &&
+      context.parentURL.endsWith(".ts") &&
       specifier.startsWith("./") &&
       specifier.endsWith(".js")
     ) {

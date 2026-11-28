@@ -2,9 +2,10 @@ import { DatabaseSync } from "node:sqlite";
 import { readFileSync } from "node:fs";
 import type { SQL } from "../integrations/executor/inbox.ts";
 
-export function database(filename = ":memory:") {
+export function database(filename = ":memory:", initialize = true) {
   const db = new DatabaseSync(filename);
   if (
+    initialize &&
     !db
       .prepare(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='threads'",
@@ -22,6 +23,7 @@ export function database(filename = ":memory:") {
     );
   // Existing trial databases may already have the inbox tables.
   if (
+    initialize &&
     !db
       .prepare(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='publications'",
@@ -38,6 +40,7 @@ export function database(filename = ":memory:") {
       ),
     );
   if (
+    initialize &&
     !db
       .prepare("PRAGMA table_info(threads)")
       .all()
@@ -54,8 +57,12 @@ export function database(filename = ":memory:") {
     );
   const sql = {
     exec(query: string, ...args: (string | number | null)[]) {
-      const statement = db.prepare(query),
-        rows = statement.all(...args);
+      const statement = db.prepare(query);
+      // Executor accepts a complete migration script as one SQL call.
+      const script =
+        args.length === 0 &&
+        query.slice(statement.sourceSQL.length).trim() !== "";
+      const rows = script ? (db.exec(query), []) : statement.all(...args);
       return {
         toArray: () => rows,
         one: () => {
@@ -80,5 +87,12 @@ export function database(filename = ":memory:") {
       }
     },
   } as unknown as SQL;
-  return { sql, close: () => db.close() };
+  return {
+    sql,
+    storage: {
+      sql: { exec: sql.exec.bind(sql) },
+      transactionSync: sql.transaction.bind(sql),
+    },
+    close: () => db.close(),
+  };
 }

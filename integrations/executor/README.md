@@ -50,3 +50,144 @@ snapshot, verify it, then select the remote backend. Imports preserve IDs,
 timestamps and original captures. A conflicting existing thread aborts its
 entire batch. The legacy Go store remains available for explicit export and
 offline tests, and does not share writes with a configured Executor inbox.
+
+## Conversation API v2
+
+The versioned tools live under `commentry.v2`. Migration
+`0004_conversations_v2.sql` installs the conversation tables.
+`0005_delivery_receipts_and_recovery.sql` adds expiring empty-poll receipts and
+membership recovery history. Start a v2 workspace with `v2.workspaces.create`.
+The original inbox tools use Executor app access. An independent Executor app
+installation can host shared v2 workspaces apart from a private legacy inbox.
+Keep the applied migrations in the deployment bundle when rolling back app code.
+
+### Identity and access
+
+Authorize each client with the same Executor user to access the same
+Commentry workspaces. Executor associates that user with a **Commentry
+workspace membership** account. The account has zero credential fields.
+Commentry derives its public membership fingerprint from the account ID that
+Executor assigned during provisioning.
+
+Provision one account for each new caller. With the caller's authenticated
+Executor connection, use `appAccounts.userGet` for `commentryIdentity` to
+check for an existing link. If one is missing, link an existing account of
+that provider or call `appAccounts.userConnect` for that requirement and
+submit the returned connection with `accounts.submit`, `method: "executor"`,
+and `fields: {}`. The Executor Accounts tab can also complete the empty form.
+Once linked, the account follows the user across their Executor clients.
+
+`v2.identities` returns shareable fingerprints for the caller's linked
+accounts. Creating a workspace grants the selected identity the owner role.
+An owner can add a member by fingerprint with `v2.members.add`. The
+`owner`, `member`, and `reader` roles control writes. Readers can update their
+own read position. Revocation preserves attribution on existing records.
+
+Use `v2.workspaces.list` to discover available workspaces and actor IDs.
+Pass `workspace` to scoped operations. Supply `identity` with the fingerprint
+when multiple linked identities belong to that workspace. All references,
+including indirect links and historical context, must stay within the same
+workspace. Projects and collections organize records inside that boundary.
+
+#### Recover a workspace membership
+
+The Executor app operator can restore access if a linked account record was
+replaced. The affected user provisions the new account under their normal
+Executor sign-in and reads its fingerprint with `v2.identities`. Verify the
+replacement with the affected user. The previous workspace listing provides
+the workspace ID, actor ID and previous fingerprint. These values are also in
+the `v2_members` table in the deployment's SQLite backup.
+
+Include a single `membership-recovery.json` file at the root of the deployed
+app source with those values.
+
+```json
+{
+  "workspace": "<workspace ID>",
+  "actor_id": "<actor ID>",
+  "previous_fingerprint": "<previous account fingerprint>",
+  "replacement_fingerprint": "<replacement account fingerprint>"
+}
+```
+
+The signed-in user calls `v2.members.recover` with the workspace and actor IDs.
+The app verifies the replacement against the caller's linked accounts and
+rebinds the existing actor in one transaction. Its role, authored history,
+read positions and conversation write receipts follow that actor. Repeating
+the call recovers its original result. Remove the grant file from the app
+source and deploy the normal bundle after recovery.
+
+### Operations
+
+| Group | API |
+| --- | --- |
+| Identity | `identities`, `workspaces.create/list`, `members.add/remove/list/recover` |
+| Organization | `projects.create/list`, `repositories.create/list`, `collections.create/list` |
+| Discussion | `threads.create/publish/get/list/resolve/link/links/collect/attach/anchors/seen` |
+| Messages | `messages.post/revise/get/revision/list/recent` |
+| Evidence | `artifacts.save/version/versions`, `anchors.create/get`, `comparisons.create/list` |
+| Sessions | `sessions.register/bind/list` |
+| Work | `requests.create/get/list/history/claim/acknowledge/renew/release/finish/cancel/assign/attempts` |
+| Sync | `changes` |
+
+Conversation writes use a caller-generated idempotency `key`, scoped to the
+workspace and actor. Retry with the same operation, key and payload to
+recover the original receipt. Reusing a retained key for different input
+fails. Each new claim poll uses a fresh key. An empty poll keeps its receipt
+for 60 seconds so a transport retry can recover the empty result. A repeat
+after that window can claim eligible work. Changes and receipts commit in the
+same transaction as the mutation.
+
+A thread holds the discussion and can appear in multiple collections.
+`threads.publish` creates up to 25 separately reviewable threads atomically.
+`messages.post` accepts a stable `reply_to` message ID and optional exact
+anchors. `messages.revise` checks `expected_revision` and creates a new
+revision. Existing anchors still resolve to the earlier revision. Pass
+`origin: { thread_id, anchor_id }` to `threads.create` to extract a linked
+discussion. Use `threads.links` with `incoming: true` to discover it from its
+origin.
+
+`artifacts.save` stores one immutable version. Repository ID, relative path,
+revision, base revision, diff side, and first line describe its provenance.
+Text and base64 content are supported up to 256 KiB of encoded input per
+version. Message bodies and work instructions are bounded to 16 KiB UTF-8.
+An anchor points to exactly one version or message revision. Optional
+`start` and `end` select a half-open range of zero-based Unicode code points
+in text. Comparisons point to an ordered pair of anchors. Metadata reads omit
+artifact content. Clients fetch one version at a time.
+
+`requests.create` accepts a thread, instructions, and an optional recipient
+actor or session. Leaving the recipient empty makes it available for claims.
+Steering requires a session recipient. An ordered list of history windows can
+include several threads. Each window uses exclusive `after` and inclusive
+`through` message positions. By default the request pins the requesting
+thread through the current workspace cursor. Pass evidence anchors explicitly.
+`requests.history` always uses the revisions present at submission.
+
+A claim returns an attempt ID, generation, and lease deadline. Call
+`requests.acknowledge` to record receipt. Use `renew` or `release` while the
+lease is active. `finish` adds a result message and settles the active
+attempt in one transaction. Expired and superseded attempts cannot finish.
+`requests.assign` compares the request's `route_seq` and observed
+`expected_attempt` before changing the route. It revokes that active attempt
+and preserves the submitted context. The request keeps its mode if omitted.
+Session registrations and bindings carry the runtime's opaque session ID.
+An external client drives invocation
+and uses the request ID to correlate work with its runtime submission.
+
+Thread lists return summaries. Reuse `next` as `after_id` when present.
+`messages.list` reads forward with `after`. `messages.recent` starts with
+newest messages and reads backward with `before`. Pass the first page's
+`snapshot` with subsequent pages for the same historical view. Use the
+returned `cursor` to continue a numeric page. Retrieve durable changes
+with `changes` after the last processed cursor. A view refresh may overlap
+with feed items. Treat records as upserts by ID. Request and attempt events
+carry `request_id`. Reclaiming a lease publishes `attempt.expired` for the
+previous attempt followed by `attempt.claimed` for its replacement.
+Set a thread's reader position with `threads.seen` and an observed change
+cursor from that thread.
+
+The [public contract tests](../../tests/executor_v2.test.ts) run the pinned
+Executor handler against isolated SQLite, apply the same numbered migrations,
+and exercise calls with distinct linked identities. Run them with
+`mise run test_executor`.

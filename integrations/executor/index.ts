@@ -31,6 +31,7 @@ import {
 
 import { receiveRequests, requestContext } from "./requests.js";
 import { publish, publication, type Publication } from "./publish.js";
+import { requirements, v2 } from "./v2-api.js";
 
 const text = string({ minLength: 1 });
 const source = object({
@@ -236,10 +237,12 @@ const perform = (sql: SQL, input: Request) => {
 };
 
 export default defineApp(
-  {},
+  // The optional v2 identity account leaves existing callers connected.
+  requirements,
   {
     tools: router(
       {
+        v2,
         publish: mutation(
           {
             description:
