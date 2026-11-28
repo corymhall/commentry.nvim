@@ -1,5 +1,6 @@
 local Store = require("commentry.inbox.store")
 local Util = require("commentry.util")
+local V2 = require("commentry.inbox.v2")
 local M = {}
 
 -- Session-local drafts survive thread switches and closing/reopening the inbox.
@@ -91,7 +92,8 @@ function M.save(view)
     Util.warn("Conversation history cannot be edited. Undo those changes, then :write the reply below it.")
     return false
   end
-  local lines = vim.api.nvim_buf_get_lines(view.thread_buf, #view.reply.prefix, -1, false)
+  local reply = view.reply
+  local lines = vim.api.nvim_buf_get_lines(view.thread_buf, #reply.prefix, -1, false)
   while #lines > 0 and not lines[#lines]:find("%S") do
     table.remove(lines)
   end
@@ -100,16 +102,29 @@ function M.save(view)
   end
   local body = table.concat(lines, "\n")
   if body ~= "" then
-    local event, err = Store.update(view.reply.id, { kind = "reply", body = body })
+    local event, err
+    if view.v2 then
+      if reply.body ~= body then
+        reply.body, reply.key = body, V2.key()
+      end
+      event, err = V2.call(view.v2.scope, "messages.post", { thread_id = reply.id, key = reply.key, body = body })
+    else
+      event, err = Store.update(reply.id, { kind = "reply", body = body })
+    end
     if not event then
       Util.error(err or "Reply could not be saved")
       return false
     end
-    Util.info(view.reply.inbox and "Reply saved to shared inbox." or "Reply saved. Press s to send.")
+    Util.info(reply.inbox and "Reply saved to shared inbox." or "Reply saved. Press s to send.")
   end
-  drafts[view.reply.id] = nil
-  vim.bo[view.thread_buf].modified = false
-  view.reply = nil
+  drafts[reply.id] = nil
+  if view.reply == reply and vim.api.nvim_buf_is_valid(view.thread_buf) then
+    vim.bo[view.thread_buf].modified = false
+    if view.v2 then
+      vim.bo[view.thread_buf].modifiable = false
+    end
+    view.reply = nil
+  end
   return true
 end
 

@@ -103,7 +103,7 @@ function M.refresh()
   if not context then
     return
   end
-  local threads, err = require("commentry.inbox.store").list(context.project)
+  local threads, err = require("commentry.inbox.store").locations(context.project)
   if not threads then
     require("commentry.util").warn(err)
     return

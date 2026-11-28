@@ -102,8 +102,8 @@ function M.headers(view, thread)
   end
   local Render = require("commentry.inbox.render")
   local unread = 0
-  for _, thread in ipairs(view.threads) do
-    unread = unread + (thread.unread and 1 or 0)
+  for _, row in ipairs(view.threads) do
+    unread = unread + (row.unread and 1 or 0)
   end
   local scope = view.inbox or (view.project and vim.fs.basename(view.project)) or "All projects"
   local width = vim.api.nvim_win_get_width(view.list_win)

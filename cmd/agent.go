@@ -18,19 +18,25 @@ func newAgent(directory *string) *cobra.Command {
 		return emit(command, result, err)
 	}
 	attach := &cobra.Command{Use: "attach <target>", Short: "Select an existing Rex agent and deliver pending comments", Args: cobra.ExactArgs(1)}
+	var selectOnly bool
+	attach.Flags().BoolVar(&selectOnly, "select-only", false, "Select the session without dispatching legacy inbox requests")
 	attach.RunE = func(command *cobra.Command, args []string) error {
 		a, err := agent.Attach(command.Context(), *directory, project, args[0])
 		if err != nil {
 			return emit(command, nil, err)
 		}
-		sent, dispatchErr := agent.DispatchOnAttach(command.Context(), *directory, a.Project)
+		var sent int
+		var dispatchErr error
+		if !selectOnly {
+			sent, dispatchErr = agent.DispatchOnAttach(command.Context(), *directory, a.Project)
+		}
 		result := map[string]any{"agent": a, "sent": sent}
 		if dispatchErr != nil {
 			result["delivery_error"] = dispatchErr.Error()
 		}
 		return emit(command, result, nil)
 	}
-	root.AddCommand(list, attach, newAgentDispatch(directory, &project), newAgentBatch(directory, &project), newAgentNotify(directory, &project))
+	root.AddCommand(list, attach, newAgentDispatch(directory, &project), newAgentBatch(directory, &project), newAgentNotify(directory, &project), newAgentWorkspace(directory, &project))
 	for _, action := range []string{"status", "focus", "steer"} {
 		root.AddCommand(newAgentControl(action, directory, &project))
 	}
@@ -81,6 +87,37 @@ func newAgentDispatch(directory, project *string) *cobra.Command {
 		}
 		sent, err := agent.Dispatch(command.Context(), *directory, *project, thread, queueID)
 		return emit(command, map[string]int{"sent": sent}, err)
+	}
+	return command
+}
+
+func newAgentWorkspace(directory, project *string) *cobra.Command {
+	var options agent.WorkspaceDelivery
+	command := &cobra.Command{Use: "inbox-v2", Short: "Deliver workspace inbox requests through the selected local session", Args: cobra.NoArgs}
+	command.Flags().StringVar(&options.Workspace, "workspace", "", "Commentry workspace ID")
+	command.Flags().StringVar(&options.ProjectID, "project-id", "", "Bound workspace project ID")
+	command.Flags().StringVar(&options.Identity, "identity", "", "Selected workspace membership fingerprint")
+	command.Flags().StringVar(&options.Thread, "thread", "", "Thread ID for a single request")
+	command.Flags().StringVar(&options.Action, "action", "dispatch", "send, send-all, dispatch, notify, or handoff")
+	command.Flags().StringVar(&options.Mode, "mode", "queue", "Queue or steer when sending")
+	_ = command.MarkFlagRequired("workspace")
+	_ = command.MarkFlagRequired("project-id")
+	command.RunE = func(command *cobra.Command, _ []string) error {
+		ctx := command.Context()
+		canonical, err := inbox.Project(ctx, *project)
+		if err != nil {
+			return emit(command, nil, err)
+		}
+		selected, err := inbox.Open(*directory).Agent(ctx, canonical)
+		if err != nil {
+			return emit(command, nil, err)
+		}
+		result, err := agent.DeliverWorkspace(ctx, *directory, canonical, selected, options)
+		if err != nil {
+			result.Failed++
+			result.Errors = append(result.Errors, err.Error())
+		}
+		return emit(command, result, nil)
 	}
 	return command
 }

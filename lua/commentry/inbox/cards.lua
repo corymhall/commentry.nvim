@@ -18,8 +18,9 @@ end
 
 local function card(item, cfg)
   local thread = item.thread
-  local message = thread.messages[#thread.messages]
-  local review = #thread.messages == 1 and thread.review
+  local messages = thread.messages or {}
+  local message = thread.card_message or messages[#messages] or { author = "Participant", body = thread.title }
+  local review = #messages == 1 and thread.review
   local author = review and review.author or message.author
   local body = review and review.summary or message.body
   local range = "L" .. item.first .. (item.last > item.first and "-L" .. item.last or "")
@@ -57,8 +58,9 @@ function M.draw(buf, ns, items)
     if a.first ~= b.first then
       return a.first < b.first
     end
-    if a.thread.created_at ~= b.thread.created_at then
-      return a.thread.created_at < b.thread.created_at
+    local ac, bc = a.thread.created_at or "", b.thread.created_at or ""
+    if ac ~= bc then
+      return ac < bc
     end
     return a.thread.id < b.thread.id
   end)

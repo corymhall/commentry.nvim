@@ -98,7 +98,11 @@ end
 function M.open_at_cursor()
   M.choose_at_cursor(function(thread)
     if thread then
-      require("commentry.inbox").open(nil, { project = thread.project, thread = thread.id })
+      require("commentry.inbox").open(nil, {
+        project = thread.project,
+        thread = thread.id,
+        legacy = not thread.workspace,
+      })
     end
   end)
 end

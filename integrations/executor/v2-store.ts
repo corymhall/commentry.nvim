@@ -15,6 +15,13 @@ type Thread = {
   actor_id: string;
   resolved: number;
   last_change: number;
+  draft_state: string;
+};
+type ThreadSummary = Omit<Thread, "draft_state"> & {
+  pending: number;
+  unread: number;
+  unsent: number;
+  delivery: string | null;
 };
 type RequestRow = {
   id: string;
@@ -51,6 +58,8 @@ type Message = {
   revision_id: string;
   revision_cursor: number;
   body: string;
+  at: number;
+  agent: string | null;
 };
 type Anchor = {
   id: string;
@@ -311,6 +320,12 @@ function row<T extends Row>(
     .toArray()[0];
   requireThat(result, `unknown ${table} record`);
   return result;
+}
+
+function visibleThread(ctx: Scope, id: string) {
+  const thread = row<Thread>(ctx, "threads", id);
+  requireThat(thread.draft_state !== "discarded", "unknown threads record");
+  return thread;
 }
 
 function change(
@@ -659,9 +674,12 @@ type ThreadInput = {
   message?: MessageInput;
   anchors?: readonly string[];
   collection_ids?: readonly string[];
+  pending?: boolean;
 };
 export function threadCreate(ctx: Scope, input: ThreadInput) {
   boundedText(input.title, 512, "title");
+  if (input.pending)
+    requireThat(input.message, "a pending draft needs a message");
   if (input.project_id) row(ctx, "projects", input.project_id);
   const id = identifier();
   ctx.sql.exec(
@@ -685,7 +703,70 @@ export function threadCreate(ctx: Scope, input: ThreadInput) {
   for (const collection_id of distinctIds(input.collection_ids, "collections"))
     collect(ctx, { thread_id: id, collection_id, present: true });
   if (input.message) post(ctx, id, input.message);
+  if (input.pending)
+    ctx.sql.exec(
+      "UPDATE v2_threads SET draft_state='pending' WHERE workspace_id=? AND id=?",
+      ctx.workspace,
+      id,
+    );
   return { id, cursor: head(ctx) };
+}
+
+function draftMessage(ctx: Scope, thread: string, expected?: string) {
+  const draft = visibleThread(ctx, thread);
+  requireThat(
+    draft.draft_state === "pending" && draft.actor_id === ctx.actor,
+    "only the author can change an unsent draft",
+  );
+  const initial = ctx.sql
+    .exec<{ id: string }>(
+      "SELECT id FROM v2_messages WHERE workspace_id=? AND thread_id=? ORDER BY position LIMIT 1",
+      ctx.workspace,
+      thread,
+    )
+    .one();
+  const message = messageGet(ctx, initial.id);
+  requireThat(
+    expected === message.revision_id,
+    "draft revision has changed; refresh before continuing",
+  );
+  return message;
+}
+
+export function editDraft(
+  ctx: Scope,
+  input: {
+    thread_id: string;
+    expected_revision: string;
+    title: string;
+    body: string;
+  },
+) {
+  const message = draftMessage(ctx, input.thread_id, input.expected_revision);
+  boundedText(input.title, 512, "title");
+  const result = edit(ctx, { ...input, message_id: message.id }, true);
+  ctx.sql.exec(
+    "UPDATE v2_threads SET title=? WHERE workspace_id=? AND id=?",
+    input.title,
+    ctx.workspace,
+    input.thread_id,
+  );
+  return result;
+}
+
+export function discardDraft(
+  ctx: Scope,
+  input: { thread_id: string; expected_revision: string },
+) {
+  draftMessage(ctx, input.thread_id, input.expected_revision);
+  ctx.sql.exec(
+    "UPDATE v2_threads SET draft_state='discarded' WHERE workspace_id=? AND id=?",
+    ctx.workspace,
+    input.thread_id,
+  );
+  return {
+    cursor: change(ctx, "thread.discarded", input.thread_id, input.thread_id),
+  };
 }
 
 export function publish(
@@ -717,8 +798,8 @@ export function linkThread(
     anchor_id?: string;
   },
 ) {
-  row(ctx, "threads", input.thread_id);
-  row(ctx, "threads", input.related_id);
+  visibleThread(ctx, input.thread_id);
+  visibleThread(ctx, input.related_id);
   if (input.anchor_id) {
     const anchor = anchorGet(ctx, input.anchor_id);
     if (input.kind === "derived_from" && anchor.revision_id)
@@ -778,7 +859,7 @@ export function resolveThread(
   ctx: Scope,
   input: { thread_id: string; resolved: boolean },
 ) {
-  row(ctx, "threads", input.thread_id);
+  visibleThread(ctx, input.thread_id);
   ctx.sql.exec(
     "UPDATE v2_threads SET resolved=? WHERE workspace_id=? AND id=?",
     Number(input.resolved),
@@ -795,23 +876,48 @@ export function resolveThread(
   };
 }
 
+const viewer = "WITH viewer(actor,now) AS (VALUES (?,?))";
 const threadProjection = `t.id,t.title,t.project_id,t.actor_id,t.resolved,t.last_change,
-  exists(SELECT 1 FROM v2_changes c
-    WHERE c.workspace_id=t.workspace_id AND c.thread_id=t.id AND c.attention=1 AND c.actor_id<>?
+  t.draft_state='pending' AS pending,
+  (exists(SELECT 1 FROM v2_unread_overrides u
+    WHERE (u.workspace_id,u.thread_id,u.actor_id)=(t.workspace_id,t.id,viewer.actor))
+  OR exists(SELECT 1 FROM v2_changes c
+    WHERE (c.workspace_id,c.thread_id)=(t.workspace_id,t.id) AND c.attention=1
+    AND (c.actor_id<>viewer.actor OR c.kind='request.completed')
     AND c.seq>coalesce((SELECT r.seen FROM v2_read_positions r
-     WHERE (r.workspace_id,r.thread_id,r.actor_id)=(t.workspace_id,t.id,?)),0)) AS unread`;
+     WHERE (r.workspace_id,r.thread_id,r.actor_id)=(t.workspace_id,t.id,viewer.actor)),0))) AS unread,
+  coalesce((SELECT NOT EXISTS(SELECT 1 FROM v2_requests w
+      WHERE w.workspace_id=t.workspace_id AND w.thread_id=t.id AND w.state<>'canceled'
+      AND w.trigger_revision_id=(SELECT r.id FROM v2_message_revisions r
+        WHERE (r.workspace_id,r.message_id)=(m.workspace_id,m.id) ORDER BY r.seq DESC LIMIT 1))
+    FROM v2_messages m WHERE (m.workspace_id,m.thread_id,m.actor_id)=(t.workspace_id,t.id,viewer.actor)
+      AND NOT EXISTS(SELECT 1 FROM v2_requests w WHERE w.workspace_id=m.workspace_id AND w.result_message_id=m.id)
+    ORDER BY m.position DESC LIMIT 1),0) AS unsent,
+  (SELECT CASE WHEN a.id IS NULL THEN 'queued'
+    WHEN a.expires_at<=viewer.now THEN 'needs_attention'
+    WHEN a.received_at IS NULL THEN 'not_fetched' ELSE 'awaiting_answer' END
+    FROM v2_requests w LEFT JOIN v2_attempts a ON (a.workspace_id,a.request_id)=(w.workspace_id,w.id) AND a.status='active'
+    WHERE (w.workspace_id,w.thread_id)=(t.workspace_id,t.id) AND w.state='open'
+    ORDER BY w.created_seq LIMIT 1) AS delivery`;
 
-function summary(t: Thread & { unread: number }) {
-  return { ...t, resolved: t.resolved === 1, unread: t.unread === 1 };
+function summary(t: ThreadSummary) {
+  return {
+    ...t,
+    resolved: t.resolved === 1,
+    pending: t.pending === 1,
+    unread: t.unread === 1,
+    unsent: t.unsent === 1,
+  };
 }
 
 export function threadGet(ctx: Scope, thread: string) {
   const snapshot = head(ctx);
   const found = ctx.sql
-    .exec<Thread & { unread: number }>(
-      `SELECT ${threadProjection} FROM v2_threads t WHERE workspace_id=? AND id=?`,
+    .exec<ThreadSummary>(
+      `${viewer} SELECT ${threadProjection} FROM v2_threads t CROSS JOIN viewer
+       WHERE t.workspace_id=? AND t.id=? AND t.draft_state<>'discarded'`,
       ctx.actor,
-      ctx.actor,
+      Date.now(),
       ctx.workspace,
       thread,
     )
@@ -850,11 +956,12 @@ export function threadList(
       };
   const project = input.project_id ? " AND t.project_id=?" : "";
   const items = ctx.sql
-    .exec<Thread & { unread: number }>(
-      `SELECT ${threadProjection} FROM ${from.tables} WHERE ${from.predicate}${project}
+    .exec<ThreadSummary>(
+      `${viewer} SELECT ${threadProjection} FROM ${from.tables} CROSS JOIN viewer
+       WHERE ${from.predicate}${project} AND t.draft_state<>'discarded'
        ORDER BY ${from.sort} LIMIT ?`,
       ctx.actor,
-      ctx.actor,
+      Date.now(),
       ...from.args,
       ...(input.project_id ? [input.project_id] : []),
       size + 1,
@@ -871,7 +978,7 @@ export function markSeen(
   ctx: Scope,
   input: { thread_id: string; cursor: number },
 ) {
-  row(ctx, "threads", input.thread_id);
+  visibleThread(ctx, input.thread_id);
   integer(input.cursor, 1, Number.MAX_SAFE_INTEGER, "cursor");
   requireThat(
     ctx.sql
@@ -894,11 +1001,35 @@ export function markSeen(
       input.cursor,
     )
     .toArray();
+  const cleared = ctx.sql
+    .exec(
+      "DELETE FROM v2_unread_overrides WHERE (workspace_id,thread_id,actor_id)=(?,?,?) AND seq<=? RETURNING seq",
+      ctx.workspace,
+      input.thread_id,
+      ctx.actor,
+      input.cursor,
+    )
+    .toArray();
   return {
-    cursor: rows.length
-      ? change(ctx, "thread.seen", input.thread_id, input.thread_id)
-      : head(ctx),
+    cursor:
+      rows.length || cleared.length
+        ? change(ctx, "thread.seen", input.thread_id, input.thread_id)
+        : head(ctx),
   };
+}
+
+export function markUnread(ctx: Scope, input: { thread_id: string }) {
+  visibleThread(ctx, input.thread_id);
+  const cursor = change(ctx, "thread.unread", input.thread_id, input.thread_id);
+  ctx.sql.exec(
+    `INSERT INTO v2_unread_overrides VALUES (?,?,?,?)
+     ON CONFLICT(workspace_id,thread_id,actor_id) DO UPDATE SET seq=excluded.seq`,
+    ctx.workspace,
+    input.thread_id,
+    ctx.actor,
+    cursor,
+  );
+  return { cursor };
 }
 
 function distinctIds(ids: readonly string[] = [], label = "anchors") {
@@ -940,7 +1071,10 @@ function addRevision(
 }
 
 export function post(ctx: Scope, thread: string, input: MessageInput) {
-  row(ctx, "threads", thread);
+  requireThat(
+    visibleThread(ctx, thread).draft_state === "published",
+    "send or edit the pending draft before replying",
+  );
   if (input.reply_to) row(ctx, "messages", input.reply_to);
   const id = identifier();
   const cursor = change(ctx, "message.posted", id, thread, true);
@@ -963,8 +1097,12 @@ export function post(ctx: Scope, thread: string, input: MessageInput) {
   return { id, revision_id, cursor };
 }
 
-const messageProjection =
-  "m.id,m.thread_id,m.actor_id,m.reply_to,m.position,r.id AS revision_id,r.seq AS revision_cursor,r.body";
+const messageProjection = `m.id,m.thread_id,m.actor_id,m.reply_to,m.position,r.id AS revision_id,r.seq AS revision_cursor,r.body,
+  (SELECT c.at FROM v2_changes c WHERE c.seq=m.position) AS at,
+  (SELECT coalesce(s.runtime,'Agent') FROM v2_requests q
+    LEFT JOIN v2_attempts a ON (a.workspace_id,a.request_id)=(q.workspace_id,q.id) AND a.status='finished'
+    LEFT JOIN v2_sessions s ON (s.workspace_id,s.id)=(a.workspace_id,a.session_id)
+    WHERE (q.workspace_id,q.result_message_id)=(m.workspace_id,m.id)) AS agent`;
 
 export function messageRevision(ctx: Scope, revision: string) {
   const message = ctx.sql
@@ -1013,6 +1151,7 @@ export function edit(
     body: string;
     anchors?: readonly string[];
   },
+  draft = false,
 ) {
   const message = row<{ actor_id: string; thread_id: string }>(
     ctx,
@@ -1020,6 +1159,11 @@ export function edit(
     input.message_id,
   );
   requireThat(message.actor_id === ctx.actor, "message author required");
+  requireThat(
+    visibleThread(ctx, message.thread_id).draft_state ===
+      (draft ? "pending" : "published"),
+    "use the draft editor before sending",
+  );
   const latest = ctx.sql
     .exec<{ id: string }>(
       "SELECT id FROM v2_message_revisions WHERE workspace_id=? AND message_id=? ORDER BY seq DESC LIMIT 1",
@@ -1097,7 +1241,7 @@ export function messageList(
   ctx: Scope,
   input: Page & { thread_id: string; snapshot?: number },
 ) {
-  row(ctx, "threads", input.thread_id);
+  visibleThread(ctx, input.thread_id);
   const current = head(ctx);
   const snapshot = integer(input.snapshot ?? current, 0, current, "snapshot");
   return historyPage(ctx, input.thread_id, input, snapshot, snapshot);
@@ -1145,6 +1289,12 @@ type ArtifactInput = {
   base_revision?: string;
   side?: string;
   first_line?: number;
+  capture?: {
+    origin?: string;
+    filetype?: string;
+    modified?: boolean;
+    git?: Record<string, string>;
+  };
 };
 export function artifactVersion(
   ctx: Scope,
@@ -1201,10 +1351,12 @@ export function artifactVersion(
     input.encoding,
     input.data,
   );
+  const capture = input.capture && JSON.stringify(input.capture);
+  if (capture) boundedText(capture, 4096, "capture metadata");
   const id = identifier();
   const cursor = change(ctx, "artifact.version", id);
   ctx.sql.exec(
-    "INSERT INTO v2_artifact_versions VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+    "INSERT INTO v2_artifact_versions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
     ctx.workspace,
     id,
     artifact_id,
@@ -1217,6 +1369,7 @@ export function artifactVersion(
     asNull(input.base_revision),
     asNull(input.side),
     asNull(input.first_line),
+    asNull(capture),
   );
   return { id, artifact_id, cursor };
 }
@@ -1224,7 +1377,7 @@ export function artifactVersion(
 export function artifactGet(ctx: Scope, version: string) {
   const result = ctx.sql
     .exec<Row>(
-      `SELECT v.id,v.artifact_id,v.seq AS cursor,a.name,v.media_type,v.repository_id,v.path,v.revision,v.base_revision,v.side,v.first_line,b.encoding,b.data
+      `SELECT v.id,v.artifact_id,v.seq AS cursor,a.name,v.media_type,v.repository_id,v.path,v.revision,v.base_revision,v.side,v.first_line,v.capture,b.encoding,b.data
      FROM v2_artifact_versions v
      JOIN v2_artifacts a ON (a.workspace_id,a.id)=(v.workspace_id,v.artifact_id)
      JOIN v2_content b ON (b.workspace_id,b.digest)=(v.workspace_id,v.digest)
@@ -1234,7 +1387,13 @@ export function artifactGet(ctx: Scope, version: string) {
     )
     .toArray()[0];
   requireThat(result, "unknown artifact version");
-  return result;
+  const { capture, data, encoding, ...versionRecord } = result;
+  return {
+    ...versionRecord,
+    data,
+    encoding,
+    ...(typeof capture === "string" ? { capture: JSON.parse(capture) } : {}),
+  };
 }
 
 export function artifactVersions(
@@ -1305,6 +1464,88 @@ export function anchorGet(ctx: Scope, id: string) {
     id,
   );
   return { id, revision_id, version_id, start, end };
+}
+
+export function evidence(ctx: Scope, ids: readonly string[]) {
+  return distinctIds(ids).map((id) => {
+    const anchor = anchorGet(ctx, id);
+    return {
+      anchor,
+      ...(anchor.version_id
+        ? { version: artifactGet(ctx, anchor.version_id) }
+        : {}),
+      ...(anchor.revision_id
+        ? { message: messageRevision(ctx, anchor.revision_id) }
+        : {}),
+    };
+  });
+}
+
+export function threadLocations(
+  ctx: Scope,
+  input: Page & { project_id: string; path?: string },
+) {
+  row(ctx, "projects", input.project_id);
+  const size = limit(input, 8),
+    previous = after(input);
+  const rows = ctx.sql
+    .exec<{
+      id: string;
+      title: string;
+      resolved: number;
+      pending: number;
+      anchor_id: string;
+      seq: number;
+      created_at: number;
+    }>(
+      `SELECT t.id,t.title,t.resolved,t.draft_state='pending' AS pending,ta.anchor_id,ta.seq,
+       (SELECT c.at FROM v2_changes c WHERE (c.workspace_id,c.thread_id)=(t.workspace_id,t.id)
+        AND c.kind='thread.created' ORDER BY c.seq LIMIT 1) AS created_at
+       FROM v2_thread_anchors ta
+       JOIN v2_threads t ON (t.workspace_id,t.id)=(ta.workspace_id,ta.thread_id)
+       JOIN v2_anchors a ON (a.workspace_id,a.id)=(ta.workspace_id,ta.anchor_id)
+       JOIN v2_artifact_versions v ON (v.workspace_id,v.id)=(a.workspace_id,a.version_id)
+       WHERE (t.workspace_id,t.project_id)=(?,?) AND ta.seq>? AND t.draft_state<>'discarded'
+       AND v.path IS NOT NULL AND (? IS NULL OR v.path=?) ORDER BY ta.seq LIMIT ?`,
+      ctx.workspace,
+      input.project_id,
+      previous,
+      asNull(input.path),
+      asNull(input.path),
+      size + 1,
+    )
+    .toArray();
+  const page = pageResult(rows, size, (r) => r.seq, previous);
+  const snapshot = head(ctx);
+  return {
+    ...page,
+    items: page.items.map(({ anchor_id, resolved, pending, ...r }) => {
+      const latest = historyPage(
+        ctx,
+        r.id,
+        { limit: 1 },
+        snapshot,
+        snapshot,
+        0,
+        "DESC",
+      ).items[0];
+      const display = latest && {
+        author:
+          latest.agent ??
+          (latest.actor_id === ctx.actor
+            ? "You"
+            : row<{ name: string }>(ctx, "members", latest.actor_id).name),
+        body: latest.body,
+      };
+      return {
+        ...r,
+        resolved: resolved === 1,
+        pending: pending === 1,
+        ...(display ? { latest: display } : {}),
+        ...evidence(ctx, [anchor_id])[0]!,
+      };
+    }),
+  };
 }
 
 export function attachThread(
@@ -1448,7 +1689,15 @@ function recipient(
 }
 
 export function requestCreate(ctx: Scope, input: RequestInput) {
-  row(ctx, "threads", input.thread_id);
+  const thread = visibleThread(ctx, input.thread_id);
+  if (thread.draft_state === "pending") {
+    draftMessage(ctx, input.thread_id, input.trigger_revision_id);
+    ctx.sql.exec(
+      "UPDATE v2_threads SET draft_state='published' WHERE workspace_id=? AND id=?",
+      ctx.workspace,
+      input.thread_id,
+    );
+  }
   boundedText(input.instructions, 16384, "instructions");
   if (input.trigger_revision_id) {
     requireThat(
@@ -1508,6 +1757,62 @@ export function requestCreate(ctx: Scope, input: RequestInput) {
     );
   }
   return { id, cursor };
+}
+
+// The inbox sends one immutable assignment per human revision. This is a
+// convenience over requests.create; other clients can choose their own context.
+export function sendThread(
+  ctx: Scope,
+  input: Pick<
+    RequestInput,
+    "thread_id" | "recipient_session_id" | "recipient_actor_id" | "mode"
+  >,
+) {
+  visibleThread(ctx, input.thread_id);
+  const message = ctx.sql
+    .exec<{ id: string }>(
+      `SELECT m.id FROM v2_messages m WHERE (m.workspace_id,m.thread_id,m.actor_id)=(?,?,?)
+     AND NOT EXISTS(SELECT 1 FROM v2_requests w WHERE w.workspace_id=m.workspace_id AND w.result_message_id=m.id)
+     ORDER BY m.position DESC LIMIT 1`,
+      ctx.workspace,
+      input.thread_id,
+      ctx.actor,
+    )
+    .toArray()[0];
+  if (!message) return { id: null, cursor: head(ctx), skipped: true };
+  const latest = messageGet(ctx, message.id);
+  const existing = ctx.sql
+    .exec<{ id: string }>(
+      `SELECT id FROM v2_requests WHERE (workspace_id,thread_id,trigger_revision_id)=(?,?,?)
+     AND state<>'canceled' ORDER BY created_seq DESC LIMIT 1`,
+      ctx.workspace,
+      input.thread_id,
+      latest.revision_id,
+    )
+    .toArray()[0];
+  if (existing) return { id: existing.id, cursor: head(ctx), skipped: true };
+  const evidence = ctx.sql
+    .exec<{ anchor_id: string }>(
+      `SELECT anchor_id FROM v2_thread_anchors WHERE (workspace_id,thread_id)=(?,?)
+     UNION SELECT before_id FROM v2_comparisons WHERE (workspace_id,thread_id)=(?,?)
+     UNION SELECT after_id FROM v2_comparisons WHERE (workspace_id,thread_id)=(?,?)`,
+      ctx.workspace,
+      input.thread_id,
+      ctx.workspace,
+      input.thread_id,
+      ctx.workspace,
+      input.thread_id,
+    )
+    .toArray();
+  return {
+    ...requestCreate(ctx, {
+      ...input,
+      instructions: latest.body,
+      trigger_revision_id: latest.revision_id,
+      anchors: evidence.map((item) => item.anchor_id),
+    }),
+    skipped: false,
+  };
 }
 
 function publicRequest({
@@ -1586,6 +1891,38 @@ export function requestList(ctx: Scope, input: Page & { thread_id: string }) {
       ctx.workspace,
       input.thread_id,
       previous,
+      size + 1,
+    )
+    .toArray();
+  return pageResult(
+    rows.map(publicRequest),
+    size,
+    (r) => r.created_seq,
+    previous,
+  );
+}
+
+export function pendingRequests(
+  ctx: Scope,
+  input: Page & { project_id: string; thread_id?: string },
+) {
+  row(ctx, "projects", input.project_id);
+  const size = limit(input, 25),
+    previous = after(input);
+  const rows = ctx.sql
+    .exec<RequestRow>(
+      `SELECT r.* FROM v2_requests r
+     JOIN v2_threads t ON (t.workspace_id,t.id)=(r.workspace_id,r.thread_id)
+     WHERE (r.workspace_id,t.project_id,r.actor_id)=(?,?,?) AND r.state='open' AND r.created_seq>?
+     AND (? IS NULL OR r.thread_id=?)
+     AND NOT EXISTS(SELECT 1 FROM v2_attempts a WHERE (a.workspace_id,a.request_id)=(r.workspace_id,r.id) AND a.status='active')
+     ORDER BY r.created_seq LIMIT ?`,
+      ctx.workspace,
+      input.project_id,
+      ctx.actor,
+      previous,
+      asNull(input.thread_id),
+      asNull(input.thread_id),
       size + 1,
     )
     .toArray();
@@ -1769,17 +2106,37 @@ export function finish(
   return {
     id: result.id,
     revision_id: result.revision_id,
-    cursor: change(ctx, "request.completed", request.id, request.thread_id),
+    cursor: change(
+      ctx,
+      "request.completed",
+      request.id,
+      request.thread_id,
+      true,
+    ),
   };
 }
 
-export function cancel(ctx: Scope, input: { request_id: string }) {
+export function cancel(
+  ctx: Scope,
+  input: { request_id: string; pending_only?: boolean },
+) {
   const request = row<RequestRow>(ctx, "requests", input.request_id);
   requireThat(
     request.actor_id === ctx.actor || ctx.role === "owner",
     "request owner required",
   );
   requireThat(request.state === "open", "request is no longer open");
+  if (input.pending_only)
+    requireThat(
+      !ctx.sql
+        .exec(
+          "SELECT 1 FROM v2_attempts WHERE (workspace_id,request_id)=(?,?) AND status='active'",
+          ctx.workspace,
+          request.id,
+        )
+        .toArray().length,
+      "request has already been claimed",
+    );
   endActiveAttempt(ctx, request, "canceled");
   ctx.sql.exec(
     "UPDATE v2_requests SET state='canceled' WHERE workspace_id=? AND id=?",

@@ -54,7 +54,9 @@ aborts the batch. Local SQLite is used for isolated tests.
 The versioned tools live under `commentry.v2`. Migration
 `0004_conversations_v2.sql` installs the conversation tables.
 `0005_delivery_receipts_and_recovery.sql` adds expiring empty-poll receipts and
-membership recovery history. Start a v2 workspace with `v2.workspaces.create`.
+membership recovery history. `0006_inbox_workflow.sql` adds pending drafts,
+explicit unread flags and capture provenance without backfilling inbox history.
+Start a v2 workspace with `v2.workspaces.create`.
 The original inbox tools use Executor app access. An independent Executor app
 installation can host shared v2 workspaces apart from a private legacy inbox.
 Keep the applied migrations in the deployment bundle when rolling back app code.
@@ -119,13 +121,13 @@ source and deploy the normal bundle after recovery.
 
 | Group | API |
 | --- | --- |
-| Identity | `identities`, `workspaces.create/list`, `members.add/remove/list/recover` |
+| Identity | `identities`, `workspaces.create/list`, `members.me/add/remove/list/recover` |
 | Organization | `projects.create/list`, `repositories.create/list`, `collections.create/list` |
-| Discussion | `threads.create/publish/get/list/resolve/link/links/collect/attach/anchors/seen` |
+| Discussion | `threads.create/publish/get/list/resolve/link/links/collect/attach/anchors/locations/seen/unread/edit_draft/discard_draft` |
 | Messages | `messages.post/revise/get/revision/list/recent` |
-| Evidence | `artifacts.save/version/versions`, `anchors.create/get`, `comparisons.create/list` |
+| Evidence | `artifacts.save/version/versions`, `anchors.create/get/evidence`, `comparisons.create/list` |
 | Sessions | `sessions.register/bind/list` |
-| Work | `requests.create/get/list/history/claim/acknowledge/renew/release/finish/cancel/assign/attempts` |
+| Work | `requests.create/send/get/list/pending/history/claim/acknowledge/renew/release/finish/cancel/assign/attempts` |
 | Sync | `changes` |
 
 Conversation writes use a caller-generated idempotency `key`, scoped to the
@@ -143,7 +145,10 @@ anchors. `messages.revise` checks `expected_revision` and creates a new
 revision. Existing anchors still resolve to the earlier revision. Pass
 `origin: { thread_id, anchor_id }` to `threads.create` to extract a linked
 discussion. Use `threads.links` with `incoming: true` to discover it from its
-origin.
+origin. Set `pending: true` with a first message to save a draft. Its author
+can use `threads.edit_draft` or `threads.discard_draft` against its current
+revision. Creating its first request checks that revision and ends draft mode
+in the same transaction.
 
 `artifacts.save` stores one immutable version. Repository ID, relative path,
 revision, base revision, diff side, and first line describe its provenance.
@@ -183,7 +188,11 @@ with feed items. Treat records as upserts by ID. Request and attempt events
 carry `request_id`. Reclaiming a lease publishes `attempt.expired` for the
 previous attempt followed by `attempt.claimed` for its replacement.
 Set a thread's reader position with `threads.seen` and an observed change
-cursor from that thread.
+cursor from that thread. `threads.unread` sets a separate per-reader flag.
+Acknowledging an older display cannot clear a newer flag. `requests.send`
+saves the latest human revision and its attached evidence, and returns an
+existing request when that revision was already sent. `requests.pending`
+excludes attempts with uncertain delivery; inspect or hand those off explicitly.
 
 The [public contract tests](../../tests/executor_v2.test.ts) run the pinned
 Executor handler against isolated SQLite, apply the same numbered migrations,

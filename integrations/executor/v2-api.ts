@@ -7,6 +7,7 @@ import {
   number,
   object,
   query,
+  record,
   router,
   secrets,
   string,
@@ -117,6 +118,9 @@ const thread = object({
   resolved: boolean(),
   last_change: number(),
   unread: boolean(),
+  pending: boolean(),
+  unsent: boolean(),
+  delivery: nullableText,
 });
 const messageFields = {
   body: string(),
@@ -132,6 +136,8 @@ const message = object({
   revision_id: text,
   revision_cursor: number(),
   body: string(),
+  at: number(),
+  agent: nullableText,
   anchors: array(text),
 });
 const messageRef = object({ id: text, revision_id: text, cursor: number() });
@@ -175,6 +181,12 @@ const recoveryGrant = object({
   previous_fingerprint: text,
   replacement_fingerprint: text,
 });
+const capture = object({
+  origin: optionalText,
+  filetype: optionalText,
+  modified: boolean().optional(),
+  git: record(string()).optional(),
+}).optional();
 const provenance = {
   repository_id: optionalText,
   path: optionalText,
@@ -200,7 +212,13 @@ const artifact = object({
   name: text,
   encoding: text,
   data: string(),
+  capture,
 });
+const evidenceFields = {
+  anchor,
+  version: artifact.optional(),
+  message: message.optional(),
+};
 const requestFields = {
   id: text,
   thread_id: text,
@@ -249,6 +267,7 @@ const threadFields = {
   anchors: array(text).optional(),
   collection_ids: array(text).optional(),
 };
+const draftFields = { thread_id: text, expected_revision: text };
 const recipient = {
   recipient_actor_id: optionalText,
   recipient_session_id: optionalText,
@@ -361,6 +380,12 @@ export const v2 = router<Query, Mutation>({
     ),
   }),
   members: router({
+    me: readTool(
+      "Identify the selected workspace actor and their role.",
+      readInput({}),
+      object({ actor_id: text, role: text }),
+      (ctx) => ({ actor_id: ctx.actor, role: ctx.role }),
+    ),
     recover: mutation(
       {
         description:
@@ -414,10 +439,24 @@ export const v2 = router<Query, Mutation>({
   threads: router({
     create: writeTool(
       "threads.create",
-      "Create a standalone or extracted thread with optional first message and evidence in one transaction.",
-      writeInput(threadFields),
+      "Create a standalone or extracted thread with optional first message and evidence. Pending saves an editable draft until its first agent request.",
+      writeInput({ ...threadFields, pending: boolean().optional() }),
       ref,
       store.threadCreate,
+    ),
+    edit_draft: writeTool(
+      "threads.edit_draft",
+      "Revise the author's unsent draft without changing its capture. Check the displayed revision first.",
+      writeInput({ ...draftFields, title: text, body: string() }),
+      messageRef,
+      store.editDraft,
+    ),
+    discard_draft: writeTool(
+      "threads.discard_draft",
+      "Remove the author's unsent draft from the inbox without rewriting its capture or history.",
+      writeInput(draftFields),
+      cursor,
+      store.discardDraft,
     ),
     publish: writeTool(
       "threads.publish",
@@ -498,12 +537,41 @@ export const v2 = router<Query, Mutation>({
       }),
       store.threadAnchors,
     ),
+    locations: readTool(
+      "Page file-backed evidence for a project, optionally limited to one relative path.",
+      readInput({ ...page, project_id: text, path: optionalText }),
+      object({
+        items: array(
+          object({
+            id: text,
+            title: text,
+            resolved: boolean(),
+            pending: boolean(),
+            seq: number(),
+            created_at: number(),
+            latest: object({ author: text, body: string() }).optional(),
+            ...evidenceFields,
+          }),
+        ),
+        cursor: number(),
+        has_more: boolean(),
+      }),
+      store.threadLocations,
+    ),
     seen: writeTool(
       "threads.seen",
       "Advance your read position through a change actually viewed on this thread.",
       writeInput({ thread_id: text, cursor: number() }),
       cursor,
       store.markSeen,
+      { allowReader: true },
+    ),
+    unread: writeTool(
+      "threads.unread",
+      "Mark a thread unread for the caller without moving their read cursor or changing resolution.",
+      writeInput({ thread_id: text }),
+      cursor,
+      store.markUnread,
       { allowReader: true },
     ),
   }),
@@ -569,6 +637,7 @@ export const v2 = router<Query, Mutation>({
           encoding: choice("text", "base64"),
           data: string(),
           ...provenance,
+          capture,
         }),
         output: object({ id: text, artifact_id: text, cursor: number() }),
       },
@@ -625,6 +694,12 @@ export const v2 = router<Query, Mutation>({
       readInput({ anchor_id: text }),
       anchor,
       (ctx, input) => store.anchorGet(ctx, input.anchor_id),
+    ),
+    evidence: readTool(
+      "Fetch immutable evidence for up to 16 anchors without changing read state.",
+      readInput({ anchor_ids: array(text) }),
+      array(object(evidenceFields)),
+      (ctx, input) => store.evidence(ctx, input.anchor_ids),
     ),
   }),
   comparisons: router({
@@ -701,6 +776,23 @@ export const v2 = router<Query, Mutation>({
       }),
       ref,
       store.requestCreate,
+    ),
+    send: writeTool(
+      "requests.send",
+      "Send the caller's latest saved comment as a request with the thread's evidence. Repeated sends of the same revision return the existing request.",
+      writeInput({ thread_id: text, ...recipient }),
+      object({ id: nullableText, cursor: number(), skipped: boolean() }),
+      store.sendThread,
+    ),
+    pending: readTool(
+      "List the caller's unclaimed requests for a project. Expired or uncertain deliveries require explicit recovery.",
+      readInput({ ...page, project_id: text, thread_id: optionalText }),
+      object({
+        items: array(object(requestFields)),
+        cursor: number(),
+        has_more: boolean(),
+      }),
+      store.pendingRequests,
     ),
     get: readTool(
       "Read a work request, its pinned context, and latest attempt.",
@@ -799,8 +891,8 @@ export const v2 = router<Query, Mutation>({
     ),
     cancel: writeTool(
       "requests.cancel",
-      "Cancel an open request and revoke its active attempt as its creator or workspace owner.",
-      writeInput({ request_id: text }),
+      "Cancel an open request as its creator or workspace owner. pending_only refuses to revoke an active attempt.",
+      writeInput({ request_id: text, pending_only: boolean().optional() }),
       cursor,
       store.cancel,
     ),

@@ -218,11 +218,12 @@ describe("inbox embedded UI", function()
       vim.api.nvim_buf_set_lines(editor, 0, -1, false, { "Draft retained on resize" })
     ]])
     bridge:request("nvim_ui_try_resize", { 80, 16 }, 5000)
-    bridge:wait_for_flush(5000)
     assert.is_true(exec([[
       local win = vim.api.nvim_get_current_win()
-      local config = vim.api.nvim_win_get_config(win)
-      assert(config.width <= 72 and config.height <= 10)
+      assert(vim.wait(3000, function()
+        local config = vim.api.nvim_win_get_config(win)
+        return config.width <= 72 and config.height <= 10
+      end), "Composer did not resize")
       assert(vim.api.nvim_buf_get_lines(editor, 0, 1, false)[1] == "Draft retained on resize")
       vim.api.nvim_win_close(win, true)
       return true

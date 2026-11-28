@@ -1,6 +1,8 @@
 -- Shared state lives in Executor. Local commands handle runtime actions.
 local M = {}
+local Executor = require("commentry.executor")
 local Source = require("commentry.inbox.source")
+local V2 = require("commentry.inbox.v2")
 
 function M.directory(opts)
   return (opts and opts.directory) or vim.env.COMMENTRY_INBOX_DIR or (vim.fn.stdpath("data") .. "/commentry/inbox")
@@ -10,90 +12,62 @@ function M.executable()
   return vim.fn.exepath("commentry")
 end
 
-function M.executor_executable()
-  return vim.fn.exepath("executor")
-end
+M.executor_executable = Executor.executable
 
-function M.command(args, opts)
+function M.command(args, opts, done)
   local executable = M.executable()
-  if not executable or executable == "" then
-    return nil, "Install the local commentry CLI and add it to PATH"
+  local function launch(callback)
+    if not executable or executable == "" then
+      error("Install the local commentry CLI and add it to PATH", 0)
+    end
+    local argv = vim.list_extend({ executable, "--directory", M.directory(opts) }, args)
+    return vim.system(argv, { text = true, timeout = opts and opts.timeout or 40000 }, callback)
   end
-  local argv = { executable, "--directory", M.directory(opts) }
-  vim.list_extend(argv, args)
+  local function decode(result)
+    local stderr = vim.trim(result.stderr or "")
+    local failure = stderr ~= "" and stderr or ("Local Commentry command failed (exit %s)"):format(result.code)
+    local ok, value = pcall(vim.json.decode, result.stdout or "")
+    if not ok or type(value) ~= "table" then
+      return nil, failure
+    end
+    if result.code ~= 0 or not value.ok then
+      return nil, value.error or failure
+    end
+    return value.result
+  end
+  if done then
+    local ok, err = pcall(
+      launch,
+      vim.schedule_wrap(function(result)
+        done(decode(result))
+      end)
+    )
+    if not ok then
+      vim.schedule(function()
+        done(nil, tostring(err))
+      end)
+    end
+    return
+  end
   local launched, result = pcall(function()
-    return vim.system(argv, { text = true }):wait(40000)
+    return launch():wait()
   end)
   if not launched then
-    return nil, "Unable to run the local Commentry CLI: " .. tostring(result)
-  end
-  local stderr = vim.trim(result.stderr or "")
-  local failure = stderr ~= "" and stderr or ("Local Commentry command failed (exit %s)"):format(result.code)
-  local ok, value = pcall(vim.json.decode, result.stdout or "")
-  if not ok or type(value) ~= "table" then
-    return nil, failure
-  end
-  if result.code ~= 0 or not value.ok then
-    return nil, value.error or failure
-  end
-  return value.result
-end
-
-local function failure(value)
-  if type(value) == "string" then
-    return value
-  end
-  if type(value) == "table" then
-    return value.message
-  end
-end
-
-local function request(tool, input, opts)
-  local executable = M.executor_executable()
-  if not executable or executable == "" then
-    return nil, "Install the official Executor CLI and add executor to PATH"
-  end
-  local path = "tools.commentry." .. tool
-  local ok, result = pcall(function()
-    return vim
-      .system({ executable, "call", path, "--input-file", "-" }, {
-        text = true,
-        stdin = vim.json.encode(next(input) and input or vim.empty_dict()),
-        env = { COMMENTRY_INBOX_DIR = M.directory(opts) },
-      })
-      :wait(35000)
-  end)
-  if not ok then
     return nil, tostring(result)
   end
-  local decoded, response = pcall(vim.json.decode, result.stdout or "")
-  local stderr = vim.trim(result.stderr or "")
-  local invalid = stderr ~= "" and stderr or "Invalid Executor response. Inspect the inbox before retrying a write."
-  if not decoded or type(response) ~= "table" then
-    return nil, invalid
-  end
-  if response.status == "approval-required" or response.status == "input-required" then
-    return nil, ("Executor %s (%s). Continue with executor resume."):format(response.status, response.requestId or "?")
-  end
-  local execution = type(response.execution) == "table" and response.execution or {}
-  local outcome = type(execution.value) == "table" and execution.value or {}
-  if
-    result.code ~= 0
-    or response.status ~= "completed"
-    or not execution.ok
-    or not outcome.ok
-    or outcome.path ~= path
-  then
-    return nil, failure(response.error) or failure(execution.error) or failure(outcome.error) or invalid
-  end
-  return outcome.value
+  return decode(result)
 end
 
-function M.list(project, opts)
+local function request(tool, input, opts, done)
+  return Executor.call(tool, input, { COMMENTRY_INBOX_DIR = M.directory(opts) }, done)
+end
+
+function M.list(project, opts, done)
   return request(
     "list",
     { project = project and project ~= "" and Source.project(project) or nil, inbox = opts and opts.inbox },
-    opts
+    opts,
+    done
   )
 end
 
@@ -101,13 +75,40 @@ function M.get(id, opts)
   return request("read", { thread = id }, opts)
 end
 
+function M.get_thread(candidate)
+  if candidate.workspace then
+    return V2.get(candidate.workspace, candidate.id, candidate.project)
+  end
+  return M.get(candidate.id)
+end
+
+function M.locations(project)
+  local scope, err = V2.lookup(project)
+  if err then
+    return nil, err
+  end
+  if scope then
+    return V2.locations(scope, project)
+  end
+  return M.list(project)
+end
+
 function M.create(input, opts)
   input = vim.deepcopy(input or {})
+  input.project = Source.project(input.project ~= "" and input.project or nil)
+  if not input.inbox and not (opts and opts.legacy) then
+    local scope, err = V2.lookup(input.project)
+    if err then
+      return nil, err
+    end
+    if scope then
+      return V2.create(scope, input, opts and opts.key or V2.key())
+    end
+  end
   if input.source and type(input.source.git) == "table" and vim.tbl_isempty(input.source.git) then
     input.source.git = vim.empty_dict()
   end
   input.action = "create"
-  input.project = Source.project(input.project ~= "" and input.project or nil)
   return request("rpc", input, opts)
 end
 
@@ -122,6 +123,13 @@ function M.update(id, input, opts)
   input.action = input.kind == "read" and "read-state" or input.kind
   input.kind, input.thread = nil, id
   return request("rpc", input, opts)
+end
+
+function M.change(thread, input, key)
+  if thread.workspace then
+    return V2.change(thread.workspace, thread, vim.tbl_extend("force", input, { key = key }))
+  end
+  return M.update(thread.id, input)
 end
 
 function M.enqueue(id, opts)
@@ -140,8 +148,8 @@ function M.detach(project, expected, opts)
   return request("agents.detach", { project = Source.project(project), expected = expected }, opts)
 end
 
-function M.revision(opts)
-  return request("revision", vim.empty_dict(), opts)
+function M.revision(opts, done)
+  return request("revision", vim.empty_dict(), opts, done)
 end
 
 return M

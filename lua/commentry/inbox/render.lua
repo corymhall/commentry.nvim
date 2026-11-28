@@ -69,8 +69,34 @@ local function has_unsent_reply(thread)
   return true
 end
 
+local delivery_status = {
+  queued = { "Queued", "Accent", "Queued for delivery" },
+  not_fetched = { "Not fetched", "Accent", "Agent has not acknowledged receipt. Use gn to inspect delivery options." },
+  awaiting_answer = { "Awaiting answer", "Accent", "Fetched by agent / Awaiting answer" },
+  needs_attention = {
+    "Needs attention",
+    "Warning",
+    "Agent delivery expired. Inspect the existing agent before trying again.",
+  },
+}
+
 function M.status(thread, outdated)
-  for _, item in ipairs(thread.queue) do
+  if thread.workspace then
+    if thread.delivery == "needs_attention" then
+      return "Needs attention", "Warning"
+    end
+    if thread.pending then
+      return "Draft", "Accent"
+    end
+    if thread.unsent then
+      return "Unsent", "Accent"
+    end
+    local delivery = delivery_status[thread.delivery]
+    if delivery then
+      return delivery[1], delivery[2]
+    end
+  end
+  for _, item in ipairs(thread.queue or {}) do
     if item.status == "failed" then
       return "Failed", "Warning"
     end
@@ -78,10 +104,10 @@ function M.status(thread, outdated)
   if thread.pending then
     return "Draft", "Accent"
   end
-  if has_unsent_reply(thread) then
+  if thread.queue and has_unsent_reply(thread) then
     return "Unsent", "Accent"
   end
-  for _, item in ipairs(thread.queue) do
+  for _, item in ipairs(thread.queue or {}) do
     if item.status == "pending" then
       return "Queued", "Accent"
     elseif item.status == "claimed" then
@@ -116,16 +142,19 @@ function M.list(view)
   end
   M.write(
     view.list_buf,
-    #rows > 0 and rows or { "", "  No conversations", "", "  n  New thread", "  f  Change filter" },
+    #rows > 0 and rows
+      or view.loading and { "", "  Loading conversations..." }
+      or { "", "  No conversations", "", "  n  New thread", "  f  Change filter" },
     "text"
   )
   -- Buffer replacement clears the namespace, including the previous selection.
   view.selection_mark = nil
   for index, thread in ipairs(view.threads) do
     local status, group = M.status(thread, view.outdated[thread.id])
-    local location = thread.source.kind == "file" and vim.fs.basename(thread.source.path) .. ":" .. thread.source.first
-      or thread.source.origin == "general" and "Project"
-      or "Text"
+    local source = thread.source
+    local location = source and source.kind == "file" and vim.fs.basename(source.path) .. ":" .. source.first
+      or source and source.origin ~= "general" and "Text"
+      or "Project"
     if not view.project then
       location = vim.fs.basename(thread.project) .. " / " .. location
     end
@@ -321,6 +350,24 @@ function M.clear_conversation(view)
   Conversation.apply(view, nil)
 end
 
+local function is_human(message)
+  if message.human ~= nil then
+    return message.human
+  end
+  return message.author == "You"
+end
+
+local function message_time(at)
+  if not at then
+    return ""
+  end
+  local time = at:match("T(%d%d:%d%d)") or at
+  if at:sub(1, 10) ~= os.date("!%Y-%m-%d") then
+    time = at:sub(1, 10) .. " " .. time
+  end
+  return "  " .. time
+end
+
 function M.conversation(view, thread)
   Conversation.remember(view)
   if view.reply and view.reply.id == thread.id and vim.bo[view.thread_buf].modified then
@@ -344,7 +391,11 @@ function M.conversation(view, thread)
   if thread.inbox then
     vim.list_extend(rows, { "Inbox: " .. thread.inbox, "Project: " .. thread.project, "" })
   end
-  for _, item in ipairs(thread.queue) do
+  local delivery = delivery_status[thread.delivery]
+  if delivery then
+    vim.list_extend(rows, { delivery[3], "" })
+  end
+  for _, item in ipairs(thread.queue or {}) do
     if item.status == "claimed" then
       vim.list_extend(rows, {
         item.acknowledged_at and "Fetched by agent / Awaiting answer"
@@ -369,16 +420,13 @@ function M.conversation(view, thread)
   end
   local messages, latest = {}, {}
   for index, message in ipairs(thread.messages) do
-    latest[message.author == "You" and "human" or "agent"] = index
+    latest[is_human(message) and "human" or "agent"] = index
   end
   for index, message in ipairs(thread.messages) do
-    local at = message.at:match("T(%d%d:%d%d)") or message.at
-    if message.at:sub(1, 10) ~= os.date("!%Y-%m-%d") then
-      at = message.at:sub(1, 10) .. " " .. at
-    end
     local label = (review and index == 1 and message.author == review.author and "Original finding / " or "")
       .. message.author
-    local header = label .. "  " .. at
+    local header = label .. message_time(message.at)
+    local human = is_human(message)
     local first = #rows + 1
     rows[first] = header
     vim.list_extend(rows, vim.split(message.body, "\n", { plain = true }))
@@ -388,8 +436,8 @@ function M.conversation(view, thread)
       last = #rows + 1,
       header = header,
       label_length = #label,
-      human = message.author == "You",
-      default_closed = index ~= latest[message.author == "You" and "human" or "agent"],
+      human = human,
+      default_closed = index ~= latest[human and "human" or "agent"],
       summary = vim.fn.strcharpart(vim.trim(message.body:gsub("%s+", " ")), 0, 160),
     }
     rows[#rows + 1] = ""

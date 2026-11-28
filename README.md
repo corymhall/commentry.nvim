@@ -197,6 +197,34 @@ credentials and uses the most recently signed-in host by default. Set
 `EXECUTOR_HOST` in the client environment to select a specific host when you
 use more than one. Neovim, Pi and subprocesses inherit that selection.
 
+#### Bind a checkout to a workspace project
+
+To use the [workspace conversation API](integrations/executor/README.md#conversation-api-v2),
+link your existing Executor account to a Commentry workspace. From the checkout:
+
+```vim
+:Commentry inbox bind
+:Commentry inbox
+```
+
+If there is a choice, select the workspace and project by name. The binding
+is stored for this Git worktree or directory in Neovim's state directory.
+For automation, use `:Commentry inbox bind WORKSPACE_ID PROJECT_ID [IDENTITY]`.
+
+A bound project uses the same capture, pending comment, reply, and agent
+controls in `:Commentry inbox`. `:write` saves a reply and `s` sends it.
+Opening the inbox restores the previous selection without marking it read.
+`:Commentry inbox THREAD_ID` opens a specific workspace conversation. The
+inbox checks for updates while active. Read positions and explicit unread
+flags follow the Executor membership across clients.
+
+Binding does not move existing inbox history. Unbound checkouts, `inbox all`,
+and named inboxes still use the original operations. `:Commentry inbox unbind`
+removes only the local binding; reopen the inbox to return to the original
+project view. Agents receiving workspace requests fetch the saved assignment
+and finish it through Executor's v2 tools. Pi's other native inbox operations
+still address the original backend.
+
 To import an existing legacy JSON export, call
 `executor call tools.commentry.migration.import --input-file inbox-backup.json`.
 The import preserves IDs, history and captures and aborts on conflicts.
@@ -699,6 +727,8 @@ is no automatic import. All new comments go through the shared inbox backend.
 ## Commands
 
 - `:Commentry inbox [all|unread|read|open|resolved|queued]` opens the inbox.
+- `:Commentry inbox bind` selects a workspace project for the checkout; `:Commentry inbox unbind` clears the local choice.
+- `:Commentry inbox <thread-id>` opens a workspace conversation in a bound checkout.
 - `:Commentry comment` captures a line or command range, including Diffview.
 - `:Commentry edit` edits a pending comment at the cursor.
 - `:Commentry capture-text [register]` comments on copied text.

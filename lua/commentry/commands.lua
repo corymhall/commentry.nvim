@@ -60,12 +60,50 @@ function M.register(name, fn)
   M.commands[name] = fn
 end
 
+local function bind_checkout(args)
+  local checkout = require("commentry.inbox.source").project()
+  local V2 = require("commentry.inbox.v2")
+  local function bind(scope)
+    local ok, err = V2.bind(checkout, scope)
+    if ok then
+      Util.info("Checkout bound. Open :Commentry inbox")
+    else
+      Util.error(err)
+    end
+  end
+  if #args == 1 then
+    V2.choose_project(bind, Util.error)
+  elseif #args == 3 or #args == 4 then
+    bind({ workspace = args[2], project_id = args[3], identity = args[4] })
+  else
+    Util.error("Use :Commentry inbox bind [<workspace-id> <project-id> [identity]]")
+  end
+end
+
 function M.setup()
   if initialized then
     return
   end
   initialized = true
   M.register("inbox", function(_, scope)
+    local args = vim.split(scope, "%s+", { trimempty = true })
+    if args[1] == "bind" then
+      return bind_checkout(args)
+    end
+    if scope == "unbind" then
+      local project = require("commentry.inbox.source").project()
+      local ok, err = require("commentry.inbox.v2").unbind(project)
+      if ok then
+        Util.info("Checkout unbound. Reopen :Commentry inbox to use the original project inbox")
+      else
+        Util.error(err)
+      end
+      return
+    end
+    if #scope == 36 and scope:match("^[%x%-]+$") then
+      require("commentry.inbox").open(nil, { thread = scope, require_v2 = true })
+      return
+    end
     local name = scope:match("^named ([a-z0-9][a-z0-9_-]*)$")
     if name and #name <= 64 then
       require("commentry.inbox").open(nil, { inbox = name })

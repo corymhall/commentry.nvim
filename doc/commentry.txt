@@ -32,6 +32,30 @@ The project inbox works without Diffview or Snacks.
     Branch provenance is recorded but does not filter threads. Worktrees have
     separate scopes.
 
+BOUND WORKSPACE PROJECTS                           *commentry.inbox-v2*
+
+:Commentry inbox bind [<workspace-id> <project-id> [identity]]
+    Bind the current Git worktree or directory to a Commentry workspace
+    project. Without IDs, select by name if there is more than one choice.
+    Your Executor account must have a Commentry workspace membership.
+    Neovim stores the binding and change cursor in its state directory.
+
+:Commentry inbox <thread-id>
+    Open a specific workspace conversation in a bound checkout. The normal
+    :Commentry inbox command opens the bound project with the existing
+    capture, pending comment, reply and agent delivery controls. Reopening
+    the view restores the last selection without marking it read. Press
+    Enter to mark the displayed version read. Neovim checks for updates
+    while the inbox is active.
+
+:Commentry inbox unbind
+    Remove the local checkout binding, without changing any inbox data.
+    Reopen the inbox to return to the original project view. Binding does
+    not migrate history. The all scope and named inboxes remain on the
+    original backend.
+
+NAMED INBOXES
+
 :Commentry inbox named <name>
     Open a named cross-project inbox, for example agent-friction. Each item
     shows its originating project in the list and full project path in the
@@ -477,8 +501,9 @@ readState with read=true and seen=e-VERSION acknowledges the version displayed.
 read=false marks unread. Author labels describe attribution.
 
 Read docs/backend-architecture.md for Executor and client ownership rules.
-The current inbox uses the original MCP tools. New clients can use the v2
-conversation API in integrations/executor/README.md.
+Bound project inboxes use the v2 conversation API described in
+integrations/executor/README.md. Unbound project inboxes and the original
+all and named views still use the original MCP tools.
 
 INSTALL                                           *commentry.install*
 

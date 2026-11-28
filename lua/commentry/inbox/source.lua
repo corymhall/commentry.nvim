@@ -233,7 +233,7 @@ function M.sections(thread, context)
         or thread.primary_comparison and "Primary comparison / "
         or "Saved comparison / "
       ) .. event.label,
-      "Saved by " .. event.author .. " / " .. event.at:sub(1, 16):gsub("T", " "),
+      "Saved by " .. event.author .. (event.at ~= "" and " / " .. event.at:sub(1, 16):gsub("T", " ") or ""),
       {
         lines = vim.split(diff == "" and event.after or diff, "\n", { plain = true }),
         filetype = diff == "" and "text" or "diff",
@@ -305,7 +305,7 @@ function M.locations(thread)
   for _, attachment in ipairs(thread.attachments or {}) do
     locations[#locations + 1] = attachment
   end
-  if thread.source.kind == "file" or #thread.source.lines > 0 or #locations == 0 then
+  if thread.source and (thread.source.kind == "file" or #thread.source.lines > 0 or #locations == 0) then
     locations[#locations + 1] = { id = "original", label = "Original capture", source = thread.source }
   end
   return locations

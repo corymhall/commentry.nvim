@@ -1,5 +1,6 @@
 local Store = require("commentry.inbox.store")
 local Util = require("commentry.util")
+local V2 = require("commentry.inbox.v2")
 local M = {}
 
 local function delivery_message(sent)
@@ -144,11 +145,87 @@ function M.send_all(project)
   return result
 end
 
+function M.workspace_delivery(project, scope, action, id, mode, done)
+  local args = {
+    "agent",
+    "--project",
+    project,
+    "inbox-v2",
+    "--workspace",
+    scope.workspace,
+    "--project-id",
+    scope.project_id,
+    "--action",
+    action,
+  }
+  if scope.identity then
+    vim.list_extend(args, { "--identity", scope.identity })
+  end
+  if id then
+    vim.list_extend(args, { "--thread", id })
+  end
+  if mode then
+    vim.list_extend(args, { "--mode", mode })
+  end
+  Store.command(args, { timeout = 120000 }, function(result, err)
+    if not result then
+      Util.warn((err or "Delivery not confirmed") .. ". Inspect the inbox before retrying.")
+    elseif result.failed > 0 then
+      Util.warn(table.concat(result.errors, "\n"))
+    elseif result.queued > 0 then
+      Util.info(("%d sent, %d saved for delivery"):format(result.sent, result.queued))
+    elseif result.sent > 0 then
+      Util.info("Notification submitted. This does not prove the agent fetched it.")
+    else
+      Util.info("No outstanding work for this action. Use s to send new comments.")
+    end
+    if done then
+      done()
+    end
+  end)
+end
+
+function M.send_v2(project, scope, id, mode, done)
+  M.workspace_delivery(project, scope, "send", id, mode, done)
+end
+
+function M.cancel_v2(thread, done)
+  local scope = thread.workspace
+  V2.call(
+    scope,
+    "requests.pending",
+    { project_id = scope.project_id, thread_id = thread.id, limit = 1 },
+    function(page, err)
+      if not page then
+        Util.error(err)
+        return
+      end
+      local request = page.items[1]
+      if not request then
+        Util.info("No pending request to remove")
+        return
+      end
+      V2.call(
+        scope,
+        "requests.cancel",
+        { request_id = request.id, pending_only = true, key = "cancel/" .. request.id },
+        function(result, failure)
+          if result then
+            done()
+          else
+            Util.error(failure)
+          end
+        end
+      )
+    end
+  )
+end
+
 function M.status(project)
   return Store.command({ "agent", "--project", project, "status" })
 end
 
-function M.choose(project)
+function M.choose(project, workspace, done)
   local discovery, err = Store.command({ "agent", "--project", project, "list" })
   if not discovery then
     Util.error(err)
@@ -170,9 +247,16 @@ function M.choose(project)
     if not choice then
       return
     end
-    local result, attach_err = Store.command({ "agent", "--project", project, "attach", choice.id })
+    local args = { "agent", "--project", project, "attach", choice.id }
+    if workspace then
+      args[#args + 1] = "--select-only"
+    end
+    local result, attach_err = Store.command(args)
     if not result then
       Util.error(attach_err)
+    elseif workspace then
+      Util.info("Attached to " .. choice.harness .. " / " .. (choice.name or choice.rex_block))
+      M.workspace_delivery(project, workspace, "dispatch", nil, nil, done)
     elseif result.delivery_error then
       Util.warn("Session selected. " .. result.delivery_error)
     else
@@ -183,14 +267,14 @@ function M.choose(project)
   end)
 end
 
-function M.controls(project)
+function M.controls(project, workspace, done)
   local status, err = M.status(project)
   if not status then
     Util.error(err)
     return
   end
   if status.state == "detached" then
-    M.choose(project)
+    M.choose(project, workspace, done)
     return
   end
   vim.ui.select({ "Focus existing terminal", "Deliver pending requests", "Choose another session", "Detach" }, {
@@ -200,7 +284,7 @@ function M.controls(project)
       return
     end
     if choice == "Choose another session" then
-      M.choose(project)
+      M.choose(project, workspace, done)
       return
     end
     if choice == "Detach" then
@@ -211,6 +295,10 @@ function M.controls(project)
       return
     end
     local action = choice == "Deliver pending requests" and "dispatch" or "focus"
+    if workspace and action == "dispatch" then
+      M.workspace_delivery(project, workspace, action, nil, nil, done)
+      return
+    end
     local result, control_err = Store.command({ "agent", "--project", project, action })
     if not result then
       Util.error(control_err)

@@ -700,7 +700,12 @@ test("upgrading v2 moves only old empty claim receipts to expiring storage", asy
   t.after(() => db.close());
   const accounts = { app: {}, user: { commentryIdentity: [] } };
   const migrate = { operation: "migrate" };
-  await invoke(db.storage, accounts, migrate, files.slice(0, -1));
+  await invoke(
+    db.storage,
+    accounts,
+    migrate,
+    files.filter((file) => file.path < "migrations/0005"),
+  );
   db.sql.exec("INSERT INTO v2_workspaces (id,name) VALUES ('w','Workspace')");
   db.sql.exec(
     "INSERT INTO v2_members (workspace_id,id,fingerprint,name,kind,role) VALUES ('w','a','f','Owner','person','owner')",
@@ -719,6 +724,163 @@ test("upgrading v2 moves only old empty claim receipts to expiring storage", asy
     "empty",
   );
   assert.equal(db.sql.exec("SELECT key FROM v2_receipts").one().key, "claimed");
+});
+
+test("drafts stay editable until send and manual unread is independent of the frozen request", async (t) => {
+  const { api, member, legacy, legacyThread, resumeOwner } = await fixture(t);
+  const { api: peer } = await member("Reviewer", "person", "reader");
+  const artifact = await api("artifacts.save", {
+    name: "example.lua",
+    path: "example.lua",
+    first_line: 30,
+    media_type: "text/plain",
+    encoding: "text",
+    data: "before\nα test\nafter\n",
+    capture: {
+      origin: "diffview:left",
+      filetype: "lua",
+      git: { blob: "original" },
+    },
+  });
+  const evidence = await api("anchors.create", {
+    version_id: artifact.id,
+    start: 7,
+    end: 14,
+  });
+  const { id: thread_id } = await api("threads.create", {
+    title: "Initial draft",
+    pending: true,
+    anchors: [evidence.id],
+    message: { body: "Initial draft" },
+  });
+  const original = (await api("messages.list", { thread_id })).items[0];
+  assert.equal(
+    (await resumeOwner()("threads.get", { thread_id })).thread.pending,
+    true,
+  );
+  const edited = await api("threads.edit_draft", {
+    thread_id,
+    expected_revision: original.revision_id,
+    title: "Reproduce the error",
+    body: "Reproduce the error",
+  });
+  await assert.rejects(
+    api("threads.discard_draft", {
+      thread_id,
+      expected_revision: original.revision_id,
+    }),
+    /revision has changed/,
+  );
+  await assert.rejects(
+    api("requests.create", {
+      thread_id,
+      instructions: "Reproduce the error",
+      trigger_revision_id: original.revision_id,
+    }),
+    /revision has changed/,
+  );
+  assert.equal((await api("threads.get", { thread_id })).thread.pending, true);
+  const request = await api("requests.send", { thread_id });
+  assert.equal(request.skipped, false);
+  assert.deepEqual(
+    await resumeOwner()("requests.send", { thread_id, key: "repeat-send" }),
+    {
+      ...request,
+      skipped: true,
+    },
+  );
+  assert.deepEqual(
+    (await api("requests.get", { request_id: request.id })).anchors,
+    [evidence.id],
+  );
+  const { thread: queued } = await api("threads.get", { thread_id });
+  assert.equal(queued.pending, false);
+  assert.equal(queued.unsent, false);
+  assert.equal(queued.delivery, "queued");
+  await assert.rejects(
+    api("threads.discard_draft", {
+      thread_id,
+      expected_revision: edited.revision_id,
+    }),
+    /unsent draft/,
+  );
+  const { attempt } = await api("requests.claim", { request_id: request.id });
+  await api("requests.acknowledge", { attempt_id: attempt.id });
+  assert.equal(
+    (await api("threads.get", { thread_id })).thread.delivery,
+    "awaiting_answer",
+  );
+  const answer = await api("requests.finish", {
+    attempt_id: attempt.id,
+    body: "Reproduced.",
+  });
+  const { thread: answered } = await api("threads.get", { thread_id });
+  assert.equal(
+    answered.unread,
+    true,
+    "the same Executor sign-in can deliver an agent answer",
+  );
+  assert.equal(answered.resolved, false);
+  assert.equal(answered.delivery, null);
+  assert.equal(
+    answered.unsent,
+    false,
+    "an agent's answer is not the next human instruction",
+  );
+  assert.equal(
+    (await api("messages.get", { message_id: answer.id })).agent,
+    "Agent",
+  );
+  await api("threads.seen", { thread_id, cursor: answered.last_change });
+  await api("threads.unread", { thread_id });
+  await api("threads.seen", { thread_id, cursor: answered.last_change });
+  const { thread: marked } = await api("threads.get", { thread_id });
+  assert.equal(
+    marked.unread,
+    true,
+    "an older snapshot cannot consume explicit unread",
+  );
+  await peer("threads.seen", { thread_id, cursor: marked.last_change });
+  assert.equal((await peer("threads.get", { thread_id })).thread.unread, false);
+  assert.equal((await api("threads.get", { thread_id })).thread.unread, true);
+  await api("threads.seen", { thread_id, cursor: marked.last_change });
+  assert.equal((await api("threads.get", { thread_id })).thread.unread, false);
+  assert.equal(
+    (await api("requests.history", { thread_id, request_id: request.id }))
+      .items[0].body,
+    "Reproduce the error",
+  );
+  assert.equal(
+    (await api("artifacts.version", { version_id: artifact.id })).capture.git
+      .blob,
+    "original",
+  );
+  assert.equal(
+    (await legacy("read", { thread: legacyThread })).messages[0].body,
+    "old inbox",
+  );
+});
+
+test("discarding a draft hides the thread without discarding immutable evidence", async (t) => {
+  const { api } = await fixture(t);
+  const { id: thread_id } = await api("threads.create", {
+    pending: true,
+    title: "Draft",
+    message: { body: "Draft" },
+  });
+  const {
+    items: [message],
+  } = await api("messages.list", { thread_id });
+  await api("threads.discard_draft", {
+    thread_id,
+    expected_revision: message.revision_id,
+  });
+  assert.deepEqual((await api("threads.list")).items, []);
+  await assert.rejects(api("threads.get", { thread_id }), /unknown threads/);
+  assert.equal(
+    (await api("messages.revision", { revision_id: message.revision_id })).body,
+    "Draft",
+  );
 });
 
 test("reassigning a steer request keeps the mode until explicitly changed", async (t) => {

@@ -49,6 +49,16 @@ required. Save a request through MCP, then use `commentry agent dispatch`
 with its thread and request IDs on the agent's host. The Executor app validates
 and records the claim, and the host submits it to the selected runtime.
 
-Neovim and Pi currently use the original inbox operations exposed by the app.
-The [conversation API v2](../integrations/executor/README.md#conversation-api-v2)
-is available to clients designing around workspaces and durable project IDs.
+For a bound checkout, Neovim's regular project inbox uses the
+[conversation API v2](../integrations/executor/README.md#conversation-api-v2).
+It loads thread summaries separately from selected history and evidence, keeps
+an incremental cursor, and acknowledges only displayed history. Neovim encodes
+code selections as anchors into immutable artifact versions. Pending drafts and
+explicit unread flags are shared workspace state.
+
+The host adapter uses `commentry agent inbox-v2` for v2 sends, claims, and
+native delivery. Agent selection is shared with the original local controls;
+attaching from a bound inbox does not dispatch original requests. Agents fetch
+and finish a `COMMENTRY_BATCH_V2` delivery through the v2 API. Unbound project
+inboxes, named inboxes, the all-project legacy view, and Pi's original inbox
+tools remain separate. Neither a deploy nor a checkout binding migrates history.

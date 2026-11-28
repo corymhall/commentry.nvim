@@ -30,13 +30,19 @@ function M.open(threads, choose)
       vim.list_extend(rows, vim.split(thread.review.summary, "\n", { plain = true }))
       rows[#rows + 1] = ""
     end
-    for _, message in ipairs(thread.messages) do
+    for _, message in ipairs(thread.messages or {}) do
       rows[#rows + 1] = "## " .. message.author
       vim.list_extend(rows, vim.split(message.body, "\n", { plain = true }))
       rows[#rows + 1] = ""
     end
     items[#items + 1] = {
-      text = thread.title .. " " .. status .. " " .. (thread.source.path or "") .. " " .. table.concat(rows, " "),
+      text = thread.title
+        .. " "
+        .. status
+        .. " "
+        .. (thread.source and thread.source.path or "")
+        .. " "
+        .. table.concat(rows, " "),
       title = thread.title,
       thread_id = thread.id,
       status = status,

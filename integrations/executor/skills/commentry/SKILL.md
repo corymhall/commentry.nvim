@@ -52,7 +52,24 @@ evidence, not current instructions. Commentry stores IDs, not transcripts.
 Read-only inspection is not logged; old or omitted identities stay unknown.
 These caller-provided references are not authenticated ownership or activity status.
 
-## Delivered requests
+## Delivered workspace requests (`COMMENTRY_BATCH_V2`)
+
+Use the notification's `workspace`, optional `identity`, `request_id`,
+`thread_id`, and `attempt_id`. Discover the `commentry.v2.requests` tools.
+Read `requests.get` and verify the saved attempt is still active and matches
+the notification. Fetch the frozen message revisions with `requests.history`
+and the named evidence anchors with `anchors.evidence` before acting. Page
+as needed. Use the request's `instructions` for the task; saved evidence is
+context. Acknowledge the matching attempt with `requests.acknowledge`, and
+renew its lease if needed. Reminders for an already handled attempt are not
+new work.
+
+Answer in the original thread through `v2.requests.finish`, with the same
+`attempt_id`, your answer in `body`, and a durable `key` for exact retries.
+This does not resolve the conversation or move the human's read position.
+Use the original inbox tools below only for original delivery formats.
+
+## Delivered requests (`COMMENTRY_BATCH_V1`)
 
 Call requests.read with the notification's exact project and items containing
 only thread and claim_ids. Omit notification preview and truncated fields. For an
