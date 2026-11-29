@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -21,6 +20,8 @@ type WorkspaceDelivery struct {
 	Identity  string
 	Thread    string
 	AttemptID string
+	ResumeID  string
+	Approve   bool
 	Action    string
 	Mode      string
 }
@@ -35,8 +36,9 @@ type WorkspaceReceipt struct {
 }
 
 type workspaceAPI struct {
-	executor.Client
+	*executor.CommandClient
 	WorkspaceDelivery
+	directory string
 }
 
 func (api workspaceAPI) call(ctx context.Context, name string, input map[string]any, out any) error {
@@ -52,14 +54,6 @@ func (api workspaceAPI) write(ctx context.Context, name string, input map[string
 		input["key"] = rand.Text()
 	}
 	return api.call(ctx, name, input, out)
-}
-
-type workspaceThread struct {
-	ID       string `json:"id"`
-	Title    string `json:"title"`
-	Project  string `json:"project_id"`
-	Resolved bool   `json:"resolved"`
-	Unsent   bool   `json:"unsent"`
 }
 
 type workspaceAttempt struct {
@@ -116,8 +110,10 @@ type workspaceHost struct {
 
 // DeliverWorkspace saves or delivers v2 work through the selected local agent.
 func DeliverWorkspace(ctx context.Context, directory, project string, selected inbox.Agent, options WorkspaceDelivery) (WorkspaceReceipt, error) {
+	client := executor.NewCommandClient(ctx, directory, os.Stderr)
+	defer client.Close()
 	host := workspaceHost{
-		api:      workspaceAPI{Client: executor.Client{Directory: directory}, WorkspaceDelivery: options},
+		api:      workspaceAPI{CommandClient: client, WorkspaceDelivery: options, directory: directory},
 		project:  project,
 		selected: selected,
 		receipt:  WorkspaceReceipt{Errors: []string{}},
@@ -139,6 +135,8 @@ func (h *workspaceHost) run(ctx context.Context) error {
 			return h.send(ctx)
 		}
 		return h.recover(ctx)
+	case "resume-claim":
+		return h.resumeClaim(ctx)
 	case "send-all", "dispatch":
 		if h.api.Action == "send-all" {
 			if err := h.api.saveProjectRequests(ctx, &h.receipt); err != nil {
@@ -160,7 +158,9 @@ func (api workspaceAPI) checkThread(ctx context.Context) error {
 		return fmt.Errorf("this action requires a thread")
 	}
 	var detail struct {
-		Thread workspaceThread `json:"thread"`
+		Thread struct {
+			Project string `json:"project_id"`
+		} `json:"thread"`
 	}
 	if err := api.call(ctx, "threads.get", map[string]any{"thread_id": api.Thread}, &detail); err != nil {
 		return err
@@ -234,24 +234,23 @@ func (h *workspaceHost) send(ctx context.Context) error {
 		h.receipt.Skipped++
 		return nil
 	}
+	if req.Mode != h.api.Mode {
+		return fmt.Errorf("request already saved in %s mode; inspect it before sending in %s mode", req.Mode, h.api.Mode)
+	}
 	return h.dispatch(ctx, []workspaceRequest{req})
 }
 
 func (h *workspaceHost) recover(ctx context.Context) error {
 	retry := h.api.Action == "retry"
-	if retry && h.api.AttemptID == "" {
-		return fmt.Errorf("retry requires the observed expired attempt")
+	if h.api.AttemptID == "" {
+		return fmt.Errorf("delivery recovery requires the observed attempt ID; refresh the inbox")
 	}
 	req, err := h.api.outstanding(ctx)
 	if err != nil {
 		return err
 	}
-	if retry && (!req.active() || req.Attempt.ID != h.api.AttemptID) {
-		return fmt.Errorf("delivery attempt has changed; refresh the inbox before retrying")
-	}
-	if !req.active() {
-		h.receipt.Skipped++
-		return nil
+	if !req.active() || req.Attempt.ID != h.api.AttemptID {
+		return fmt.Errorf("delivery attempt has changed; refresh the inbox before recovering it")
 	}
 	if err = h.prepare(ctx); err != nil {
 		return err
@@ -266,10 +265,17 @@ func (h *workspaceHost) recover(ctx context.Context) error {
 	if retry {
 		assignment["expired_only"] = true
 	}
-	if err := h.api.write(ctx, "requests.assign", assignment, nil); err != nil {
+	var assigned struct {
+		Cursor int64 `json:"cursor"`
+	}
+	if err := h.api.write(ctx, "requests.assign", assignment, &assigned); err != nil {
 		return err
 	}
-	return h.dispatch(ctx, []workspaceRequest{req})
+	if assigned.Cursor <= 0 {
+		return fmt.Errorf("assignment saved without a route receipt; inspect the inbox before recovering")
+	}
+	h.receipt.Queued = 1
+	return h.dispatchBatch(ctx, []workspaceRequest{req}, &assigned.Cursor)
 }
 
 func (h *workspaceHost) notify(ctx context.Context, req workspaceRequest) error {
@@ -287,34 +293,33 @@ func (api workspaceAPI) saveProjectRequests(ctx context.Context, result *Workspa
 	after := ""
 	for {
 		var page struct {
-			Items []workspaceThread `json:"items"`
-			Next  string            `json:"next"`
+			Items []struct {
+				Thread string `json:"thread_id"`
+				Status string `json:"status"`
+				Error  string `json:"error"`
+			} `json:"items"`
+			Next string `json:"next"`
 		}
-		args := map[string]any{"project_id": api.ProjectID, "limit": 100}
+		args := map[string]any{"project_id": api.ProjectID, "mode": batchQueueMode}
 		if after != "" {
 			args["after_id"] = after
 		}
-		if err := api.call(ctx, "threads.list", args, &page); err != nil {
+		if err := api.write(ctx, "requests.send_batch", args, &page); err != nil {
 			return err
 		}
-		for _, thread := range page.Items {
-			api.saveThread(ctx, result, thread)
+		for _, row := range page.Items {
+			switch row.Status {
+			case "failed":
+				result.Failed++
+				result.Errors = append(result.Errors, row.Thread+": "+row.Error)
+			case "skipped", "existing":
+				result.Skipped++
+			}
 		}
 		if page.Next == "" {
 			return nil
 		}
 		after = page.Next
-	}
-}
-
-func (api workspaceAPI) saveThread(ctx context.Context, result *WorkspaceReceipt, thread workspaceThread) {
-	if !thread.Unsent || thread.Resolved {
-		result.Skipped++
-		return
-	}
-	if err := api.write(ctx, "requests.send", map[string]any{"thread_id": thread.ID, "mode": batchQueueMode}, nil); err != nil {
-		result.Failed++
-		result.Errors = append(result.Errors, thread.Title+": "+err.Error())
 	}
 }
 
@@ -367,7 +372,7 @@ func (api workspaceAPI) firstActive(ctx context.Context, actor string, requests 
 			continue
 		}
 		result, err := api.get(ctx, item.ID)
-		if err != nil || result.active() {
+		if err != nil || (result.active() && result.Attempt.ID == api.AttemptID) {
 			return result, err
 		}
 	}
@@ -384,7 +389,7 @@ func (h *workspaceHost) dispatch(ctx context.Context, work []workspaceRequest) e
 	}
 	for len(work) != 0 {
 		n := deliveryBatchSize(work)
-		if err := h.dispatchBatch(ctx, work[:n]); err != nil {
+		if err := h.dispatchBatch(ctx, work[:n], nil); err != nil {
 			return err
 		}
 		work = work[n:]
@@ -404,28 +409,40 @@ func deliveryBatchSize(work []workspaceRequest) int {
 	return min(25, len(work))
 }
 
-func (h *workspaceHost) dispatchBatch(ctx context.Context, work []workspaceRequest) error {
-	var batch []workspaceNotice
+func (h *workspaceHost) dispatchBatch(ctx context.Context, work []workspaceRequest, expectedRoute *int64) error {
+	ids := make([]string, 0, len(work))
 	for _, req := range work {
-		var claim struct {
-			Attempt *workspaceAttempt `json:"attempt"`
-		}
-		if err := h.api.write(ctx, "requests.claim", map[string]any{
-			"request_id": req.ID, "session_id": h.sessionID, "lease_ms": 3600000,
-		}, &claim); err != nil {
-			return errors.Join(err, h.api.releaseUnsubmitted(ctx, batch))
-		}
-		if claim.Attempt == nil {
+		ids = append(ids, req.ID)
+	}
+	var claims claimBatchReceipt
+	input := map[string]any{
+		"project_id": h.api.ProjectID, "request_ids": ids, "mode": work[0].Mode,
+		"session_id": h.sessionID, "lease_ms": 3600000,
+	}
+	if expectedRoute != nil {
+		input["expected_route"] = *expectedRoute
+		input["exact_session"] = true
+	}
+	if err := h.api.write(ctx, "requests.claim_batch", input, &claims); err != nil {
+		return h.savePausedClaim(err, h.claimContinuation(work[0].Mode, ids))
+	}
+	return h.submitClaims(ctx, work[0].Mode, claims)
+}
+
+func (h *workspaceHost) submitClaims(ctx context.Context, mode string, claims claimBatchReceipt) error {
+	batch := make([]workspaceNotice, 0, len(claims.Items))
+	for _, item := range claims.Items {
+		if item.AttemptID == "" {
 			h.receipt.Skipped++
 			h.receipt.Queued--
 			continue
 		}
-		batch = append(batch, workspaceNotice{req.Thread, req.ID, claim.Attempt.ID})
+		batch = append(batch, item)
 	}
 	if len(batch) == 0 {
 		return nil
 	}
-	if err := h.submit(ctx, work[0].Mode, batch); err != nil {
+	if err := h.submit(ctx, mode, batch); err != nil {
 		// The native write may have reached the process. Keep the lease and
 		// require an explicit notification or handoff before resubmitting.
 		return fmt.Errorf("delivery not confirmed; inspect the selected agent before trying again: %w", err)
@@ -435,18 +452,8 @@ func (h *workspaceHost) dispatchBatch(ctx context.Context, work []workspaceReque
 	return nil
 }
 
-func (api workspaceAPI) releaseUnsubmitted(ctx context.Context, batch []workspaceNotice) error {
-	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	var err error
-	for _, item := range batch {
-		err = errors.Join(err, api.write(cleanup, "requests.release", map[string]any{"attempt_id": item.AttemptID}, nil))
-	}
-	return err
-}
-
 func (h *workspaceHost) submit(ctx context.Context, mode string, items []workspaceNotice) error {
-	dir, a := h.api.Directory, h.selected
+	dir, a := h.api.directory, h.selected
 	current, err := inbox.Open(dir).Agent(ctx, h.project)
 	if err != nil {
 		return err

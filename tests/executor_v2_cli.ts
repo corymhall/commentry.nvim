@@ -1,6 +1,14 @@
 // Exercise the normal clients against the real app handler and an isolated DB.
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  readFileSync,
+  readdirSync,
+  writeFileSync,
+} from "node:fs";
+import { createInterface } from "node:readline";
+import { setTimeout } from "node:timers/promises";
 import { createAppHandler, hostContext } from "apps/host";
 import app from "../integrations/executor/index.ts";
 import { database } from "./executor_sql.ts";
@@ -42,8 +50,33 @@ async function executor() {
       throw new Error(result.error?.message || JSON.stringify(result));
     return result.value;
   }
-  const call = (tool: string, input: unknown) =>
-    invoke({ operation: "call", tool, input });
+  const trace =
+    command === "mcp" ? process.env.COMMENTRY_V2_FIXTURE_MCP_TRACE : undefined;
+  const call = async (tool: string, input: unknown) => {
+    if (trace) appendFileSync(trace, JSON.stringify({ tool, input }) + "\n");
+    const gate = process.env.COMMENTRY_V2_FIXTURE_CLAIM_GATE;
+    if (command === "mcp" && tool === "v2.requests.claim_batch" && gate) {
+      const deadline = Date.now() + 10000;
+      while (existsSync(gate) && Date.now() < deadline) await setTimeout(10);
+      assert.ok(!existsSync(gate), "test did not release pending claim");
+    }
+    return invoke({ operation: "call", tool, input });
+  };
+  function executeCode(source: string) {
+    assert.ok(
+      source.length <= 65536,
+      "Executor program source exceeds its size limit",
+    );
+    function namespace(route: string): unknown {
+      return new Proxy((input: unknown) => call(route, input), {
+        get: (_target, property) => namespace(`${route}.${String(property)}`),
+      });
+    }
+    const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
+    return new AsyncFunction("tools", source)({
+      commentry: { v2: namespace("v2") },
+    });
+  }
   try {
     db.sql.exec("PRAGMA busy_timeout=4000");
     db.sql.exec("PRAGMA foreign_keys=ON");
@@ -68,37 +101,106 @@ async function executor() {
       });
       return { workspace, project_id };
     }
-    const source = readFileSync(0, "utf8");
-    if (command === "call") {
-      assert.ok(arg?.startsWith("tools.commentry.v2."));
-      const input = JSON.parse(source);
+    async function toolCall(path: string, input: unknown) {
+      assert.ok(path.startsWith("tools.commentry.v2."));
       try {
-        const value = await call(arg.slice("tools.commentry.".length), input);
-        return { path: arg, ok: true, value };
+        const value = await call(path.slice("tools.commentry.".length), input);
+        return { path, ok: true, value };
       } catch (error) {
-        return { path: arg, ok: false, error: { message: String(error) } };
+        return { path, ok: false, error: { message: String(error) } };
       }
     }
-    assert.equal(command, "execute");
-    assert.ok(
-      source.length <= 65536,
-      "Executor program source exceeds its size limit",
-    );
-    function namespace(route: string): unknown {
-      return new Proxy((input: unknown) => call(route, input), {
-        get: (_target, property) => namespace(`${route}.${String(property)}`),
+    if (command === "mcp") {
+      const log = process.env.COMMENTRY_V2_FIXTURE_MCP_LOG;
+      if (log) appendFileSync(log, `${process.pid}\n`);
+      const lines = createInterface({
+        input: process.stdin,
+        crlfDelay: Infinity,
       });
+      let ready = false;
+      for await (const line of lines) {
+        const { id, method, params } = JSON.parse(line);
+        if (method === "notifications/initialized") ready = true;
+        if (id === undefined) continue;
+        let result;
+        if (method === "initialize") {
+          result = {
+            protocolVersion: "2025-06-18",
+            capabilities: { tools: {} },
+            serverInfo: { name: "fixture", version: "1" },
+          };
+        } else {
+          assert.ok(ready);
+          assert.equal(method, "tools/call");
+          let execution;
+          try {
+            let value;
+            if (params.name === "execute")
+              value = await executeCode(params.arguments.code);
+            else {
+              assert.equal(params.name, "call");
+              const { path, input } = params.arguments.calls;
+              value = await toolCall(path, input);
+            }
+            execution = { ok: true, value };
+          } catch (error) {
+            execution = { ok: false, error: { message: String(error) } };
+          }
+          result = {
+            content: [],
+            structuredContent: { status: "completed", execution },
+          };
+        }
+        console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+      }
+      return;
     }
-    const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
-    return await new AsyncFunction("tools", source)({
-      commentry: { v2: namespace("v2") },
-    });
+    if (command === "resume") {
+      assert.equal(arg, "fixture-approval");
+      const pending = JSON.parse(readFileSync(path + ".paused", "utf8"));
+      assert.ok(pending);
+      writeFileSync(path + ".paused", "null");
+      const receipt = await toolCall(
+        "tools.commentry.v2.requests.claim_batch",
+        pending,
+      );
+      if (receipt.ok && pending.request_ids.length > 1) {
+        await call("v2.requests.cancel", {
+          workspace: pending.workspace,
+          identity: pending.identity,
+          request_id: pending.request_ids[0],
+          key: "stale-before-native-submit",
+        });
+      }
+      return receipt;
+    }
+    const source = readFileSync(0, "utf8");
+    if (command === "call") {
+      assert.ok(arg);
+      return await toolCall(arg, JSON.parse(source));
+    }
+    assert.equal(command, "execute");
+    return await executeCode(source);
   } finally {
     db.close();
   }
 }
 
-if (command === "rex") {
+const claimPath = "tools.commentry.v2.requests.claim_batch";
+if (
+  process.env.COMMENTRY_V2_FIXTURE_BROWSER === "1" &&
+  command === "call" &&
+  arg === claimPath
+) {
+  writeFileSync(path + ".paused", readFileSync(0, "utf8"));
+  console.log(
+    JSON.stringify({
+      status: "approval-required",
+      requestId: "fixture-approval",
+      approvalUrl: "https://executor.invalid/review",
+    }),
+  );
+} else if (command === "rex") {
   const cwd = process.env.COMMENTRY_V2_FIXTURE_CHECKOUT;
   const { target, text } = JSON.parse(readFileSync(0, "utf8"));
   const agent = {
@@ -120,6 +222,8 @@ if (command === "rex") {
       console.log(JSON.stringify({ target, mode: "queue", submitted: true }));
     }
   }
+} else if (command === "mcp") {
+  await executor();
 } else {
   try {
     const value = await executor();

@@ -115,14 +115,18 @@ description = "Run isolated Commentry consumer trial fixtures"
 run = "node --import ./tests/executor_loader.mjs --disable-warning=ExperimentalWarning scripts/agent-trial.ts"
 
 [tasks.test_pi]
-description = "Test Pi tool calls and the private local receiver"
+description = "Test Pi tool calls, the shared Executor client and the private local receiver"
+depends = ["build_go"]
 run = "node --test tests/pi*.test.ts"
 
 [tasks.lint_pi]
-description = "Type-check the Pi tool adapter, receiver and tests"
-run = "integrations/executor/node_modules/.bin/tsc --ignoreConfig --noEmit --strict --skipLibCheck --module nodenext --moduleResolution nodenext --target es2022 --types node --typeRoots integrations/executor/node_modules/@types --allowImportingTsExtensions integrations/pi/executor.ts integrations/pi/receiver.ts integrations/pi/workspace.ts tests/pi*.test.ts"
+description = "Type-check the Pi tool adapters, receiver and tests"
+run = "integrations/executor/node_modules/.bin/tsc --ignoreConfig --noEmit --strict --skipLibCheck --module nodenext --moduleResolution nodenext --target es2022 --types node --typeRoots integrations/executor/node_modules/@types --allowImportingTsExtensions integrations/pi/executor.ts integrations/pi/executor-client.ts integrations/pi/receiver.ts integrations/pi/thread-cache.ts integrations/pi/workspace.ts tests/pi*.test.ts"
 
 [tasks.smoke_pi]
-description = "Offline native-delivery smoke with an installed Pi host, no model calls"
+description = "Offline native delivery and Cards focus smoke with an installed Pi host"
 depends = ["build_go", "build_test_executor"]
-run = "node scripts/pi-smoke.mjs"
+run = [
+  "node scripts/pi-smoke.mjs",
+  "nvim --headless -u NONE -i NONE '+luafile tests/pi_cards_smoke.lua' '+qa!'",
+]

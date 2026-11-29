@@ -64,7 +64,8 @@ describe("bound project inbox workflow", function()
     vim.fn.writefile({
       "#!/bin/sh",
       'case "$1:$2" in',
-      "setup:*|execute:*|call:tools.commentry.v2.*) exec " .. node .. ' "$@";;',
+      [[whoami:*) if [ "$COMMENTRY_V2_FIXTURE_BROWSER" = 1 ]; then printf '%s\n' '{"mode":"browser"}'; else printf '%s\n' '{"mode":"automatic"}'; fi;;]],
+      "setup:*|mcp:*|resume:*|call:tools.commentry.v2.*) exec " .. node .. ' "$@";;',
       "*) exec " .. vim.fn.shellescape(old_executor) .. ' "$@";;',
       "esac",
     }, bin .. "/executor")
@@ -76,6 +77,9 @@ describe("bound project inbox workflow", function()
       XDG_STATE_HOME = checkout .. "/state",
       COMMENTRY_INBOX_DIR = checkout .. "/original",
       COMMENTRY_V2_FIXTURE_DB = db,
+      COMMENTRY_V2_FIXTURE_MCP_LOG = db .. ".mcp",
+      COMMENTRY_V2_FIXTURE_MCP_TRACE = db .. ".trace",
+      COMMENTRY_V2_FIXTURE_BROWSER = "0",
       COMMENTRY_V2_FIXTURE_CHECKOUT = checkout,
     }) do
       env[k], vim.env[k] = vim.env[k] or vim.NIL, value
@@ -256,6 +260,162 @@ describe("bound project inbox workflow", function()
     displayed("Agent has not acknowledged receipt")
   end)
 
+  it("saves and claims multiple threads through one warm host connection", function()
+    vim.cmd("Commentry inbox bind")
+    local scope = assert(V2.lookup(checkout))
+    assert(Store.create({ project = checkout, body = "Batch one", pending = true }))
+    assert(Store.create({ project = checkout, body = "Batch two", pending = true }))
+    assert(Store.command({ "agent", "--project", checkout, "attach", "fixture/session/123", "--select-only" }))
+    local bridges = #vim.fn.readfile(db .. ".mcp")
+    local args = {
+      "agent",
+      "--project",
+      checkout,
+      "inbox-v2",
+      "--workspace",
+      scope.workspace,
+      "--project-id",
+      scope.project_id,
+      "--action",
+      "send-all",
+    }
+    local receipt = assert(Store.command(args))
+    assert.are.same(2, receipt.sent)
+    assert.are.same(bridges + 1, #vim.fn.readfile(db .. ".mcp"))
+    local routes = {}
+    for _, line in ipairs(vim.fn.readfile(db .. ".trace")) do
+      local route = vim.json.decode(line).tool
+      routes[route] = (routes[route] or 0) + 1
+    end
+    assert.are.same(1, routes["v2.requests.send_batch"])
+    assert.are.same(1, routes["v2.requests.claim_batch"])
+    assert.is_nil(routes["v2.requests.send"])
+    assert.is_nil(routes["v2.requests.claim"])
+    local notification = vim.fn.readfile(db .. ".delivery")
+    assert.are.same(2, #vim.json.decode(notification[#notification]).items)
+  end)
+
+  it("continues a browser-approved claim on the original host without replay", function()
+    vim.cmd("Commentry inbox bind")
+    local scope = assert(V2.lookup(checkout))
+    local memberships = assert(V2.call(scope, "workspaces.list", {}))
+    scope.identity = assert(memberships.items[1].identity)
+    assert(V2.bind(checkout, scope))
+    vim.env.COMMENTRY_INBOX_DIR = checkout .. "/owner's inbox"
+    local first = assert(Store.create({ project = checkout, body = "Approved work", pending = true }))
+    local second = assert(Store.create({ project = checkout, body = "Also approved", pending = true }))
+    assert(Store.command({ "agent", "--project", checkout, "attach", "fixture/session/123", "--select-only" }))
+    vim.env.COMMENTRY_V2_FIXTURE_BROWSER = "1"
+    local args = {
+      "agent",
+      "--project",
+      checkout,
+      "inbox-v2",
+      "--workspace",
+      scope.workspace,
+      "--project-id",
+      scope.project_id,
+      "--identity",
+      scope.identity,
+    }
+    local pause = assert(Store.command(vim.list_extend(vim.deepcopy(args), { "--action", "send-all" })))
+    assert.are.same(0, pause.sent)
+    assert.matches("resume-claim", pause.errors[1], 1, true)
+    assert.matches("fixture-approval", pause.errors[1], 1, true)
+    assert.is_nil(vim.uv.fs_stat(db .. ".delivery"))
+    local resume = assert(pause.errors[1]:match("continue with (.-) after answering in the browser"))
+    local function resume_from_elsewhere()
+      local result = vim
+        .system({ "sh", "-c", resume }, { cwd = repository, env = { COMMENTRY_INBOX_DIR = "" }, text = true })
+        :wait()
+      assert.are.same(0, result.code, result.stderr)
+      return vim.json.decode(result.stdout).result
+    end
+    local resumed = assert(resume_from_elsewhere())
+    assert.are.same(1, resumed.sent)
+    assert.are.same(1, resumed.skipped)
+    local notice = vim.fn.readfile(db .. ".delivery")
+    local item = vim.json.decode(notice[#notice]).items[1]
+    assert.are.same(first < second and second or first, item.thread_id)
+    local request = assert(V2.call(scope, "requests.get", { request_id = item.request_id }))
+    assert.are.same(item.attempt_id, request.attempt.id)
+    vim.fn.delete(db .. ".delivery")
+    assert.are.same(0, assert(resume_from_elsewhere()).sent)
+    assert.is_nil(vim.uv.fs_stat(db .. ".delivery"))
+  end)
+
+  it("rejects queue mode conflicts and stale handoff attempts", function()
+    vim.cmd("Commentry inbox bind")
+    local scope = assert(V2.lookup(checkout))
+    local thread = assert(Store.create({ project = checkout, body = "Steer-only work" }))
+    assert(Store.command({ "agent", "--project", checkout, "attach", "fixture/session/123", "--select-only" }))
+    local host = assert(vim.uv.os_gethostname())
+    local session = assert(V2.call(scope, "sessions.register", {
+      key = "mode-session",
+      host = host,
+      runtime = "codex",
+      external_id = "fixture/session/123",
+    }))
+    local request = assert(V2.call(scope, "requests.send", {
+      key = "saved-steer",
+      thread_id = thread,
+      mode = "steer",
+      recipient_session_id = session.id,
+    }))
+    local args = {
+      "agent",
+      "--project",
+      checkout,
+      "inbox-v2",
+      "--workspace",
+      scope.workspace,
+      "--project-id",
+      scope.project_id,
+      "--thread",
+      thread,
+    }
+    local conflict =
+      assert(Store.command(vim.list_extend(vim.deepcopy(args), { "--action", "send", "--mode", "queue" })))
+    assert.matches("already saved in steer mode", conflict.errors[1])
+    assert.is_nil(vim.uv.fs_stat(db .. ".delivery"))
+    local first = assert(
+      V2.call(scope, "requests.claim", { key = "first-claim", request_id = request.id, session_id = session.id })
+    ).attempt
+    local observed = assert(V2.call(scope, "requests.get", { request_id = request.id }))
+    assert(V2.call(scope, "requests.assign", {
+      key = "explicit-reassignment",
+      request_id = request.id,
+      expected_route = observed.route_seq,
+      expected_attempt = first.id,
+      recipient_session_id = session.id,
+    }))
+    local replacement = assert(
+      V2.call(scope, "requests.claim", { key = "replacement-claim", request_id = request.id, session_id = session.id })
+    ).attempt
+    local stale = assert(Store.command(vim.list_extend(args, { "--action", "handoff", "--attempt-id", first.id })))
+    assert.matches("delivery attempt has changed", stale.errors[1])
+    local current = assert(V2.call(scope, "requests.get", { request_id = request.id }))
+    assert.are.same(replacement.id, current.attempt.id)
+    assert.is_nil(vim.uv.fs_stat(db .. ".delivery"))
+  end)
+
+  it("keeps a new thread unsaved if its checkout is rebound while composing", function()
+    vim.cmd("Commentry inbox bind")
+    local original = assert(V2.lookup(checkout))
+    local target = assert(V2.call(original, "projects.create", { key = "rebind-test", name = "Other project" }))
+    require("commentry.inbox").new_thread({}, nil, checkout)
+    local composer = vim.api.nvim_get_current_buf()
+    local replacement = vim.tbl_extend("force", original, { project_id = target.id })
+    assert(V2.bind(checkout, replacement))
+    save("This draft should stay unsaved")
+    assert.are.same(composer, vim.api.nvim_get_current_buf())
+    for _, scope in ipairs({ original, replacement }) do
+      local threads = assert(V2.call(scope, "threads.list", { project_id = scope.project_id }))
+      assert.are.same(0, #threads.items)
+    end
+    vim.api.nvim_buf_delete(composer, { force = true })
+  end)
+
   it("pins a matching Git object and keeps unsaved text authoritative", function()
     git("init", "-q")
     git("config", "remote.origin.url", "https://user:fake-password@example.invalid/team/repo.git?fake-token=x")
@@ -304,8 +464,8 @@ describe("bound project inbox workflow", function()
       before[index] = "line " .. index
       after[index] = before[index]
     end
-    -- Both anchors must survive the direct-call path when the evidence is
-    -- larger than the Executor program limit but fits as tool data.
+    -- The single capture mutation accepts both anchors as typed data even
+    -- when the evidence is larger than Executor's program limit.
     after[8], after[55] = "new value " .. string.rep("x", 65536), "unrelated edit"
     vim.fn.writefile(before, checkout .. "/old.lua")
     git("add", "old.lua")

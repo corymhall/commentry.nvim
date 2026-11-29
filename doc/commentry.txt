@@ -359,6 +359,9 @@ The Lua entry point accepts an explicit project:
 The bindings work while Rex is focused, not as OS-wide hotkeys.
 
 The same composer runs with commentry capture --project . or --empty.
+These standalone composers save to the original inbox (v1), even from a
+bound checkout. Use :Commentry inbox all to find them, or use Neovim's
+:Commentry capture-text + and :Commentry new-thread for bound v2 captures.
 commentry rex capture opens it in Rex using REX_SESSION and REX_BLOCK.
 Use --client when several Rex apps are connected. The rex executable must be
 on PATH. Capture currently requires local macOS and Neovim 0.10+.
@@ -491,8 +494,20 @@ extension does not expose a receiver for external agent selection.
 
 On Pi 1.7+ use /threads inbox or /threads cards in a checkout bound with
 :Commentry inbox bind. /threads reuses the last layout in the Pi process.
-Cards open on click (fullscreen) or Enter, and z changes their size. Esc
-steps back. n starts a thread (title first, then body), r replies, Enter
+The view starts the local commentry helper on first use per session, using
+existing Executor sign-in. It reuses its connection across view changes and
+closes it on session switch, reload, or exit. Recent conversations are
+cached for the bound project in memory. Switching threads fetches only the
+conversation if needed. The view checks for updates when Pi finishes a turn
+with work outstanding and polls for changes from other clients.
+
+Parked cards leave the Main editor active. In fullscreen mode, click a card
+or its conversation to focus it. Click the Main composer to type there with
+the docked conversation still open. Click the Cards header if the composer
+is covered. F8 switches focus and parks the conversation on returning to
+Main. Both drafts are kept. Arrows switch threads, z changes the conversation
+size, and Esc steps back to the parked cards. /threads close hides the stack
+from Main. n starts a thread (title first, then body), r replies, Enter
 saves, and Esc keeps a private draft. s sends one ready thread; S sends all
 ready threads in the current view. t steers explicitly. d delivers saved
 unclaimed work already routed to the session. Executor saves and claims work
@@ -526,9 +541,10 @@ readState with read=true and seen=e-VERSION acknowledges the version displayed.
 read=false marks unread. Author labels describe attribution.
 
 Read docs/backend-architecture.md for Executor and client ownership rules.
-Bound project inboxes use the v2 conversation API described in
-integrations/executor/README.md. Unbound project inboxes and the original
-all and named views still use the original MCP tools.
+Bound Pi and Neovim inboxes require the current local commentry CLI and v2
+Executor deployment (integrations/executor/README.md).
+They use the same helper to keep an Executor connection warm. Unbound project
+inboxes and the original all and named views still use the original MCP tools.
 
 INSTALL                                           *commentry.install*
 

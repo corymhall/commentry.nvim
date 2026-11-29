@@ -27,9 +27,6 @@ local function decode(path, result)
   if result.code ~= 0 or response.status ~= "completed" or not execution.ok then
     return nil, message(response.error) or message(execution.error) or invalid
   end
-  if not path then
-    return execution.value
-  end
   local outcome = type(execution.value) == "table" and execution.value or {}
   if not outcome.ok or outcome.path ~= path then
     return nil, message(outcome.error) or invalid
@@ -76,13 +73,12 @@ local function run(args, stdin, env, path, done)
 end
 
 function M.call(tool, input, env, done)
+  input = next(input) and input or vim.empty_dict()
+  if vim.startswith(tool, "v2.") then
+    return require("commentry.executor_client").request({ method = "call", tool = tool, input = input }, done)
+  end
   local path = "tools.commentry." .. tool
-  local body = vim.json.encode(next(input) and input or vim.empty_dict())
-  return run({ "call", path, "--input-file", "-" }, body, env, path, done)
-end
-
-function M.execute(program, done)
-  return run({ "execute", "--file", "-" }, program, nil, nil, done)
+  return run({ "call", path, "--input-file", "-" }, vim.json.encode(input), env, path, done)
 end
 
 return M

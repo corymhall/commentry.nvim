@@ -124,6 +124,12 @@ const thread = object({
   delivery_attempt_id: nullableText,
   delivery_expires_in_ms: nullableNumber,
 });
+const threadPage = object({
+  items: array(thread),
+  next: nullableText,
+  snapshot: number(),
+});
+const viewer = object({ actor_id: text, role: text });
 const messageFields = {
   body: string(),
   reply_to: optionalText,
@@ -169,6 +175,7 @@ const member = object({
   role: text,
   active: number(),
 });
+const memberPage = object({ items: array(member), next: nullableText });
 const session = object({
   id: text,
   actor_id: text,
@@ -197,6 +204,15 @@ const provenance = {
   side: choice("old", "new").optional(),
   first_line: optionalNumber,
 };
+const artifactInput = {
+  artifact_id: optionalText,
+  name: optionalText,
+  media_type: text,
+  encoding: choice("text", "base64"),
+  data: string(),
+  ...provenance,
+  capture,
+};
 const artifactMetadata = {
   id: text,
   cursor: number(),
@@ -220,6 +236,31 @@ const evidenceFields = {
   anchor,
   version: artifact.optional(),
   message: message.optional(),
+};
+const threadAnchor = object({ anchor_id: text, seq: number() });
+const comparison = object({
+  id: text,
+  label: text,
+  before_id: text,
+  after_id: text,
+  seq: number(),
+});
+const inboxEvidence = object({
+  anchors: array(threadAnchor),
+  comparisons: array(comparison),
+  evidence: array(object(evidenceFields)),
+  cursor: number(),
+  has_more: boolean(),
+  snapshot: number(),
+});
+const inboxHistoryFields = {
+  order: choice("recent", "oldest"),
+  include_members: boolean().optional(),
+  include_evidence: boolean().optional(),
+};
+const inboxDetails = {
+  members: memberPage.optional(),
+  detail: inboxEvidence.optional(),
 };
 const requestFields = {
   id: text,
@@ -385,7 +426,7 @@ export const v2 = router<Query, Mutation>({
     me: readTool(
       "Identify the selected workspace actor and their role.",
       readInput({}),
-      object({ actor_id: text, role: text }),
+      viewer,
       (ctx) => ({ actor_id: ctx.actor, role: ctx.role }),
     ),
     recover: mutation(
@@ -431,14 +472,130 @@ export const v2 = router<Query, Mutation>({
     list: readTool(
       "Page workspace actors and their roles.",
       readInput(itemPage),
-      object({ items: array(member), next: nullableText }),
+      memberPage,
       store.memberList,
     ),
   }),
   projects: catalog("projects"),
   repositories: catalog("repositories"),
   collections: catalog("collections"),
+  inbox: router({
+    open: readTool(
+      "Read the first project catalog page and viewer, optionally with a snapshot-pinned conversation. Reuse snapshot as after to skip a quiet refresh; omit after when a lease deadline requires rechecking.",
+      readInput({
+        project_id: text,
+        ...page,
+        thread_id: optionalText,
+        fallback: object({
+          order: choice("catalog", "recent"),
+          within: array(text).optional(),
+          open_only: boolean().optional(),
+          preferred_id: optionalText,
+          pinned_id: optionalText,
+        }).optional(),
+        history: object({
+          ...inboxHistoryFields,
+          known_versions: record(number()).optional(),
+        }).optional(),
+      }),
+      object({
+        unchanged: boolean().optional(),
+        catalog: threadPage.optional(),
+        viewer: viewer.optional(),
+        thread: thread.optional(),
+        history: messagePage.optional(),
+        ...inboxDetails,
+      }),
+      store.inboxOpen,
+    ),
+    conversation: readTool(
+      "Read the first history page and optional details for a known project thread without reloading the catalog. Supply the displayed last_change to pin the snapshot.",
+      readInput({
+        project_id: text,
+        thread_id: text,
+        snapshot: optionalNumber,
+        history: object(inboxHistoryFields),
+      }),
+      object({ history: messagePage, viewer, ...inboxDetails }),
+      store.inboxConversation,
+    ),
+    evidence: readTool(
+      "Page a conversation's attached anchors and comparisons with their immutable evidence. Reuse snapshot and cursor to continue.",
+      readInput({
+        thread_id: text,
+        snapshot: optionalNumber,
+        after: optionalNumber,
+      }),
+      inboxEvidence,
+      store.inboxEvidence,
+    ),
+  }),
   threads: router({
+    capture: mutation(
+      {
+        description:
+          "Atomically save a conversation, its captured artifacts and immutable anchors; pass artifact bytes as input data.",
+        input: writeInput({
+          ...threadFields,
+          pending: boolean().optional(),
+          evidence: array(
+            object({
+              artifact: object(artifactInput),
+              start: optionalNumber,
+              end: optionalNumber,
+            }),
+          ),
+        }),
+        output: ref,
+      },
+      async (ctx: Mutation, args) => {
+        store.requireThat(
+          args.evidence.length <= 16,
+          "expected at most 16 captures",
+        );
+        const hashes = await Promise.all(
+          args.evidence.map(({ artifact }) => {
+            store.requireThat(
+              artifact.data.length <= 262144,
+              "artifact content is too large",
+            );
+            return store.digest(
+              JSON.stringify([artifact.encoding, artifact.data]),
+            );
+          }),
+        );
+        return store.write(
+          ctx.sql,
+          await identities(ctx),
+          "threads.capture",
+          args,
+          (scope, input) => {
+            store.requireThat(
+              scope.role !== "reader",
+              "workspace write role required",
+            );
+            const anchors = input.evidence.map(
+              ({ artifact, start, end }, at) => {
+                const version = store.artifactVersion(
+                  scope,
+                  artifact,
+                  hashes[at]!,
+                );
+                return store.anchorCreate(scope, {
+                  version_id: version.id,
+                  start,
+                  end,
+                }).id;
+              },
+            );
+            return store.threadCreate(scope, {
+              ...input,
+              anchors: [...(input.anchors ?? []), ...anchors],
+            });
+          },
+        );
+      },
+    ),
     create: writeTool(
       "threads.create",
       "Create a standalone or extracted thread with optional first message and evidence. Pending saves an editable draft until its first agent request.",
@@ -483,7 +640,7 @@ export const v2 = router<Query, Mutation>({
         project_id: optionalText,
         collection_id: optionalText,
       }),
-      object({ items: array(thread), next: nullableText, snapshot: number() }),
+      threadPage,
       store.threadList,
     ),
     resolve: writeTool(
@@ -533,7 +690,7 @@ export const v2 = router<Query, Mutation>({
       "Page a discussion's attached anchors.",
       readInput({ thread_id: text, ...page }),
       object({
-        items: array(object({ anchor_id: text, seq: number() })),
+        items: array(threadAnchor),
         cursor: number(),
         has_more: boolean(),
       }),
@@ -632,15 +789,7 @@ export const v2 = router<Query, Mutation>({
       {
         description:
           "Store an immutable version of an artifact. An omitted artifact ID creates an artifact. Use text or base64 content.",
-        input: writeInput({
-          artifact_id: optionalText,
-          name: optionalText,
-          media_type: text,
-          encoding: choice("text", "base64"),
-          data: string(),
-          ...provenance,
-          capture,
-        }),
+        input: writeInput(artifactInput),
         output: object({ id: text, artifact_id: text, cursor: number() }),
       },
       async (ctx: Mutation, args) => {
@@ -721,15 +870,7 @@ export const v2 = router<Query, Mutation>({
       "Page a thread's comparisons.",
       readInput({ ...page, thread_id: text }),
       object({
-        items: array(
-          object({
-            id: text,
-            label: text,
-            before_id: text,
-            after_id: text,
-            seq: number(),
-          }),
-        ),
+        items: array(comparison),
         cursor: number(),
         has_more: boolean(),
       }),
@@ -759,6 +900,58 @@ export const v2 = router<Query, Mutation>({
     ),
   }),
   requests: router({
+    send_batch: writeTool(
+      "requests.send_batch",
+      "Save up to 25 latest comments at once, from an explicit thread selection or by project cursor. Returns item outcomes, not delivery confirmation.",
+      writeInput({
+        project_id: text,
+        thread_ids: array(text).optional(),
+        after_id: optionalText,
+        published_only: boolean().optional(),
+        ...recipient,
+      }),
+      object({
+        items: array(
+          object({
+            thread_id: text,
+            request_id: nullableText,
+            status: choice("saved", "existing", "skipped", "failed"),
+            error: optionalText,
+          }),
+        ),
+        next: nullableText,
+        cursor: number(),
+      }),
+      store.sendBatch,
+    ),
+    claim_batch: writeTool(
+      "requests.claim_batch",
+      "Claim up to 25 owned ordinary requests for one project, dispatch mode and local session. Never takes over an active attempt; recover uncertain deliveries explicitly.",
+      writeInput({
+        project_id: text,
+        request_ids: array(text),
+        session_id: text,
+        mode: choice("queue", "steer"),
+        lease_ms: optionalNumber,
+        exact_session: boolean().optional(),
+        expected_route: optionalNumber,
+      }),
+      object({
+        items: array(
+          object({
+            request_id: text,
+            thread_id: nullableText,
+            attempt_id: nullableText,
+          }),
+        ),
+        cursor: number(),
+      }),
+      store.claimBatch,
+      {
+        emptyClaim: (result) =>
+          result.items.every((item) => item.attempt_id === null),
+      },
+    ),
     create: writeTool(
       "requests.create",
       "Create work independently of the discussion, pinning message history and explicit evidence anchors.",

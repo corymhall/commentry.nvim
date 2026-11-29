@@ -100,7 +100,7 @@ function M.check()
   if local_cli ~= "" then
     ok("Commentry local CLI available: " .. local_cli)
   else
-    warn("Local capture and Rex delivery require commentry on PATH; run mise run install-commentry")
+    warn("Bound inboxes, local capture, and Rex delivery require commentry on PATH; run mise run install-commentry")
   end
   log_health(log_config())
 end

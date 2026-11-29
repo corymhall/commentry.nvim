@@ -75,6 +75,14 @@ export async function callExecutor<T = unknown>(
     input,
     signal,
   );
+  return decodeExecutorResult<T>(path, reply, failure);
+}
+
+export function decodeExecutorResult<T>(
+  path: string,
+  reply: unknown,
+  failure?: string,
+): T {
   const response = reply as {
     status?: string;
     requestId?: string;

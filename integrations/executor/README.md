@@ -129,6 +129,7 @@ source and deploy the normal bundle after recovery.
 | Sessions | `sessions.register/bind/list` |
 | Work | `requests.create/send/get/list/pending/history/claim/acknowledge/renew/release/finish/cancel/assign/attempts` |
 | Sync | `changes` |
+| Inbox views | `inbox.open/conversation/evidence` |
 
 Conversation writes use a caller-generated idempotency `key`, scoped to the
 workspace and actor. Retry with the same operation, key and payload to
@@ -140,6 +141,9 @@ same transaction as the mutation.
 
 A thread holds the discussion and can appear in multiple collections.
 `threads.publish` creates up to 25 separately reviewable threads atomically.
+`threads.capture` saves a thread, its captured artifacts, and the immutable
+anchors in one mutation. Supply artifact content as input data rather than
+interpolating it into a program.
 `messages.post` accepts a stable `reply_to` message ID and optional exact
 anchors. `messages.revise` checks `expected_revision` and creates a new
 revision. Existing anchors still resolve to the earlier revision. Pass
@@ -157,7 +161,7 @@ version. Message bodies and work instructions are bounded to 16 KiB UTF-8.
 An anchor points to exactly one version or message revision. Optional
 `start` and `end` select a half-open range of zero-based Unicode code points
 in text. Comparisons point to an ordered pair of anchors. Metadata reads omit
-artifact content. Clients fetch one version at a time.
+artifact content. Fetch versions individually or request a bounded evidence page.
 
 New Neovim captures use `text/plain; excerpt=1` for a partial file, including
 excerpts starting on line 1. `first_line` locates the saved text and the anchor
@@ -189,6 +193,18 @@ Session registrations and bindings carry the runtime's opaque session ID.
 An external client drives invocation
 and uses the request ID to correlate work with its runtime submission.
 
+`inbox.open` reads a project's first catalog page and the authenticated viewer
+in one call. Request history to include the first page of a selected thread;
+`history.known_versions` can omit history the client already holds at the
+same `last_change`. A fallback selection is considered only when the first
+page is the whole catalog. Pass `catalog.snapshot` as `after` on refresh to
+skip an unchanged read. Omit `after` to refresh after a lease deadline.
+Use `inbox.conversation` to read a known project thread without refreshing
+the catalog. Its optional evidence bundles attached anchors and comparisons
+with the first page of immutable artifacts or revisions. Continue with
+`inbox.evidence`, retaining `snapshot` and advancing `after` to its `cursor`.
+None of these reads acknowledge the viewer's read position.
+
 Thread lists return summaries. Reuse `next` as `after_id` when present.
 `delivery_attempt_id` identifies the attempt shown in a summary.
 `delivery_expires_in_ms` is the time remaining at the server's read, or null
@@ -208,6 +224,18 @@ Acknowledging an older display cannot clear a newer flag. `requests.send`
 saves the latest human revision and its attached evidence, and returns an
 existing request when that revision was already sent. `requests.pending`
 excludes attempts with uncertain delivery; inspect or hand those off explicitly.
+
+`requests.send_batch` saves from an explicit list of up to 25 thread IDs or
+pages a project by `after_id`. It returns per-thread saved, existing, skipped,
+or failed outcomes; saving work does not confirm delivery. `requests.claim_batch`
+claims up to 25 request IDs for a single project, session and mode, returning
+the exact attempts to submit. A fresh ordinary batch never takes over an
+active attempt even if its lease expired. Use explicit recovery for uncertain
+native submissions. Retry the same key and payload to recover the receipt;
+never send the notification again solely because a response was lost.
+
+For v1 support and the migration boundary, see
+[backend architecture](../../docs/backend-architecture.md#v1-compatibility-boundary).
 
 The [public contract tests](../../tests/executor_v2.test.ts) run the pinned
 Executor handler against isolated SQLite, apply the same numbered migrations,

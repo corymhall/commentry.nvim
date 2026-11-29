@@ -2,7 +2,6 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
-import { callExecutor } from "./executor.ts";
 
 export type Scope = {
   workspace: string;
@@ -18,6 +17,7 @@ export type Thread = {
   unsent: boolean;
   unread: boolean;
   delivery?: string | null;
+  delivery_expires_in_ms?: number | null;
 };
 export type Message = {
   id: string;
@@ -26,13 +26,30 @@ export type Message = {
   body: string;
   at: number;
 };
+export type ThreadHistory = { id: string; cursor: number; messages: Message[] };
+export type ThreadCatalog = { items: Thread[]; cursor: number; viewer: string };
+type ThreadPage = { items: Thread[]; next: string | null; snapshot: number };
+export type ViewRequest = {
+  after?: number;
+  selected?: string;
+  defaultSelection?: "project" | string[];
+  includeHistory: boolean;
+  cached: Record<string, number>;
+};
+export type ViewRead =
+  { unchanged: true } | { catalog: ThreadCatalog; history?: ThreadHistory };
+type InboxOpen =
+  | { unchanged: true }
+  | {
+      catalog: ThreadPage;
+      viewer: { actor_id: string };
+      thread?: Thread;
+      history?: { items: Message[]; snapshot: number };
+    };
 type Request = {
   id: string;
-  thread_id: string;
-  state: string;
   recipient_session_id: string | null;
   mode: Mode;
-  attempt?: { status: string } | null;
 };
 type Submit = (prompt: string, mode: Mode) => unknown;
 export type LocalThreads = {
@@ -123,12 +140,6 @@ export class Workspace {
     this.call = call;
   }
 
-  static connect(cwd: string, scope: Scope, externalID: string) {
-    return new Workspace(scope, externalID, (route, input, signal) =>
-      callExecutor(cwd, route, input, signal),
-    );
-  }
-
   private read<T>(route: string, input: Input, signal?: AbortSignal) {
     return this.call<T>(
       `v2.${route}`,
@@ -169,22 +180,26 @@ export class Workspace {
     return this.session;
   }
 
-  async list(signal?: AbortSignal) {
+  private page(after: string, signal?: AbortSignal) {
+    return this.read<ThreadPage>(
+      "threads.list",
+      {
+        project_id: this.scope.project_id,
+        after_id: after,
+        limit: 100,
+      },
+      signal,
+    );
+  }
+
+  private async collect(first: ThreadPage, signal?: AbortSignal) {
     const threads: Thread[] = [];
-    let after: string | null = null;
-    do {
-      const page: { items: Thread[]; next: string | null } = await this.read(
-        "threads.list",
-        {
-          project_id: this.scope.project_id,
-          ...(after ? { after_id: after } : {}),
-          limit: 100,
-        },
-        signal,
-      );
+    let page = first;
+    for (;;) {
       threads.push(...page.items);
-      after = page.next;
-    } while (after);
+      if (!page.next) break;
+      page = await this.page(page.next, signal);
+    }
     return threads.sort(
       (a, b) =>
         Number(a.resolved) - Number(b.resolved) ||
@@ -192,8 +207,42 @@ export class Workspace {
     );
   }
 
-  viewer(signal?: AbortSignal) {
-    return this.read<{ actor_id: string }>("members.me", {}, signal);
+  async view(request: ViewRequest, signal?: AbortSignal): Promise<ViewRead> {
+    const result = await this.read<InboxOpen>(
+      "inbox.open",
+      {
+        project_id: this.scope.project_id,
+        after: request.after,
+        thread_id: request.selected,
+        fallback: request.defaultSelection && {
+          order: "recent",
+          ...(request.defaultSelection === "project"
+            ? {}
+            : { within: request.defaultSelection }),
+        },
+        history: request.includeHistory
+          ? { order: "recent", known_versions: request.cached }
+          : undefined,
+      },
+      signal,
+    );
+    if ("unchanged" in result) return result;
+    const { catalog, viewer, thread, history } = result;
+    return {
+      catalog: {
+        items: await this.collect(catalog, signal),
+        cursor: catalog.snapshot,
+        viewer: viewer.actor_id,
+      },
+      history:
+        thread && history
+          ? {
+              id: thread.id,
+              cursor: history.snapshot,
+              messages: history.items.reverse(),
+            }
+          : undefined,
+    };
   }
 
   async recent(thread: Thread, signal?: AbortSignal) {
@@ -235,7 +284,12 @@ export class Workspace {
     });
   }
 
-  async send(threads: Thread[], mode: Mode, submit: Submit) {
+  async send(
+    threads: Thread[],
+    mode: Mode,
+    submit: Submit,
+    onSubmitted?: (id: string) => void,
+  ) {
     const eligible = [
       ...new Map(threads.filter(ready).map((t) => [t.id, t])).values(),
     ];
@@ -244,29 +298,24 @@ export class Workspace {
     let count = 0;
     for (let offset = 0; offset < eligible.length; offset += 25) {
       try {
-        const work: Request[] = [];
-        for (const thread of eligible.slice(offset, offset + 25)) {
-          const { id } = await this.write<{ id: string | null }>(
-            "requests.send",
-            {
-              thread_id: thread.id,
-              mode,
-              recipient_session_id: session,
-            },
-          );
-          if (!id) continue;
-          const request = await this.read<Request>("requests.get", {
-            request_id: id,
-          });
-          if (
-            request.state === "open" &&
-            request.recipient_session_id === session &&
-            request.mode === mode &&
-            (!request.attempt || request.attempt.status === "released")
-          )
-            work.push(request);
-        }
-        count += await this.dispatch(work, session, mode, submit);
+        const { items } = await this.write<{
+          items: { request_id: string | null; error?: string }[];
+        }>("requests.send_batch", {
+          project_id: this.scope.project_id,
+          thread_ids: eligible.slice(offset, offset + 25).map(({ id }) => id),
+          mode,
+          recipient_session_id: session,
+          published_only: true,
+        });
+        count += await this.dispatch(
+          items.flatMap(({ request_id }) => (request_id ? [request_id] : [])),
+          session,
+          mode,
+          submit,
+          onSubmitted,
+        );
+        const failures = items.flatMap(({ error }) => (error ? [error] : []));
+        if (failures.length) throw new Error(failures.join("; "));
       } catch (error) {
         throw new Error(
           `${count ? `${count} already submitted. ` : ""}${String(error)}`,
@@ -276,7 +325,11 @@ export class Workspace {
     return count;
   }
 
-  async deliverSaved(thread: Thread, submit: Submit) {
+  async deliverSaved(
+    thread: Thread,
+    submit: Submit,
+    onSubmitted?: (id: string) => void,
+  ) {
     const session = await this.sessionID();
     const work: Request[] = [];
     let after = 0;
@@ -296,46 +349,42 @@ export class Workspace {
     }
     let count = 0;
     for (const req of work)
-      count += await this.dispatch([req], session, req.mode, submit);
+      count += await this.dispatch(
+        [req.id],
+        session,
+        req.mode,
+        submit,
+        onSubmitted,
+      );
     return count;
   }
 
   private async dispatch(
-    work: Request[],
+    ids: string[],
     session: string,
     mode: Mode,
     submit: Submit,
+    onSubmitted?: (id: string) => void,
   ) {
-    const items: Item[] = [];
-    try {
-      for (const req of work) {
-        const { attempt } = await this.write<{
-          attempt: { id: string } | null;
-        }>("requests.claim", {
-          request_id: req.id,
-          session_id: session,
-          lease_ms: 3600000,
-        });
-        if (attempt)
-          items.push({
-            thread_id: req.thread_id,
-            request_id: req.id,
-            attempt_id: attempt.id,
-          });
-      }
-    } catch (error) {
-      // Nothing in this chunk reached Pi. Release only positively identified claims.
-      const releases = await Promise.allSettled(
-        items.map((x) =>
-          this.write("requests.release", { attempt_id: x.attempt_id }),
-        ),
-      );
-      if (releases.some((x) => x.status === "rejected"))
-        throw new Error(
-          `${String(error)} Some claims could not be released; inspect the inbox.`,
-        );
-      throw error;
-    }
+    if (!ids.length) return 0;
+    const batch = await this.write<{
+      items: {
+        thread_id: string | null;
+        request_id: string;
+        attempt_id: string | null;
+      }[];
+    }>("requests.claim_batch", {
+      project_id: this.scope.project_id,
+      request_ids: ids,
+      session_id: session,
+      mode,
+      lease_ms: 3600000,
+      exact_session: true,
+    });
+    const items: Item[] = batch.items.flatMap(
+      ({ thread_id, request_id, attempt_id }) =>
+        thread_id && attempt_id ? [{ thread_id, request_id, attempt_id }] : [],
+    );
     if (items.length) {
       try {
         await submit(notice(this.scope, items), mode);
@@ -344,6 +393,7 @@ export class Workspace {
           `Submission uncertain; inspect the session before retrying. ${String(error)}`,
         );
       }
+      for (const item of items) onSubmitted?.(item.thread_id);
     }
     return items.length;
   }

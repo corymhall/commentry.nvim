@@ -241,7 +241,7 @@ function M.new_thread(initial, source, project)
       body = body,
       pending = not inbox,
       source = source or { kind = "text", lines = {}, origin = "general" },
-    }, { key = key, legacy = legacy })
+    }, { key = key, legacy = legacy, expected_binding = workspace or false })
     if not report(id, err) then
       return false
     end
@@ -386,8 +386,8 @@ local function workspace_read(view, thread)
 end
 
 local function cache_history(sync, result)
-  if result.self then
-    sync.actor = result.self.actor_id
+  if result.viewer then
+    sync.actor = result.viewer.actor_id
   end
   for _, member in ipairs(result.members or {}) do
     sync.members[member.id] = member
@@ -1179,8 +1179,9 @@ function M.open(scope, opts)
             return
           end
           if thread.workspace then
-            if not thread.delivery or thread.delivery == "queued" then
-              Util.info("No submitted request. Use s to send or a to deliver pending work.")
+            local attempt = thread.delivery_attempt_id
+            if not attempt then
+              Util.info("No active claim. Use s to send or a to deliver pending work.")
               return
             end
             vim.ui.select({ "Notify again", "Hand off to selected agent", "Cancel" }, {
@@ -1188,7 +1189,15 @@ function M.open(scope, opts)
             }, function(choice)
               if choice and choice ~= "Cancel" then
                 local action = choice == "Notify again" and "notify" or "handoff"
-                Agent.workspace_delivery(thread.project, thread.workspace, action, thread.id, nil, refresh_delivery)
+                Agent.workspace_delivery(
+                  thread.project,
+                  thread.workspace,
+                  action,
+                  thread.id,
+                  nil,
+                  refresh_delivery,
+                  attempt
+                )
               end
             end)
             return

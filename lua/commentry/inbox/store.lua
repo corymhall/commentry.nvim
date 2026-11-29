@@ -101,6 +101,9 @@ function M.create(input, opts)
     if err then
       return nil, err
     end
+    if opts and opts.expected_binding ~= nil and not vim.deep_equal(scope or false, opts.expected_binding) then
+      return nil, "Workspace binding changed. Reopen the composer before saving to the new inbox."
+    end
     if scope then
       -- The v2 serializer only reads these buffers and clips the evidence.
       return V2.create(scope, input, opts and opts.key or V2.key())

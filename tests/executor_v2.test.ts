@@ -169,6 +169,274 @@ test("the migrated app publishes separate v2 routes and accepts v1 callers witho
   await assert.rejects(api("threads.create", { title: 123 }), /title/);
 });
 
+test("one inbox read returns authorized catalog, viewer and optional pinned history without acknowledging it", async (t) => {
+  const { api, client, member, workspace } = await fixture(t);
+  const { id: project_id } = await api("projects.create", { name: "Inbox" });
+  const { id: other_project } = await api("projects.create", { name: "Other" });
+  const { id: thread_id } = await api("threads.create", {
+    project_id,
+    title: "Open conversation",
+    message: { body: "First" },
+  });
+  const { id: closed } = await api("threads.create", {
+    project_id,
+    title: "Resolved conversation",
+    message: { body: "Resolved" },
+  });
+  const { id: foreign } = await api("threads.create", {
+    project_id: other_project,
+    title: "Other project",
+  });
+  let last;
+  for (let position = 2; position <= 26; position++)
+    last = await api("messages.post", { thread_id, body: String(position) });
+  await api("threads.resolve", { thread_id: closed, resolved: true });
+  const reader = await member("Viewer", "person", "reader");
+  const read = reader.api;
+  const open = await read("inbox.open", {
+    project_id,
+    thread_id: foreign,
+    fallback: { order: "recent" },
+    history: { order: "recent", include_members: true },
+  });
+  assert.deepEqual(open.viewer, { actor_id: reader.actor, role: "reader" });
+  assert.deepEqual(
+    new Set(open.catalog.items.map((row: Input) => row.id)),
+    new Set([thread_id, closed]),
+  );
+  assert.equal(open.thread.id, thread_id);
+  assert.equal(open.history.snapshot, last.cursor);
+  assert.equal(open.history.items[0].body, "26");
+  assert.equal(open.history.items.at(-1).body, "2");
+  assert.equal(open.history.has_more, true);
+  assert.ok(
+    open.members.items.some((actor: Input) => actor.id === reader.actor),
+  );
+  assert.equal((await read("threads.get", { thread_id })).thread.unread, true);
+  assert.deepEqual(
+    await read("inbox.open", { project_id, after: open.catalog.snapshot }),
+    { unchanged: true },
+  );
+
+  const cached = await read("inbox.open", {
+    project_id,
+    thread_id,
+    history: { order: "recent", known_versions: { [thread_id]: last.cursor } },
+  });
+  assert.equal(cached.history, undefined);
+  const paged = await read("inbox.open", {
+    project_id,
+    limit: 1,
+    fallback: { order: "catalog", open_only: true },
+    history: { order: "oldest" },
+  });
+  assert.ok(paged.catalog.next);
+  assert.equal(
+    paged.history,
+    undefined,
+    "a fallback cannot select from an incomplete catalog",
+  );
+
+  await api("messages.post", { thread_id, body: "Newer than selection" });
+  const pinned = await read("inbox.conversation", {
+    project_id,
+    thread_id,
+    snapshot: last.cursor,
+    history: { order: "oldest" },
+  });
+  assert.equal(pinned.history.items[0].body, "First");
+  assert.equal(pinned.history.items.at(-1).body, "25");
+  assert.equal(pinned.history.snapshot, last.cursor);
+  await assert.rejects(
+    read("inbox.conversation", {
+      project_id,
+      thread_id: foreign,
+      history: { order: "oldest" },
+    }),
+    /not in this project/,
+  );
+  await assert.rejects(
+    client([])("inbox.open", { workspace, project_id }),
+    /workspace is unavailable/,
+  );
+});
+
+test("inbox evidence continuation keeps both kinds of evidence at the displayed snapshot", async (t) => {
+  const { api } = await fixture(t);
+  const { id: project_id } = await api("projects.create", { name: "Review" });
+  const { id: thread_id } = await api("threads.create", {
+    project_id,
+    title: "Review",
+  });
+  const before = await api("messages.post", { thread_id, body: "before" });
+  const after = await api("messages.post", { thread_id, body: "after" });
+  const a = await api("anchors.create", { revision_id: before.revision_id });
+  const b = await api("anchors.create", { revision_id: after.revision_id });
+  await api("threads.attach", { thread_id, anchor_id: a.id });
+  for (const label of ["one", "two", "three", "four"])
+    await api("comparisons.create", {
+      thread_id,
+      label,
+      before_id: a.id,
+      after_id: b.id,
+    });
+  const { detail } = await api("inbox.open", {
+    project_id,
+    thread_id,
+    history: { order: "oldest", include_evidence: true },
+  });
+  assert.deepEqual(
+    detail.anchors.map((row: Input) => row.anchor_id),
+    [a.id],
+  );
+  assert.deepEqual(
+    detail.comparisons.map((row: Input) => row.label),
+    ["one", "two", "three"],
+  );
+  assert.deepEqual(
+    detail.evidence.map((row: Input) => row.message.body),
+    ["before", "after"],
+  );
+  assert.equal(detail.has_more, true);
+  await api("threads.attach", { thread_id, anchor_id: b.id });
+  const continued = await api("inbox.evidence", {
+    thread_id,
+    snapshot: detail.snapshot,
+    after: detail.cursor,
+  });
+  assert.deepEqual(continued.anchors, []);
+  assert.deepEqual(
+    continued.comparisons.map((row: Input) => row.label),
+    ["four"],
+  );
+  assert.equal(continued.has_more, false);
+});
+
+test("delivery batches preserve routing, stable receipts and explicit recovery", async (t) => {
+  const { api } = await fixture(t);
+  const { id: project_id } = await api("projects.create", { name: "Batch" });
+  const { id: session_id } = await api("sessions.register", {
+    runtime: "pi",
+    host: "local",
+    external_id: "main",
+  });
+  const { id: other } = await api("sessions.register", {
+    runtime: "pi",
+    host: "local",
+    external_id: "other",
+  });
+  const create = (title: string) =>
+    api("threads.create", { project_id, title, message: { body: title } });
+  const alpha = await create("Alpha"),
+    beta = await create("Beta"),
+    foreign = await create("Other session");
+  await api("requests.send", {
+    thread_id: foreign.id,
+    recipient_session_id: other,
+  });
+  const input = {
+    project_id,
+    key: "save-batch",
+    thread_ids: [alpha.id, beta.id, foreign.id],
+    recipient_session_id: session_id,
+  };
+  const saved = await api("requests.send_batch", input);
+  assert.deepEqual(
+    saved.items.map((x: Input) => x.status),
+    ["saved", "saved", "skipped"],
+  );
+  assert.deepEqual(await api("requests.send_batch", input), saved);
+  await assert.rejects(
+    api("requests.send_batch", { ...input, thread_ids: [alpha.id] }),
+    /different input/,
+  );
+  const claim = {
+    project_id,
+    key: "claim-batch",
+    session_id,
+    mode: "queue",
+    exact_session: true,
+    request_ids: saved.items.slice(0, 2).map((x: Input) => x.request_id),
+  };
+  const claimed = await api("requests.claim_batch", claim);
+  assert.ok(claimed.items.every((x: Input) => x.attempt_id));
+  assert.deepEqual(await api("requests.claim_batch", claim), claimed);
+  assert.ok(
+    (
+      await api("requests.claim_batch", { ...claim, key: "fresh-claim" })
+    ).items.every((x: Input) => x.attempt_id === null),
+  );
+  const request = await api("requests.get", {
+    request_id: claim.request_ids[0],
+  });
+  const now = t.mock.method(Date, "now", () => request.attempt.expires_at + 1);
+  const retry = await api("requests.claim_batch", {
+    ...claim,
+    key: "not-a-handoff",
+  });
+  assert.ok(retry.items.every((x: Input) => x.attempt_id === null));
+  assert.equal(
+    (await api("requests.get", { request_id: claim.request_ids[0] })).attempt
+      .id,
+    request.attempt.id,
+  );
+  now.mock.restore();
+});
+
+test("typed capture is atomic, accepts large input data and retains original evidence on retry", async (t) => {
+  const { api } = await fixture(t);
+  const { id: project_id } = await api("projects.create", { name: "Capture" });
+  const data = "x".repeat(70000) + "selected";
+  const input = {
+    key: "capture",
+    project_id,
+    title: "Capture",
+    pending: true,
+    message: { body: "Review" },
+    evidence: [
+      {
+        artifact: {
+          name: "Excerpt",
+          encoding: "text",
+          media_type: "text/plain",
+          path: "file.lua",
+          data,
+        },
+        start: 70000,
+        end: data.length,
+      },
+    ],
+  };
+  const snapshot = (await api("threads.list", { project_id })).snapshot;
+  await assert.rejects(
+    api("threads.capture", {
+      ...input,
+      evidence: [
+        input.evidence[0],
+        { ...input.evidence[0], end: data.length + 1 },
+      ],
+    }),
+    /anchor|range|end/,
+  );
+  assert.deepEqual(
+    await api("changes", { after: snapshot }).then((x) => x.items),
+    [],
+  );
+  const captured = await api("threads.capture", input);
+  assert.deepEqual(await api("threads.capture", input), captured);
+  const anchors = await api("threads.anchors", { thread_id: captured.id });
+  const [result] = await api("anchors.evidence", {
+    anchor_ids: anchors.items.map((x: Input) => x.anchor_id),
+  });
+  assert.equal(result.version.data, data);
+  assert.equal(result.anchor.start, 70000);
+  assert.equal(result.anchor.end, data.length);
+  assert.equal(
+    (await api("threads.get", { thread_id: captured.id })).thread.pending,
+    true,
+  );
+});
+
 test("an operator can restore a sole owner's workspace to a replacement Executor account", async (t) => {
   const { api, actor_id, client, deployRecoveryGrant, owner, workspace } =
     await fixture(t);
@@ -1158,6 +1426,99 @@ test("thread summaries report lease deadlines and retry cannot revoke a live lea
       .items[0].body,
     "Original instructions",
   );
+});
+
+test("a workspace summary exposes the viewer's active attempt before another author's", async (t) => {
+  const { api, member } = await fixture(t);
+  const other = (await member("Other", "person")).api;
+  const thread = await api("threads.create", { title: "Shared thread" });
+  const foreign = await other("requests.create", {
+    thread_id: thread.id,
+    instructions: "Other work",
+  });
+  const first = await other("requests.claim", {
+    request_id: foreign.id,
+    lease_ms: 1000,
+  });
+  const own = await api("requests.create", {
+    thread_id: thread.id,
+    instructions: "My work",
+  });
+  const second = await api("requests.claim", {
+    request_id: own.id,
+    lease_ms: 3600000,
+  });
+  assert.equal(
+    (await api("threads.get", { thread_id: thread.id })).thread
+      .delivery_attempt_id,
+    second.attempt.id,
+  );
+  assert.equal(
+    (await other("threads.get", { thread_id: thread.id })).thread
+      .delivery_attempt_id,
+    first.attempt.id,
+  );
+});
+
+test("a recovery claim is pinned to the assigned route even if a later route targets the same session", async (t) => {
+  const { api } = await fixture(t);
+  const { id: project_id } = await api("projects.create", { name: "Project" });
+  const { id: session_id } = await api("sessions.register", {
+    runtime: "pi",
+    host: "local",
+    external_id: "agent",
+  });
+  const thread = await api("threads.create", { project_id, title: "Task" });
+  const request = await api("requests.create", {
+    thread_id: thread.id,
+    instructions: "Work",
+  });
+  const assign = (expected_route: number) =>
+    api("requests.assign", {
+      request_id: request.id,
+      expected_route,
+      recipient_session_id: session_id,
+    });
+  const approved = await assign(request.cursor);
+  const replacement = await assign(approved.cursor);
+  const claim = (expected_route: number) =>
+    api("requests.claim_batch", {
+      project_id,
+      request_ids: [request.id],
+      session_id,
+      mode: "queue",
+      exact_session: true,
+      expected_route,
+    });
+  assert.equal((await claim(approved.cursor)).items[0].attempt_id, null);
+  assert.ok((await claim(replacement.cursor)).items[0].attempt_id);
+});
+
+test("an older queued request does not hide a later active lease on the same thread", async (t) => {
+  const { api } = await fixture(t);
+  const thread = await api("threads.create", { title: "Two jobs" });
+  await api("requests.create", {
+    thread_id: thread.id,
+    instructions: "Queued first",
+  });
+  const later = await api("requests.create", {
+    thread_id: thread.id,
+    instructions: "Claimed second",
+  });
+  const { attempt } = await api("requests.claim", {
+    request_id: later.id,
+    lease_ms: 1000,
+  });
+  const read = async () =>
+    (await api("threads.get", { thread_id: thread.id })).thread;
+  const active = await read();
+  assert.equal(active.delivery_attempt_id, attempt.id);
+  assert.equal(active.delivery, "not_fetched");
+  assert.ok(active.delivery_expires_in_ms > 0);
+  t.mock.method(Date, "now", () => attempt.expires_at + 1);
+  const expired = await read();
+  assert.equal(expired.delivery, "needs_attention");
+  assert.equal(expired.delivery_attempt_id, attempt.id);
 });
 
 test("leases expire and a handoff preserves frozen context while revoking the observed attempt", async (t) => {

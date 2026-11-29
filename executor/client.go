@@ -26,11 +26,24 @@ func (c *Client) Call(ctx context.Context, tool string, input, result any) error
 		return err
 	}
 	path := "tools." + App + "." + tool
+	return c.run(ctx, path, data, result, "call", path, "--input-file", "-")
+}
+
+// ResumeClaim decodes the receipt of an approved claim batch.
+func (c *Client) ResumeClaim(ctx context.Context, id string, approve bool, result any) error {
+	args := []string{"resume", id}
+	if approve {
+		args = append(args, "--action", "accept")
+	}
+	return c.run(ctx, "tools."+App+".v2.requests.claim_batch", nil, result, args...)
+}
+
+func (c *Client) run(ctx context.Context, path string, input []byte, result any, args ...string) error {
 	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
 	// #nosec G204 -- No shell is used. Tool paths come from this package's callers.
-	command := exec.CommandContext(ctx, "executor", "call", path, "--input-file", "-")
-	command.Stdin = bytes.NewReader(data)
+	command := exec.CommandContext(ctx, "executor", args...)
+	command.Stdin = bytes.NewReader(input)
 	if c.Directory != "" {
 		command.Env = append(command.Environ(), "COMMENTRY_INBOX_DIR="+c.Directory)
 	}
@@ -41,9 +54,9 @@ func (c *Client) Call(ctx context.Context, tool string, input, result any) error
 		return fmt.Errorf("inspect the inbox before retrying an interrupted Executor write: %w", ctx.Err())
 	}
 	var response callResponse
-	if err = json.Unmarshal(raw, &response); err != nil {
+	if err := json.Unmarshal(raw, &response); err != nil {
 		if message := strings.TrimSpace(stderr.String()); message != "" {
-			return fmt.Errorf("call to Executor %s: %s", tool, message)
+			return fmt.Errorf("call to Executor %s: %s", path, message)
 		}
 		if commandErr != nil {
 			return fmt.Errorf("run executor (install the official CLI and put it on PATH): %w", commandErr)
@@ -53,11 +66,27 @@ func (c *Client) Call(ctx context.Context, tool string, input, result any) error
 	return response.decode(path, commandErr, result)
 }
 
+// PauseError identifies an Executor interaction on the official one-shot path.
+type PauseError struct {
+	Status      string
+	ID          string
+	ApprovalURL string
+}
+
+// Error reports the Executor interaction and where to respond.
+func (e *PauseError) Error() string {
+	if e.ApprovalURL != "" {
+		return fmt.Sprintf("continue the Executor %s request (%s) at %s, then use executor resume", e.Status, e.ID, e.ApprovalURL)
+	}
+	return fmt.Sprintf("continue the Executor %s request (%s) with executor resume", e.Status, e.ID)
+}
+
 type callResponse struct {
-	Status    string          `json:"status"`
-	RequestID string          `json:"requestId"`
-	Error     json.RawMessage `json:"error"`
-	Execution struct {
+	Status      string          `json:"status"`
+	RequestID   string          `json:"requestId"`
+	ApprovalURL string          `json:"approvalUrl"`
+	Error       json.RawMessage `json:"error"`
+	Execution   struct {
 		OK    bool            `json:"ok"`
 		Error json.RawMessage `json:"error"`
 		Value struct {
@@ -71,7 +100,7 @@ type callResponse struct {
 
 func (r callResponse) decode(path string, commandErr error, result any) error {
 	if r.Status == "approval-required" || r.Status == "input-required" {
-		return fmt.Errorf("continue the Executor %s request (%s) with executor resume", r.Status, r.RequestID)
+		return &PauseError{Status: r.Status, ID: r.RequestID, ApprovalURL: r.ApprovalURL}
 	}
 	outcome := r.Execution.Value
 	for _, failure := range []json.RawMessage{r.Error, r.Execution.Error, outcome.Error} {

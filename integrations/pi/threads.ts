@@ -1,32 +1,40 @@
 import { randomUUID } from "node:crypto";
 import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import {
+  type Component,
   Editor,
   type EditorTheme,
+  isKeyRelease,
+  isKeyRepeat,
   matchesKey,
   type OverlayHandle,
   type OverlayOptions,
   type TUI,
+  TuiAltScreen,
   type TuiMouseEvent,
   truncateToWidth,
   visibleWidth,
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
+import type { ThreadCache } from "./thread-cache.ts";
 import {
   type LocalThreads,
-  type Message,
   ready,
   type Thread,
-  Workspace,
+  type ThreadHistory,
+  type Workspace,
 } from "./workspace.ts";
 
 export type Layout = "inbox" | "cards";
 type Mode = "queue" | "steer";
 type Dependencies = {
   workspace: Workspace;
+  cache: ThreadCache;
+  events: EventTarget;
   local: LocalThreads;
   ctx: ExtensionContext;
   track: (id: string) => void;
+  reportOutsideView: (message: string, failed: boolean) => void;
   submit: (prompt: string, mode: Mode) => unknown;
 };
 type Rect = { row: number; col: number; width: number; maxHeight: number };
@@ -46,12 +54,9 @@ const equal = (a: Rect, b: Rect) =>
   a.maxHeight === b.maxHeight;
 
 class ThreadsView {
-  private all: Thread[] = [];
-  private viewer = "";
-  private history?: { id: string; cursor: number; messages: Message[] };
   private timeline?: {
     width: number;
-    history: NonNullable<ThreadsView["history"]>;
+    history: ThreadHistory;
     rows: string[];
   };
   private readonly editor: Editor;
@@ -59,14 +64,26 @@ class ThreadsView {
   private saving = false;
   private message = "Loading Commentry…";
   private warning = false;
+  private catalogError = "";
+  private historyError = "";
   private focusedHere = false;
   private disposed = false;
   private refreshTask?: Promise<void>;
-  private refreshAgain = false;
+  private queuedRefresh?: boolean;
+  private selectionRead?: {
+    id: string;
+    cursor: number;
+    abort: AbortController;
+  };
   private readonly reads = new AbortController();
   private readonly poll: ReturnType<typeof setInterval>;
+  private readonly removeCardsInput?: () => void;
   private readonly rail: { handle: OverlayHandle; options: Geometry }[] = [];
-  private detail?: { handle: OverlayHandle; options: Geometry };
+  private detail?: {
+    handle: OverlayHandle;
+    options: Geometry;
+    returnFocus?: Component;
+  };
   private expanded = false;
   private animation?: ReturnType<typeof setInterval>;
   private dimensions = "";
@@ -77,7 +94,10 @@ class ThreadsView {
     private readonly layout: Layout,
     private readonly dep: Dependencies,
     private readonly done: () => void,
+    private readonly lifetime: AbortSignal,
   ) {
+    if (dep.cache.catalog) this.message = "";
+    this.ensureSelection();
     const f =
       (key: "accent" | "text" | "muted" | "dim" | "warning") => (s: string) =>
         theme.fg(key, s);
@@ -95,12 +115,27 @@ class ThreadsView {
     this.editor.onSubmit = (value) => {
       void this.save(value);
     };
-    if (layout === "cards") this.mountRail();
+    if (layout === "cards") {
+      this.mountRail();
+      this.removeCardsInput = dep.ctx.ui.onTerminalInput((data) => {
+        // A click and the first keystroke can arrive in the same input chunk.
+        this.keepMainFocus();
+        if (!matchesKey(data, "f8")) return;
+        if (!isKeyRelease(data) && !isKeyRepeat(data)) this.toggleCardsFocus();
+        return { consume: true };
+      });
+    }
     this.poll = setInterval(() => {
       if (!this.saving && !this.refreshTask) void this.refresh();
       this.draw();
     }, 3500);
-    void this.refresh();
+    this.dep.events.addEventListener("settled", this.onSettled);
+    this.lifetime.addEventListener("abort", this.dispose, { once: true });
+    if (this.lifetime.aborted) this.dispose();
+    else {
+      void this.loadSelected();
+      void this.refresh();
+    }
   }
 
   get focused() {
@@ -112,6 +147,21 @@ class ThreadsView {
   }
   private get local() {
     return this.dep.local;
+  }
+  private get all() {
+    return this.dep.cache.catalog?.items ?? [];
+  }
+  private get viewer() {
+    return this.dep.cache.catalog?.viewer ?? "";
+  }
+  private get history() {
+    return this.dep.cache.history(this.local.selected);
+  }
+  private get showHistory() {
+    return (
+      this.layout === "inbox" ||
+      !!(this.detail && !this.detail.handle.isHidden())
+    );
   }
   private get visible() {
     return this.local.project
@@ -134,64 +184,124 @@ class ThreadsView {
     this.editor.invalidate();
   }
 
-  private refresh(): Promise<void> {
+  private ensureSelection() {
+    if (!this.selected) this.local.selected = this.visible[0]?.id;
+  }
+
+  private onSettled = () => {
+    if (
+      !this.saving &&
+      this.all.some(
+        (thread) =>
+          thread.delivery === "queued" ||
+          thread.delivery === "not_fetched" ||
+          thread.delivery === "awaiting_answer",
+      )
+    )
+      void this.refresh();
+  };
+
+  private refresh(force = false): Promise<void> {
     if (this.disposed) return Promise.resolve();
     if (this.refreshTask) {
-      this.refreshAgain = true;
+      // A forced post-mutation read must run even if an older poll is in flight.
+      this.queuedRefresh = force || this.queuedRefresh === true;
       return this.refreshTask;
     }
-    // A save must await a post-mutation read even when an older poll is in flight.
-    this.refreshTask = this.drainReads().finally(() => {
+    this.refreshTask = this.drainReads(force).finally(() => {
       this.refreshTask = undefined;
     });
     return this.refreshTask;
   }
 
-  private async drainReads() {
-    do {
-      this.refreshAgain = false;
-      await this.readView();
-    } while (this.refreshAgain && !this.disposed);
+  private async drainReads(force: boolean | undefined) {
+    while (force !== undefined && !this.disposed) {
+      this.queuedRefresh = undefined;
+      await this.readView(force);
+      force = this.queuedRefresh;
+    }
   }
 
-  private async readView() {
-    const oldMessage = this.message;
+  private async readView(force: boolean) {
+    const cache = this.dep.cache;
+    const started = performance.now();
+    const cached = cache.versions();
+    if (this.selectionRead)
+      cached[this.selectionRead.id] = this.selectionRead.cursor;
     try {
-      const [threads, viewer] = await Promise.all([
-        this.dep.workspace.list(this.reads.signal),
-        this.viewer
-          ? Promise.resolve({ actor_id: this.viewer })
-          : this.dep.workspace.viewer(this.reads.signal),
-      ]);
-      this.all = threads;
-      this.viewer = viewer.actor_id;
+      const result = await this.dep.workspace.view(
+        {
+          after: cache.after(force),
+          selected: this.selected?.id,
+          defaultSelection: this.local.project
+            ? "project"
+            : this.local.tracked.size <= 256 // Keep the input bounded.
+              ? [...this.local.tracked]
+              : undefined,
+          includeHistory: this.showHistory,
+          cached,
+        },
+        this.reads.signal,
+      );
       if (this.disposed) return;
-      if (!this.selected) this.local.selected = this.visible[0]?.id;
-      if (this.message === oldMessage && oldMessage === "Loading Commentry…")
-        this.message = "";
-      const selected = this.selected;
-      if (
-        selected &&
-        (this.layout === "inbox" || this.detail) &&
-        (this.history?.id !== selected.id ||
-          this.history.cursor !== selected.last_change)
-      ) {
-        const messages = await this.dep.workspace.recent(
-          selected,
-          this.reads.signal,
-        );
-        if (this.selected?.id === selected.id && !this.disposed)
-          this.history = {
-            id: selected.id,
-            cursor: selected.last_change,
-            messages,
-          };
+      if (!("unchanged" in result)) {
+        cache.update(result.catalog, started);
+        if (result.history) cache.remember(result.history);
+        this.ensureSelection();
       }
+      this.catalogError = "";
+      if (this.message === "Loading Commentry…") this.message = "";
+      void this.loadSelected();
     } catch (error) {
-      if (!this.disposed) this.report(errorText(error), true);
+      if (!this.disposed) this.catalogError = oneLine(errorText(error));
     } finally {
       this.draw();
     }
+  }
+
+  private async loadSelected() {
+    const thread =
+      this.showHistory && !this.disposed ? this.selected : undefined;
+    const cursor = thread?.last_change;
+    const needsRead = !!thread && this.history?.cursor !== cursor;
+    if (
+      needsRead &&
+      this.selectionRead?.id === thread.id &&
+      this.selectionRead.cursor === cursor
+    )
+      return;
+    this.selectionRead?.abort.abort();
+    this.selectionRead = undefined;
+    this.historyError = "";
+    if (!needsRead) return;
+    const read = {
+      id: thread.id,
+      cursor: thread.last_change,
+      abort: new AbortController(),
+    };
+    this.selectionRead = read;
+    try {
+      const messages = await this.dep.workspace.recent(
+        thread,
+        read.abort.signal,
+      );
+      if (!read.abort.signal.aborted && !this.disposed)
+        this.dep.cache.remember({ id: read.id, cursor: read.cursor, messages });
+    } catch (error) {
+      if (!read.abort.signal.aborted && !this.disposed)
+        this.historyError = oneLine(errorText(error));
+    } finally {
+      if (this.selectionRead === read) {
+        this.selectionRead = undefined;
+        this.draw();
+      }
+    }
+  }
+
+  private get statusMessage() {
+    return this.warning
+      ? this.message
+      : this.catalogError || this.historyError || this.message;
   }
 
   private report(message: string, error = false) {
@@ -200,7 +310,7 @@ class ThreadsView {
     this.draw();
   }
 
-  private async mutate(action: () => Promise<string>) {
+  private async mutate(action: () => Promise<string>, savedMessage?: string) {
     if (this.saving || this.disposed) return;
     this.saving = true;
     this.report("Contacting Executor…");
@@ -212,16 +322,18 @@ class ThreadsView {
       result = errorText(error);
       failed = true;
     }
+    if (!failed && savedMessage) this.report(savedMessage);
     try {
-      await this.refresh();
+      await this.refresh(true);
     } finally {
       this.saving = false;
-      this.report(result, failed);
+      if (this.disposed) this.dep.reportOutsideView(result, failed);
+      else this.report(result, failed);
     }
   }
 
   private track(id: string) {
-    if (!this.disposed && !this.local.tracked.has(id)) {
+    if (!this.local.tracked.has(id)) {
       this.local.tracked.add(id);
       this.dep.track(id);
     }
@@ -286,7 +398,7 @@ class ThreadsView {
       return this.all.find((t) => t.id === id)?.resolved
         ? "Saved. Reopen this thread before sending."
         : "Saved and ready to send";
-    });
+    }, "Saved. Updating inbox…");
   }
 
   private select(thread: Thread) {
@@ -294,7 +406,7 @@ class ThreadsView {
     this.remember();
     this.local.selected = thread.id;
     this.report("");
-    void this.refresh();
+    void this.loadSelected();
   }
 
   private send(all: boolean, mode: Mode) {
@@ -309,8 +421,12 @@ class ThreadsView {
         "Nothing ready. Save a reply first; drafts are not sent.",
       );
     void this.mutate(async () => {
-      const count = await this.dep.workspace.send(work, mode, this.dep.submit);
-      if (count) for (const thread of work) this.track(thread.id);
+      const count = await this.dep.workspace.send(
+        work,
+        mode,
+        this.dep.submit,
+        (id) => this.track(id),
+      );
       return count
         ? `${count} submitted to this Pi session; waiting for acknowledgement`
         : "Nothing submitted. Use d for saved work routed to this session.";
@@ -328,7 +444,7 @@ class ThreadsView {
     if (matchesKey(data, "escape")) {
       if (this.detail && this.expanded && this.canDock()) this.zoom(false);
       else if (this.detail) this.closeDetail();
-      else this.done();
+      else this.dispose();
       return;
     }
     if (this.saving) return;
@@ -346,20 +462,13 @@ class ThreadsView {
       if (next) this.select(next);
     } else if (data === "p") {
       this.local.project = !this.local.project;
-      if (!this.selected) this.local.selected = this.visible[0]?.id;
+      this.ensureSelection();
       this.report("");
-      void this.refresh();
-    } else if (data === "f") void this.refresh();
+      void this.loadSelected();
+    } else if (data === "f") void this.refresh(true);
     else if (data === "n") this.edit(NEW);
     else if (data === "z" && this.detail && this.canDock())
       this.zoom(!this.expanded);
-    else if (
-      matchesKey(data, "enter") &&
-      this.layout === "cards" &&
-      !this.detail &&
-      selected
-    )
-      this.openDetail();
     else if (data === "r" && selected) {
       if (selected.pending) this.report("Edit this saved draft in Neovim.");
       else this.edit(selected.id);
@@ -371,6 +480,7 @@ class ThreadsView {
         const count = await this.dep.workspace.deliverSaved(
           selected,
           this.dep.submit,
+          (id) => this.track(id),
         );
         return count
           ? `${count} submitted to this Pi session`
@@ -400,6 +510,18 @@ class ThreadsView {
     this.draw();
   }
 
+  handleMouse(event: TuiMouseEvent) {
+    if (
+      this.layout === "cards" &&
+      event.type === "click" &&
+      event.button === "left" &&
+      event.y === 0
+    ) {
+      this.toggleCardsFocus();
+      return { handled: true };
+    }
+  }
+
   private status(thread: Thread) {
     if (this.local.drafts.has(thread.id)) return "Draft";
     if (thread.resolved) return "Resolved";
@@ -410,7 +532,7 @@ class ThreadsView {
       case "awaiting_answer":
         return "Acknowledged";
       case "not_fetched":
-        return "Submitted";
+        return "Claimed · not acknowledged";
       case "needs_attention":
         return "Needs attention";
       case "queued":
@@ -495,7 +617,7 @@ class ThreadsView {
             if (event.type === "click") {
               const row = this.cardThreads(this.slots)[i];
               if (row && !this.saving) {
-                this.select(row);
+                if (row.id !== this.local.selected) this.select(row);
                 this.openDetail();
               }
             }
@@ -525,6 +647,7 @@ class ThreadsView {
           },
           set focused(value) {
             view.editor.focused = value && !!view.editID;
+            if (!value) queueMicrotask(() => view.keepMainFocus());
           },
           invalidate: () => this.invalidate(),
           render: (width) =>
@@ -534,22 +657,66 @@ class ThreadsView {
               options.maxHeight,
             ),
           handleInput: (data) => this.handleInput(data),
+          handleMouse: (event) => {
+            if (event.type !== "click" || event.button !== "left") return;
+            this.focusDetail();
+            return { handled: true };
+          },
         },
         options,
       );
       this.detail = { handle, options };
       if (selected >= 0) this.animate(this.railRect(selected));
     }
-    this.detail.handle.focus();
-    void this.refresh();
+    this.focusDetail();
+    void this.loadSelected();
+  }
+
+  private focusDetail() {
+    const detail = this.detail;
+    if (!detail || detail.handle.isFocused()) return;
+    if (this.tui instanceof TuiAltScreen)
+      detail.returnFocus = this.tui.getFocusedComponent() ?? undefined;
+    detail.handle.setHidden(false);
+    detail.handle.focus();
+  }
+
+  private keepMainFocus() {
+    const detail = this.detail;
+    if (
+      !detail?.returnFocus ||
+      detail.handle.isHidden() ||
+      !(this.tui instanceof TuiAltScreen) ||
+      this.tui.getFocusedComponent() !== detail.returnFocus
+    )
+      return;
+    detail.returnFocus = undefined;
+    // Pi's editor already handled the click. Release the pending overlay focus restore.
+    if (this.expanded || !this.canDock()) this.parkDetail();
+    else detail.handle.unfocus();
+  }
+
+  private parkDetail() {
+    const handle = this.detail?.handle;
+    // Keep the live reply editor, but uncover Main. The rail stays visible.
+    handle?.unfocus();
+    handle?.setHidden(true);
+    void this.loadSelected();
+  }
+
+  private toggleCardsFocus() {
+    if (this.detail?.handle.isFocused()) this.parkDetail();
+    else this.openDetail();
   }
 
   private closeDetail() {
     this.remember();
     clearInterval(this.animation);
-    this.detail?.handle.unfocus({ target: this });
+    this.animation = undefined;
+    this.detail?.handle.unfocus();
     this.detail?.handle.hide();
     this.detail = undefined;
+    void this.loadSelected();
     this.draw();
   }
 
@@ -621,6 +788,8 @@ class ThreadsView {
     const top = [this.theme.fg("accent", ` ${heading}`)];
     let messages: string[] = [];
     if (thread && edit !== NEW && this.history?.id === thread.id) {
+      if (this.history.cursor < thread.last_change)
+        top.push(this.theme.fg("muted", " Refreshing conversation…"));
       if (
         this.timeline?.history !== this.history ||
         this.timeline.width !== width
@@ -665,9 +834,14 @@ class ThreadsView {
             ? " ↑↓ Thread · z Zoom · p Scope · Esc Back"
             : " ↑↓ Thread · p Scope · PgUp/PgDn Scroll · Esc Close",
         ];
-    if (this.message)
+    if (this.statusMessage)
       footer.push(
-        this.theme.fg(this.warning ? "warning" : "muted", ` ${this.message}`),
+        this.theme.fg(
+          this.warning || this.catalogError || this.historyError
+            ? "warning"
+            : "muted",
+          ` ${this.statusMessage}`,
+        ),
       );
     const room = Math.max(0, height - top.length - footer.length);
     const offset = thread
@@ -689,11 +863,13 @@ class ThreadsView {
     this.sized();
     const label = this.local.project ? "Project" : "This session";
     const status = `${this.dep.ctx.isIdle() ? "Pi idle" : "Pi working"} · ${this.eligible.length} ready`;
-    if (this.layout === "cards")
+    if (this.layout === "cards") {
+      const focus = this.detail?.handle.isFocused() ? "Main" : "Cards";
       return [
-        this.theme.fg("accent", pad(` Commentry Cards · ${label}`, width)),
-        pad(` ${this.message || status}`, width),
+        this.theme.fg("accent", pad(` Commentry Cards · F8 ${focus}`, width)),
+        pad(` ${label} · ${this.statusMessage || status}`, width),
       ];
+    }
     const h = this.tui.terminal.rows;
     const w = width - 2;
     if (w < 36 || h < 10)
@@ -740,26 +916,37 @@ class ThreadsView {
     );
   }
 
-  dispose() {
+  dispose = () => {
+    if (this.disposed) return;
     this.disposed = true;
-    this.remember();
+    this.lifetime.removeEventListener("abort", this.dispose);
+    this.dep.events.removeEventListener("settled", this.onSettled);
+    this.removeCardsInput?.();
     this.reads.abort();
+    this.selectionRead?.abort.abort();
     clearInterval(this.poll);
-    clearInterval(this.animation);
-    this.detail?.handle.hide();
+    this.closeDetail();
     this.rail.forEach((c) => c.handle.hide());
-  }
+    // Pi can dispose the overlay on reload without settling custom().
+    this.done();
+  };
 }
 
-export async function showThreads(dep: Dependencies, layout: Layout) {
+export async function showThreads(
+  dep: Dependencies,
+  layout: Layout,
+  lifetime: AbortSignal,
+) {
+  if (lifetime.aborted) return;
   await dep.ctx.ui.custom<void>(
-    (tui, theme, _keys, done) => new ThreadsView(tui, theme, layout, dep, done),
+    (tui, theme, _keys, done) =>
+      new ThreadsView(tui, theme, layout, dep, done, lifetime),
     {
       overlay: true,
       overlayOptions:
         layout === "inbox"
           ? { width: "100%", anchor: "top-left" }
-          : { width: 42, anchor: "top-right" },
+          : { width: 42, anchor: "top-right", nonCapturing: true },
     },
   );
 }

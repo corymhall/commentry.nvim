@@ -881,8 +881,10 @@ export function resolveThread(
 const viewer = "WITH viewer(actor,now) AS (VALUES (?,?))";
 const threadDelivery = `LEFT JOIN v2_requests work
   ON (work.workspace_id,work.id)=(t.workspace_id,(
-    SELECT w.id FROM v2_requests w WHERE (w.workspace_id,w.thread_id)=(t.workspace_id,t.id)
-    AND w.state='open' ORDER BY w.created_seq LIMIT 1))
+    SELECT w.id FROM v2_requests w CROSS JOIN viewer AS request_viewer LEFT JOIN v2_attempts a
+      ON (a.workspace_id,a.request_id)=(w.workspace_id,w.id) AND a.status='active'
+    WHERE (w.workspace_id,w.thread_id)=(t.workspace_id,t.id) AND w.state='open'
+    ORDER BY a.id IS NULL,w.actor_id<>request_viewer.actor,a.expires_at,w.created_seq LIMIT 1))
   LEFT JOIN v2_attempts attempt ON (attempt.workspace_id,attempt.request_id)=(work.workspace_id,work.id)
     AND attempt.status='active'`;
 const threadProjection = `t.id,t.title,t.project_id,t.actor_id,t.resolved,t.last_change,
@@ -978,6 +980,117 @@ export function threadList(
     items: items.slice(0, size).map(summary),
     next: items.length > size ? items[size - 1]!.id : null,
     snapshot,
+  };
+}
+
+type InboxHistory = {
+  order: string;
+  known_versions?: Record<string, number>;
+  include_members?: boolean;
+  include_evidence?: boolean;
+};
+
+type InboxOpen = {
+  project_id: string;
+  after?: number;
+  limit?: number;
+  thread_id?: string;
+  fallback?: {
+    order: string;
+    within?: readonly string[];
+    open_only?: boolean;
+    preferred_id?: string;
+    pinned_id?: string;
+  };
+  history?: InboxHistory;
+};
+
+export function inboxOpen(ctx: Scope, input: InboxOpen) {
+  if (input.after !== undefined && after(input) === head(ctx)) {
+    row(ctx, "projects", input.project_id);
+    return { unchanged: true };
+  }
+
+  const catalog = threadList(ctx, {
+    project_id: input.project_id,
+    limit: input.limit ?? 100,
+  });
+  const viewer = { actor_id: ctx.actor, role: ctx.role };
+  if (!input.history) return { catalog, viewer };
+
+  let selected = catalog.items.find(({ id }) => id === input.thread_id);
+  // With more pages the frontend can pick from the full catalog after paging.
+  // An explicit selection on the first page, unlike a fallback, is definitive.
+  if (!selected && !catalog.next && input.fallback) {
+    const { order, within, open_only, preferred_id, pinned_id } =
+      input.fallback;
+    const eligible = within && new Set(within);
+    const items = catalog.items.filter(
+      ({ id, resolved }) =>
+        (!eligible || eligible.has(id)) &&
+        (!open_only || !resolved || id === pinned_id),
+    );
+    if (order === "recent")
+      items.sort(
+        (a, b) =>
+          Number(a.resolved) - Number(b.resolved) ||
+          b.last_change - a.last_change,
+      );
+    selected = items.find(({ id }) => id === preferred_id) ?? items[0];
+  }
+
+  if (
+    !selected ||
+    input.history.known_versions?.[selected.id] === selected.last_change
+  )
+    return { catalog, viewer };
+  return {
+    catalog,
+    thread: selected,
+    ...inboxConversation(ctx, {
+      project_id: input.project_id,
+      thread_id: selected.id,
+      snapshot: selected.last_change,
+      history: input.history,
+    }),
+  };
+}
+
+export function inboxConversation(
+  ctx: Scope,
+  input: {
+    project_id: string;
+    thread_id: string;
+    snapshot?: number;
+    history: InboxHistory;
+  },
+) {
+  const thread = visibleThread(ctx, input.thread_id);
+  requireThat(
+    thread.project_id === input.project_id,
+    "thread is not in this project",
+  );
+  const snapshot = integer(
+    input.snapshot ?? thread.last_change,
+    0,
+    thread.last_change,
+    "snapshot",
+  );
+  const args = { thread_id: thread.id, snapshot, limit: 25 };
+  const history =
+    input.history.order === "recent"
+      ? recentMessages(ctx, args)
+      : messageList(ctx, args);
+  const viewer = { actor_id: ctx.actor, role: ctx.role };
+  return {
+    history,
+    viewer,
+    ...(input.history.include_members
+      ? { members: memberList(ctx, { limit: 100 }) }
+      : {}),
+    ...(input.history.include_evidence
+      ? { detail: inboxEvidence(ctx, args) }
+      : {}),
   };
 }
 
@@ -1643,7 +1756,13 @@ export function comparisonList(
   const size = limit(input, 50),
     previous = after(input);
   const rows = ctx.sql
-    .exec<Row & { seq: number }>(
+    .exec<{
+      id: string;
+      label: string;
+      before_id: string;
+      after_id: string;
+      seq: number;
+    }>(
       "SELECT id,label,before_id,after_id,seq FROM v2_comparisons WHERE workspace_id=? AND thread_id=? AND seq>? ORDER BY seq LIMIT ?",
       ctx.workspace,
       input.thread_id,
@@ -1652,6 +1771,50 @@ export function comparisonList(
     )
     .toArray();
   return pageResult(rows, size, (comparison) => comparison.seq, previous);
+}
+
+// Page attached anchors and comparisons together in change order. Each page
+// hydrates at most eight anchors, even if all entries are comparisons.
+export function inboxEvidence(
+  ctx: Scope,
+  input: { thread_id: string; snapshot?: number; after?: number },
+) {
+  const thread = visibleThread(ctx, input.thread_id);
+  const snapshot = integer(
+    input.snapshot ?? thread.last_change,
+    0,
+    thread.last_change,
+    "snapshot",
+  );
+  const previous = after(input);
+  const size = 4;
+  const page = { thread_id: thread.id, after: previous, limit: size + 1 };
+  const links = [
+    ...threadAnchors(ctx, page).items,
+    ...comparisonList(ctx, page).items,
+  ]
+    .filter(({ seq }) => seq <= snapshot)
+    .sort((a, b) => a.seq - b.seq);
+  const { items, cursor, has_more } = pageResult(
+    links,
+    size,
+    ({ seq }) => seq,
+    previous,
+  );
+  const anchors = items.filter((item) => "anchor_id" in item);
+  const comparisons = items.filter((item) => "before_id" in item);
+  const ids = new Set([
+    ...anchors.map(({ anchor_id }) => anchor_id),
+    ...comparisons.flatMap(({ before_id, after_id }) => [before_id, after_id]),
+  ]);
+  return {
+    anchors,
+    comparisons,
+    evidence: evidence(ctx, [...ids]),
+    cursor,
+    has_more,
+    snapshot,
+  };
 }
 
 type RequestInput = {
@@ -1768,14 +1931,23 @@ export function requestCreate(ctx: Scope, input: RequestInput) {
 
 // The inbox sends one immutable assignment per human revision. This is a
 // convenience over requests.create; other clients can choose their own context.
-export function sendThread(
+type SendInput = Pick<
+  RequestInput,
+  "thread_id" | "recipient_session_id" | "recipient_actor_id" | "mode"
+>;
+
+export function sendThread(ctx: Scope, input: SendInput) {
+  const outcome = saveLatest(ctx, input);
+  requireThat(!outcome.error, outcome.error ?? "unable to save request");
+  const { id, skipped } = outcome;
+  return { id, skipped, cursor: head(ctx) };
+}
+
+function saveLatest(
   ctx: Scope,
-  input: Pick<
-    RequestInput,
-    "thread_id" | "recipient_session_id" | "recipient_actor_id" | "mode"
-  >,
-) {
-  visibleThread(ctx, input.thread_id);
+  input: SendInput,
+): { id: string | null; skipped: boolean; error?: string } {
+  const thread = visibleThread(ctx, input.thread_id);
   const message = ctx.sql
     .exec<{ id: string }>(
       `SELECT m.id FROM v2_messages m WHERE (m.workspace_id,m.thread_id,m.actor_id)=(?,?,?)
@@ -1786,7 +1958,7 @@ export function sendThread(
       ctx.actor,
     )
     .toArray()[0];
-  if (!message) return { id: null, cursor: head(ctx), skipped: true };
+  if (!message) return { id: null, skipped: true };
   const latest = messageGet(ctx, message.id);
   const existing = ctx.sql
     .exec<{ id: string }>(
@@ -1797,7 +1969,19 @@ export function sendThread(
       latest.revision_id,
     )
     .toArray()[0];
-  if (existing) return { id: existing.id, cursor: head(ctx), skipped: true };
+  if (existing) return { id: existing.id, skipped: true };
+  if (thread.draft_state === "pending" && thread.actor_id !== ctx.actor)
+    return {
+      id: null,
+      skipped: true,
+      error: "only the author can send an unsent draft",
+    };
+  if (!latest.body.trim())
+    return {
+      id: null,
+      skipped: true,
+      error: "request instructions cannot be blank",
+    };
   const evidence = ctx.sql
     .exec<{ anchor_id: string }>(
       `SELECT anchor_id FROM v2_thread_anchors WHERE (workspace_id,thread_id)=(?,?)
@@ -1811,15 +1995,148 @@ export function sendThread(
       input.thread_id,
     )
     .toArray();
-  return {
-    ...requestCreate(ctx, {
-      ...input,
-      instructions: latest.body,
-      trigger_revision_id: latest.revision_id,
-      anchors: evidence.map((item) => item.anchor_id),
-    }),
-    skipped: false,
-  };
+  if (evidence.length > 16)
+    return {
+      id: null,
+      skipped: true,
+      error: "expected at most 16 distinct anchors",
+    };
+  const { id } = requestCreate(ctx, {
+    ...input,
+    instructions: latest.body,
+    trigger_revision_id: latest.revision_id,
+    anchors: evidence.map((item) => item.anchor_id),
+  });
+  return { id, skipped: false };
+}
+
+function batchIDs(ids: readonly string[]) {
+  requireThat(
+    ids.length > 0 && ids.length <= 25 && new Set(ids).size === ids.length,
+    "expected 1 to 25 distinct batch IDs",
+  );
+  return ids;
+}
+
+export function sendBatch(
+  ctx: Scope,
+  input: Omit<SendInput, "thread_id"> & {
+    project_id: string;
+    thread_ids?: readonly string[];
+    after_id?: string;
+    published_only?: boolean;
+  },
+) {
+  row(ctx, "projects", input.project_id);
+  const mode = recipient(ctx, input);
+  requireThat(
+    !input.thread_ids || !input.after_id,
+    "use thread_ids or after_id, not both",
+  );
+  const page = input.thread_ids
+    ? undefined
+    : threadList(ctx, {
+        project_id: input.project_id,
+        after_id: input.after_id,
+        limit: 25,
+      });
+  const ids = page
+    ? page.items.map(({ id }) => id)
+    : batchIDs(input.thread_ids!);
+  const items = ids.map((thread_id) => {
+    const thread = ctx.sql
+      .exec<Thread>(
+        "SELECT * FROM v2_threads WHERE (workspace_id,id,project_id)=(?,?,?)",
+        ctx.workspace,
+        thread_id,
+        input.project_id,
+      )
+      .toArray()[0];
+    const skipped = { thread_id, request_id: null, status: "skipped" };
+    if (
+      !thread ||
+      thread.resolved ||
+      thread.draft_state === "discarded" ||
+      (input.published_only && thread.draft_state === "pending")
+    )
+      return skipped;
+    const saved = saveLatest(ctx, { ...input, thread_id });
+    if (saved.error)
+      return { ...skipped, status: "failed", error: saved.error };
+    if (!saved.id) return skipped;
+    const request = row<RequestRow>(ctx, "requests", saved.id);
+    if (
+      request.state !== "open" ||
+      request.mode !== mode ||
+      request.actor_id !== ctx.actor ||
+      request.recipient_session_id !== asNull(input.recipient_session_id) ||
+      request.recipient_actor_id !== asNull(input.recipient_actor_id)
+    )
+      return skipped;
+    return {
+      thread_id,
+      request_id: saved.id,
+      status: saved.skipped ? "existing" : "saved",
+    };
+  });
+  return { items, next: page?.next ?? null, cursor: head(ctx) };
+}
+
+export function claimBatch(
+  ctx: Scope,
+  input: {
+    project_id: string;
+    request_ids: readonly string[];
+    session_id: string;
+    lease_ms?: number;
+    mode: string;
+    exact_session?: boolean;
+    expected_route?: number;
+  },
+) {
+  row(ctx, "projects", input.project_id);
+  requireThat(
+    input.expected_route === undefined ||
+      (input.request_ids.length === 1 && input.exact_session),
+    "an expected route requires one request and an exact session",
+  );
+  requireThat(
+    row<{ actor_id: string }>(ctx, "sessions", input.session_id).actor_id ===
+      ctx.actor,
+    "session belongs to another actor",
+  );
+  const items = batchIDs(input.request_ids).map((request_id) => {
+    // Unlike an explicit recovery, an ordinary delivery batch must not take
+    // over an active attempt, even after its deadline.
+    const request = ctx.sql
+      .exec<RequestRow>(
+        `SELECT r.* FROM v2_requests r JOIN v2_threads t
+      ON (t.workspace_id,t.id)=(r.workspace_id,r.thread_id)
+      WHERE (r.workspace_id,r.id,t.project_id,r.actor_id,r.state,r.mode)=(?,?,?,?,'open',?)
+      AND (r.recipient_session_id=? OR (r.recipient_session_id IS NULL AND NOT ?))
+      AND (? IS NULL OR r.route_seq=?)
+      AND NOT EXISTS(SELECT 1 FROM v2_attempts a WHERE (a.workspace_id,a.request_id)=(r.workspace_id,r.id) AND a.status='active')`,
+        ctx.workspace,
+        request_id,
+        input.project_id,
+        ctx.actor,
+        input.mode,
+        input.session_id,
+        input.exact_session ? 1 : 0,
+        asNull(input.expected_route),
+        asNull(input.expected_route),
+      )
+      .toArray()[0];
+    const attempt = request
+      ? claim(ctx, { ...input, request_id }).attempt
+      : null;
+    return {
+      request_id,
+      thread_id: request?.thread_id ?? null,
+      attempt_id: attempt?.id ?? null,
+    };
+  });
+  return { items, cursor: head(ctx) };
 }
 
 function publicRequest({

@@ -21,7 +21,8 @@ local preview, preview_win
 local thread
 local queued
 local function header()
-  vim.wo[body_win].winbar = " Comment / " .. vim.fn.fnamemodify(options.project, ":t"):gsub("%%", "%%%%")
+  vim.wo[body_win].winbar = " Comment / Original inbox (v1) / "
+    .. vim.fn.fnamemodify(options.project, ":t"):gsub("%%", "%%%%")
   vim.wo[body_win].statusline = " Ctrl-s Save  Ctrl-d Save + queue  Ctrl-p Project  :q Cancel"
 end
 header()
@@ -97,6 +98,8 @@ local function local_command(args)
   local stderr = vim.trim(result.stderr or "")
   return nil, stderr ~= "" and stderr or "Local Commentry command failed."
 end
+-- This standalone composer has no Neovim workspace binding. Keep its
+-- original inbox destination visible instead of silently switching backends.
 local function save(queue)
   if not thread then
     local text = table.concat(vim.api.nvim_buf_get_lines(body, 0, -1, false), "\n")
@@ -131,7 +134,9 @@ local function save(queue)
     if queued.delivery_error then
       vim.wo[body_win].statusline = " Saved / delivery failed. Inspect inbox. Ctrl-s Close"
       vim.notify(
-        "Comment saved. " .. queued.delivery_error .. " Open the inbox to inspect delivery before retrying.",
+        "Comment saved. "
+          .. queued.delivery_error
+          .. " Use :Commentry inbox all to inspect original inbox delivery before retrying.",
         vim.log.levels.WARN
       )
       return

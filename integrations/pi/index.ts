@@ -7,7 +7,13 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { startReceiver } from "./receiver.ts";
+import {
+  ExecutorClient,
+  type ExecutorAnswer,
+  type ExecutorPrompt,
+} from "./executor-client.ts";
 import type { Layout } from "./threads.ts";
+import { ThreadCache } from "./thread-cache.ts";
 import { localThreads, readBinding, Workspace } from "./workspace.ts";
 import {
   callCommentry,
@@ -38,6 +44,65 @@ async function runLocal<T>(cwd: string, args: string[]) {
   return response.result as T;
 }
 
+async function promptExecutor(
+  ctx: ExtensionContext,
+  prompt: ExecutorPrompt,
+  signal: AbortSignal,
+): Promise<ExecutorAnswer> {
+  if (prompt.approvalUrl) {
+    const resume = await ctx.ui.confirm(
+      "Executor browser review",
+      `${prompt.message}\n${prompt.approvalUrl}\nContinue after responding in the browser.`,
+      { signal },
+    );
+    return { action: resume ? "accept" : "cancel" };
+  }
+  if (prompt.kind === "approval") {
+    const choice = await ctx.ui.select(prompt.message, ["Approve", "Decline"], {
+      signal,
+      blockedKind: "permission",
+    });
+    return {
+      action:
+        choice === "Approve"
+          ? "accept"
+          : choice === "Decline"
+            ? "decline"
+            : "cancel",
+    };
+  }
+  const fields = prompt.fields.length ? ` (${prompt.fields.join(", ")})` : "";
+  for (;;) {
+    const text = await ctx.ui.input(
+      `${prompt.message}\nEnter a JSON object${fields}:`,
+      "{}",
+      { signal },
+    );
+    if (text === undefined) return { action: "cancel" };
+    try {
+      const content = JSON.parse(text) as ExecutorAnswer["content"];
+      if (
+        content &&
+        typeof content === "object" &&
+        !Array.isArray(content) &&
+        Object.values(content).every(
+          (value) =>
+            ["string", "number", "boolean"].includes(typeof value) ||
+            (Array.isArray(value) &&
+              value.every((item) => typeof item === "string")),
+        )
+      )
+        return { action: "accept", content };
+    } catch {
+      /* The prompt accepts JSON only. */
+    }
+    ctx.ui.notify(
+      "Enter a JSON object with scalar values or lists of strings.",
+      "warning",
+    );
+  }
+}
+
 type Location = { project: string; directory: string };
 
 export default function commentry(pi: ExtensionAPI) {
@@ -46,7 +111,11 @@ export default function commentry(pi: ExtensionAPI) {
   let receiver: Awaited<ReturnType<typeof startReceiver>> | undefined;
   let briefed = false;
   let layout: Layout = "inbox";
-  let reviewOpen = false;
+  let reviewLifetime: AbortController | undefined;
+  let threadsExecutor: ExecutorClient | undefined;
+  let threadData:
+    { binding: string; workspace: Workspace; cache: ThreadCache } | undefined;
+  const reviewEvents = new EventTarget();
   let review = localThreads([]);
   const threadEntry = "commentry-pi-thread";
   const submitToPi = (text: string, mode: "queue" | "steer") =>
@@ -162,56 +231,112 @@ export default function commentry(pi: ExtensionAPI) {
       },
     };
   });
+  pi.on("agent_settled", () => {
+    reviewEvents.dispatchEvent(new Event("settled"));
+  });
   pi.on("session_shutdown", async () => {
     current = undefined;
     location = undefined;
-    await receiver?.close();
+    reviewLifetime?.abort();
+    reviewLifetime = undefined;
+    const executor = threadsExecutor;
+    threadsExecutor = undefined;
+    threadData = undefined;
+    await Promise.all([executor?.close(), receiver?.close()]);
     receiver = undefined;
   });
-  pi.registerCommand("threads", {
-    description: "Open Commentry v2 threads in Pi: /threads [inbox|cards]",
-    async handler(args, ctx) {
-      if (ctx.mode !== "tui" || reviewOpen) return;
-      const requested = args.trim();
-      if (requested && requested !== "inbox" && requested !== "cards") {
-        ctx.ui.notify("Use /threads inbox or /threads cards", "warning");
-        return;
-      }
-      if (requested) layout = requested;
-      reviewOpen = true;
-      try {
-        const session = ctx.sessionManager.getSessionId();
-        const project =
-          location?.project ??
-          (await runLocal<Location>(ctx.cwd, ["context", "--project", ctx.cwd]))
-            .project;
-        const scope = await readBinding(project);
-        const workspace = Workspace.connect(ctx.cwd, scope, session);
-        const { showThreads } = await import("./threads.ts");
-        await showThreads(
-          {
-            workspace,
-            ctx,
-            local: review,
-            track: (id) => pi.appendEntry(threadEntry, id),
-            submit(prompt, mode) {
-              if (current?.sessionManager.getSessionId() !== session)
-                throw new Error(
-                  "The active Pi session changed before submission",
-                );
-              return submitToPi(prompt, mode);
-            },
+
+  async function runReview(
+    ctx: ExtensionContext,
+    view: Layout,
+    lifetime: AbortController,
+  ) {
+    try {
+      const session = ctx.sessionManager.getSessionId();
+      const project =
+        location?.project ??
+        (await runLocal<Location>(ctx.cwd, ["context", "--project", ctx.cwd]))
+          .project;
+      if (lifetime.signal.aborted) return;
+      const scope = await readBinding(project);
+      const { showThreads } = await import("./threads.ts");
+      if (lifetime.signal.aborted) return;
+      const executor = (threadsExecutor ??= new ExecutorClient(
+        ctx.cwd,
+        (prompt, signal) => promptExecutor(ctx, prompt, signal),
+        executable(),
+      ));
+      const binding = JSON.stringify([
+        scope.workspace,
+        scope.project_id,
+        scope.identity,
+      ]);
+      if (threadData?.binding !== binding)
+        threadData = {
+          binding,
+          workspace: new Workspace(scope, session, executor.call),
+          cache: new ThreadCache(),
+        };
+      await showThreads(
+        {
+          workspace: threadData.workspace,
+          cache: threadData.cache,
+          events: reviewEvents,
+          ctx,
+          local: review,
+          track(id) {
+            if (current?.sessionManager.getSessionId() === session)
+              pi.appendEntry(threadEntry, id);
           },
-          layout,
-        );
-      } catch (error) {
+          reportOutsideView(message, failed) {
+            if (current?.sessionManager.getSessionId() === session)
+              current.ui.notify(message, failed ? "error" : "info");
+          },
+          submit(prompt, mode) {
+            if (current?.sessionManager.getSessionId() !== session)
+              throw new Error(
+                "The active Pi session changed before submission",
+              );
+            return submitToPi(prompt, mode);
+          },
+        },
+        view,
+        lifetime.signal,
+      );
+    } catch (error) {
+      if (!lifetime.signal.aborted)
         ctx.ui.notify(
           error instanceof Error ? error.message : String(error),
           "error",
         );
-      } finally {
-        reviewOpen = false;
+    } finally {
+      if (reviewLifetime === lifetime) reviewLifetime = undefined;
+    }
+  }
+
+  pi.registerCommand("threads", {
+    description:
+      "Show or close Commentry threads: /threads [inbox|cards|close]",
+    async handler(args, ctx) {
+      if (ctx.mode !== "tui") return;
+      const requested = args.trim();
+      if (requested === "close") {
+        reviewLifetime?.abort();
+        reviewLifetime = undefined;
+        return;
       }
+      if (requested && requested !== "inbox" && requested !== "cards") {
+        ctx.ui.notify("Use /threads [inbox|cards|close]", "warning");
+        return;
+      }
+      const view =
+        requested === "inbox" || requested === "cards" ? requested : layout;
+      if (reviewLifetime && layout === view) return;
+      reviewLifetime?.abort();
+      layout = view;
+      reviewLifetime = new AbortController();
+      // Pi waits for slash commands before processing the next Main submission.
+      void runReview(ctx, view, reviewLifetime);
     },
   });
   pi.registerCommand("commentry", {

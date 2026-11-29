@@ -52,70 +52,6 @@ function M.call(scope, route, input, done)
   return Executor.call("v2." .. route, input, nil, done)
 end
 
--- Read the project index and the visible history in one Executor request.
--- A thread's last change bounds its messages and is also a valid seen cursor.
--- Further pages keep that history snapshot even as other clients write.
-local read_program = [[
-const api = tools.commentry.v2;
-const access = { workspace: input.workspace, identity: input.identity };
-async function pages(tool, args) {
-  const items = [];
-  let after;
-  while (true) {
-    const page = await tool({ ...access, ...args, after });
-    for (const item of page.items) items.push(item);
-    if (!page.has_more) return items;
-    after = page.cursor;
-  }
-}
-async function loadEvidence(thread_id) {
-  const [anchors, comparisons] = await Promise.all([
-    pages(api.threads.anchors, { thread_id, limit: 50 }),
-    pages(api.comparisons.list, { thread_id, limit: 50 }),
-  ]);
-  const ids = Array.from(new Set([
-    ...anchors.map(a => a.anchor_id),
-    ...comparisons.flatMap(c => [c.before_id, c.after_id]),
-  ]));
-  const evidence = [];
-  for (let i = 0; i < ids.length; i += 8) {
-    const batch = await api.anchors.evidence({ ...access, anchor_ids: ids.slice(i, i + 8) });
-    for (const item of batch) evidence.push(item);
-  }
-  return { anchors, comparisons, evidence };
-}
-if (input.after !== undefined) {
-  const delta = await api.changes({ ...access, after: input.after, limit: 1 });
-  if (!delta.items.length) return { unchanged: true };
-}
-const result = {};
-let thread = input.thread;
-if (!thread) {
-  result.catalog = await api.threads.list({ ...access, project_id: input.project_id, limit: 100 });
-  // Choose the same thread as the inbox for the default open filter.
-  const rows = result.catalog.items;
-  thread = rows.find(row => row.id === input.requested);
-  if (!thread && input.default_open && !result.catalog.next) {
-    thread = rows.find(row => row.id === input.selected && (!row.resolved || row.id === input.pinned))
-      || rows.find(row => !row.resolved || row.id === input.pinned);
-  }
-}
-if (!thread || input.cached[thread.id] === thread.last_change) return result;
-result.thread = thread;
-const history = api.messages.list({
-  ...access, thread_id: thread.id, snapshot: thread.last_change, limit: 25,
-});
-const evidence = loadEvidence(thread.id);
-if (!input.members_loaded) {
-  [result.history, result.members, result.self, result.detail] = await Promise.all([
-    history, api.members.list({ ...access, limit: 100 }), api.members.me(access), evidence,
-  ]);
-} else {
-  [result.history, result.detail] = await Promise.all([history, evidence]);
-}
-return result;
-]]
-
 local function collect(scope, route, input, first_page, done)
   local items = {}
   local function append(page, err)
@@ -137,18 +73,62 @@ local function collect(scope, route, input, first_page, done)
   append(first_page)
 end
 
+local function collect_evidence(scope, thread, first, done)
+  if not first or not first.has_more then
+    done(first)
+    return
+  end
+  local detail, seen = { anchors = {}, comparisons = {}, evidence = {} }, {}
+  local function append(page, err)
+    if not page then
+      done(nil, err)
+      return
+    end
+    vim.list_extend(detail.anchors, page.anchors)
+    vim.list_extend(detail.comparisons, page.comparisons)
+    for _, item in ipairs(page.evidence) do
+      local id = item.anchor.id
+      if not seen[id] then
+        detail.evidence[#detail.evidence + 1] = item
+        seen[id] = true
+      end
+    end
+    if page.has_more then
+      M.call(scope, "inbox.evidence", { thread_id = thread.id, after = page.cursor, snapshot = first.snapshot }, append)
+    else
+      done(detail)
+    end
+  end
+  append(first)
+end
+
 function M.fetch(scope, request, members, done)
-  local input = vim.tbl_extend("force", {}, request, {
-    workspace = scope.workspace,
-    identity = scope.identity,
+  local input = {
     project_id = scope.project_id,
-    members_loaded = next(members) ~= nil,
-  })
-  Executor.execute("const input = " .. vim.json.encode(input) .. ";\n" .. read_program, function(result, err)
+    history = { order = "oldest", include_evidence = true, include_members = next(members) == nil },
+  }
+  local route = "inbox.open"
+  if request.thread then
+    route = "inbox.conversation"
+    input.thread_id, input.snapshot = request.thread.id, request.thread.last_change
+  else
+    input.after, input.thread_id = request.after, request.requested
+    input.history.known_versions = request.cached
+    if request.default_open then
+      input.fallback = {
+        order = "catalog",
+        open_only = true,
+        preferred_id = request.selected,
+        pinned_id = request.pinned,
+      }
+    end
+  end
+  M.call(scope, route, input, function(result, err)
     if not result or result.unchanged then
       done(result, err)
       return
     end
+    result.thread = result.thread or request.thread
     local function history()
       if not result.history then
         done(result)
@@ -170,6 +150,17 @@ function M.fetch(scope, request, members, done)
             return
           end
           result.messages = messages
+          local function finish(actors)
+            result.members = actors
+            collect_evidence(scope, thread, result.detail, function(detail, evidence_error)
+              if evidence_error then
+                done(nil, evidence_error)
+                return
+              end
+              result.detail = detail
+              done(result)
+            end)
+          end
           local function load_members(page, member_error)
             if not page then
               done(nil, member_error)
@@ -180,8 +171,7 @@ function M.fetch(scope, request, members, done)
                 done(nil, actor_error)
                 return
               end
-              result.members = actors
-              done(result)
+              finish(actors)
             end)
           end
           if result.members then
@@ -194,7 +184,7 @@ function M.fetch(scope, request, members, done)
               return
             end
           end
-          done(result)
+          finish()
         end
       )
     end
@@ -260,21 +250,6 @@ function M.detail(result)
   return Evidence.detail(result.detail or {})
 end
 
-local create_program = [[
-const api = tools.commentry.v2;
-const access = { workspace: input.workspace, identity: input.identity };
-const draft = input.draft;
-if (input.evidence) {
-  draft.anchors = [];
-  for (const entry of input.evidence) {
-    const v = await api.artifacts.save({ ...access, ...entry.capture, key: entry.key + '/capture' });
-    const anchor = await api.anchors.create({ ...access, version_id: v.id, start: entry.start, end: entry.end, key: entry.key + '/anchor' });
-    draft.anchors.push(anchor.id);
-  }
-}
-return await api.threads.create({ ...access, ...draft });
-]]
-
 function M.title(body)
   return vim.fn.strcharpart(vim.trim(body):match("[^\r\n]+") or "Conversation", 0, 100)
 end
@@ -286,54 +261,24 @@ function M.create(scope, input, key)
   end
   local evidence, patch_warning = {}, nil
   if capture then
-    evidence[1] = { capture = capture, start = start, ["end"] = finish, key = key }
+    evidence[1] = { artifact = capture, start = start, ["end"] = finish }
     local patch
     patch, patch_warning = Evidence.patch(input.diffview, input.source, input.references)
     if patch then
-      evidence[#evidence + 1] = { capture = patch, key = key .. "/patch" }
+      evidence[#evidence + 1] = { artifact = patch }
     end
   end
   local origin = input.source and input.source.origin and input.source.origin:match("^thread:(.+)$")
   local args = {
-    workspace = scope.workspace,
-    identity = scope.identity,
+    key = key,
+    title = M.title(input.body),
+    project_id = scope.project_id,
+    pending = input.pending,
+    message = { body = input.body },
+    origin = origin and { thread_id = origin } or nil,
     evidence = #evidence > 0 and evidence or nil,
-    draft = {
-      key = key,
-      title = M.title(input.body),
-      project_id = scope.project_id,
-      pending = input.pending,
-      message = { body = input.body },
-      origin = origin and { thread_id = origin } or nil,
-    },
   }
-  local program = "const input = " .. vim.json.encode(args) .. ";\n" .. create_program
-  -- Executor limits program source to 65,536 characters. Send large captures
-  -- as tool data instead, retaining the same receipts for either transport.
-  local result, err
-  if #program <= 65536 then
-    result, err = Executor.execute(program)
-  else
-    for _, entry in ipairs(evidence) do
-      local artifact = vim.tbl_extend("force", entry.capture, { key = entry.key .. "/capture" })
-      local version, save_err = M.call(scope, "artifacts.save", artifact)
-      if not version then
-        return nil, save_err
-      end
-      local anchor, anchor_err = M.call(scope, "anchors.create", {
-        version_id = version.id,
-        start = entry.start,
-        ["end"] = entry["end"],
-        key = entry.key .. "/anchor",
-      })
-      if not anchor then
-        return nil, anchor_err
-      end
-      args.draft.anchors = args.draft.anchors or {}
-      args.draft.anchors[#args.draft.anchors + 1] = anchor.id
-    end
-    result, err = M.call(scope, "threads.create", args.draft)
-  end
+  local result, err = M.call(scope, args.evidence and "threads.capture" or "threads.create", args)
   if result and patch_warning then
     require("commentry.util").warn(patch_warning)
   end

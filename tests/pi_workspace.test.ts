@@ -4,6 +4,7 @@ import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { ThreadCache } from "../integrations/pi/thread-cache.ts";
 import {
   readBinding,
   type Thread,
@@ -48,11 +49,12 @@ function fixture(failClaim = "") {
         case "v2.sessions.register":
           value = { id: "session" };
           break;
-        case "v2.requests.send":
-          value = { id: `request-${input.thread_id}` };
-          break;
-        case "v2.requests.get":
-          value = makeRequest(String(input.request_id));
+        case "v2.requests.send_batch":
+          value = {
+            items: (input.thread_ids as string[]).map((id) => ({
+              request_id: id === "elsewhere" ? null : `request-${id}`,
+            })),
+          };
           break;
         case "v2.requests.pending":
           value = {
@@ -64,14 +66,18 @@ function fixture(failClaim = "") {
             has_more: false,
           };
           break;
-        case "v2.requests.claim": {
-          if (input.request_id === failClaim) throw new Error("claim failed");
-          value = { attempt: { id: `attempt-${input.request_id}` } };
+        case "v2.requests.claim_batch": {
+          const ids = input.request_ids as string[];
+          if (ids.includes(failClaim)) throw new Error("claim failed");
+          value = {
+            items: ids.map((id) => ({
+              thread_id: makeRequest(id).thread_id,
+              request_id: id,
+              attempt_id: `attempt-${id}`,
+            })),
+          };
           break;
         }
-        case "v2.requests.release":
-          value = { cursor: 4 };
-          break;
         default:
           throw new Error(`unexpected route ${route}`);
       }
@@ -84,6 +90,7 @@ function fixture(failClaim = "") {
 test("send all saves only ready threads and submits one batch to the current Pi session", async () => {
   const { workspace, calls } = fixture();
   const signals: { mode: string; prompt: string }[] = [];
+  const tracked: string[] = [];
   const result = await workspace.send(
     [
       thread("a"),
@@ -96,7 +103,9 @@ test("send all saves only ready threads and submits one batch to the current Pi 
     ],
     "queue",
     (prompt, mode) => signals.push({ prompt, mode }),
+    (id) => tracked.push(id),
   );
+  assert.deepEqual(tracked, ["a", "b"]);
   assert.equal(result, 2);
   assert.equal(signals.length, 1);
   assert.equal(signals[0]!.mode, "queue");
@@ -111,19 +120,20 @@ test("send all saves only ready threads and submits one batch to the current Pi 
     })),
   );
   assert.deepEqual(
-    calls
-      .filter((x) => x.route === "v2.requests.send")
-      .map((x) => x.input.thread_id),
-    ["a", "b", "elsewhere"],
+    calls.map((x) => x.route),
+    [
+      "v2.sessions.register",
+      "v2.requests.send_batch",
+      "v2.requests.claim_batch",
+    ],
   );
-  assert.ok(
-    calls
-      .filter((x) => x.route === "v2.requests.send")
-      .every((x) => x.input.recipient_session_id === "session"),
-  );
+  assert.deepEqual(calls[1]?.input.thread_ids, ["a", "b", "elsewhere"]);
+  assert.equal(calls[1]?.input.recipient_session_id, "session");
+  assert.deepEqual(calls[2]?.input.request_ids, ["request-a", "request-b"]);
+  assert.equal(calls[2]?.input.exact_session, true);
 });
 
-test("a pre-submission claim error releases known claims but uncertain Pi submission does not", async () => {
+test("an interrupted batch claim or uncertain Pi submission never replays a write", async () => {
   const before = fixture("request-b");
   await assert.rejects(
     () =>
@@ -132,8 +142,8 @@ test("a pre-submission claim error releases known claims but uncertain Pi submis
       ),
     /claim failed/,
   );
-  assert.equal(before.calls.at(-1)?.input.attempt_id, "attempt-request-a");
-  assert.equal(before.calls.at(-1)?.route, "v2.requests.release");
+  assert.equal(before.calls.at(-1)?.route, "v2.requests.claim_batch");
+  assert.equal(before.calls.length, 3);
   const after = fixture();
   await assert.rejects(
     () =>
@@ -142,7 +152,23 @@ test("a pre-submission claim error releases known claims but uncertain Pi submis
       }),
     /Submission uncertain/,
   );
-  assert.ok(!after.calls.some((x) => x.route === "v2.requests.release"));
+  assert.equal(after.calls.length, 3);
+});
+
+test("a failed later chunk does not discard the earlier submitted thread IDs", async () => {
+  const { workspace } = fixture("request-later");
+  const first = Array.from({ length: 25 }, (_, i) => `ready-${i}`);
+  const tracked: string[] = [];
+  await assert.rejects(
+    workspace.send(
+      [...first, "later"].map((id) => thread(id)),
+      "queue",
+      () => {},
+      (id) => tracked.push(id),
+    ),
+    /25 already submitted/,
+  );
+  assert.deepEqual(tracked, first);
 });
 
 test("deliver saved claims only pending work already routed to this session", async () => {
@@ -153,31 +179,114 @@ test("deliver saved claims only pending work already routed to this session", as
     "local",
   );
   assert.deepEqual(
-    calls
-      .filter((x) => x.route === "v2.requests.claim")
-      .map((x) => x.input.request_id),
+    calls.find((x) => x.route === "v2.requests.claim_batch")?.input.request_ids,
     ["request-local"],
   );
-  assert.ok(!calls.some((x) => x.route === "v2.requests.send"));
+  assert.ok(!calls.some((x) => x.route === "v2.requests.send_batch"));
 });
 
-test("continues the project list after the first page without sending a null cursor", async () => {
+test("opens and refreshes the inbox with the shared tool", async () => {
+  const cursors: unknown[] = [];
   const workspace = new Workspace(
     scope,
-    "runtime-1",
+    "runtime",
     async <T>(route: string, input: Record<string, unknown>) => {
-      assert.equal(route, "v2.threads.list");
-      assert.equal(input.project_id, "project");
-      if (!Object.hasOwn(input, "after_id"))
-        return { items: [thread("first")], next: "first" } as T;
-      assert.equal(input.after_id, "first");
-      return { items: [thread("second")], next: null } as T;
+      assert.equal(route, "v2.inbox.open");
+      assert.equal(input.project_id, scope.project_id);
+      assert.equal(input.workspace, scope.workspace);
+      assert.equal(input.identity, scope.identity);
+      assert.deepEqual(input.fallback, { order: "recent" });
+      assert.deepEqual(input.history, { order: "recent", known_versions: {} });
+      cursors.push(input.after);
+      if (input.after !== undefined) return { unchanged: true } as T;
+      return {
+        catalog: {
+          items: [
+            thread("resolved", { resolved: true, last_change: 20 }),
+            thread("open"),
+          ],
+          next: null,
+          snapshot: 21,
+        },
+        viewer: { actor_id: "viewer" },
+        thread: thread("open"),
+        history: { items: [{ id: "new" }, { id: "old" }], snapshot: 13 },
+      } as T;
     },
   );
+  const request = {
+    defaultSelection: "project" as const,
+    includeHistory: true,
+    cached: {},
+  };
+  const opened = await workspace.view(request);
+  assert.ok("catalog" in opened);
+  assert.equal(opened.catalog.viewer, "viewer");
   assert.deepEqual(
-    (await workspace.list()).map((t) => t.id),
+    opened.catalog.items.map((t) => t.id),
+    ["open", "resolved"],
+  );
+  assert.deepEqual(opened.history, {
+    id: "open",
+    cursor: 13,
+    messages: [{ id: "old" }, { id: "new" }],
+  });
+  assert.deepEqual(
+    await workspace.view({ ...request, after: opened.catalog.cursor }),
+    { unchanged: true },
+  );
+  assert.deepEqual(cursors, [undefined, 21]);
+});
+
+test("keeps the first catalog cursor when activity occurs during pagination", async () => {
+  const workspace = new Workspace(
+    scope,
+    "runtime",
+    async <T>(route: string, input: Record<string, unknown>) => {
+      if (route === "v2.inbox.open") {
+        return {
+          catalog: { items: [thread("first")], next: "first", snapshot: 14 },
+          viewer: { actor_id: "viewer" },
+        } as T;
+      }
+      assert.equal(route, "v2.threads.list");
+      assert.equal(input.after_id, "first");
+      return { items: [thread("second")], next: null, snapshot: 19 } as T;
+    },
+  );
+  const read = await workspace.view({
+    defaultSelection: "project",
+    includeHistory: true,
+    cached: {},
+  });
+  assert.ok("catalog" in read);
+  assert.deepEqual(
+    read.catalog.items.map((t) => t.id),
     ["first", "second"],
   );
+  assert.equal(read.catalog.cursor, 14);
+});
+
+test("cache keeps newer history and forces a catalog read when a lease expires", () => {
+  const cache = new ThreadCache();
+  cache.update(
+    {
+      viewer: "viewer",
+      cursor: 19,
+      items: [thread("selected", { delivery_expires_in_ms: 50 })],
+    },
+    100,
+  );
+  assert.equal(cache.after(false, 149), 19);
+  assert.equal(cache.after(false, 150), undefined);
+  assert.equal(cache.after(true, 100), undefined);
+  cache.update({ viewer: "viewer", cursor: 18, items: [] }, 130);
+  assert.equal(cache.catalog?.items[0]?.id, "selected");
+  const latest = { id: "selected", cursor: 15, messages: [] };
+  cache.remember(latest);
+  cache.remember({ id: "selected", cursor: 13, messages: [] });
+  assert.equal(cache.history("selected"), latest);
+  assert.deepEqual(cache.versions(), { selected: 15 });
 });
 
 test("read the bound Neovim checkout without inventing a workspace", async () => {

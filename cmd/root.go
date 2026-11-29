@@ -18,7 +18,7 @@ func NewRootCmd() *cobra.Command {
 		RunE: func(command *cobra.Command, _ []string) error { return command.Help() },
 	}
 	root.PersistentFlags().StringVar(&directory, "directory", "", "Local Commentry data directory")
-	root.AddCommand(newContext(&directory), newCapture(&directory), newRex(&directory), newAgent(&directory))
+	root.AddCommand(newContext(&directory), newCapture(&directory), newRex(&directory), newAgent(&directory), newExecutorClient())
 	return root
 }
 

@@ -187,6 +187,9 @@ Executor CLI. The [architecture invariants](docs/backend-architecture.md)
 define the boundary for these and future clients.
 
 Deploy the app in `integrations/executor` with the slug `commentry`.
+Bound Pi and Neovim inboxes require the current v2 deployment and the
+current local `commentry` CLI (`mise run install-commentry`). Both
+use the same local helper to keep an Executor connection warm.
 [Install the official Executor CLI](https://executor.sh/docs/run/cli/from-a-shell),
 add it to PATH and sign in to the app's host:
 
@@ -369,9 +372,23 @@ the extension does not expose a receiver for external agent selection.
 With Pi 1.7+ and a checkout bound by `:Commentry inbox bind`, use
 `/threads inbox` for a full-terminal review or `/threads cards` for floating
 cards on the right. `/threads` reuses your last layout in that Pi process.
-Click a card in fullscreen mode, or select it with the arrows and press Enter.
-It opens below the stack when there is room; `z` expands or docks it, and
-`Esc` steps back. A narrow terminal opens the larger view directly.
+The view starts the local `commentry` helper on first use and reuses its
+Executor connection across layout changes and reopening the view in that
+session. It uses your existing Executor sign-in and closes on session switch,
+reload, or exit. Recent
+conversations are cached for that bound project in memory. Switching threads
+uses the cache or fetches just the conversation. The view checks for updates
+when Pi finishes a turn with work outstanding and polls for changes from other
+clients.
+
+The parked cards leave the Main editor active. In fullscreen mode, click a
+card or its conversation to focus it. Click the Main composer to type there
+with the docked conversation still open. If the conversation covers the
+composer, click the Cards header to park it. `F8` also switches focus and
+parks the conversation when returning to Main. Both drafts are kept.
+The arrows switch threads, `z` changes the conversation size, and `Esc`
+steps back to the parked cards. A narrow terminal opens the larger view
+directly. Use `/threads close` in Main to hide the card stack.
 
 - `n` starts a thread (title on the first line, comment below); `r` replies.
   `Shift+Enter` adds a line, `Enter` saves to Executor, and `Esc` keeps a
@@ -410,9 +427,10 @@ That opt-in session can receive Plannotator's own tools and guidance. Do not
 publish the same question or report into both inboxes by default. No web UI,
 cross-machine project identity, or general-purpose background bridge is added.
 
-Run `mise run test_pi` for isolated socket tests. With Pi installed,
-`mise run smoke_pi` exercises the real host, native delivery, a controlled
-same-thread reply and session replacement without model calls or user inbox data.
+Run `mise run test_pi` for isolated socket tests. With Pi installed and
+`mise run setup_executor` done, `mise run smoke_pi` exercises native delivery,
+session replacement, and Cards focus in stock Pi without model calls or user
+inbox data.
 
 ### Existing agents through Rex
 
@@ -515,6 +533,8 @@ visible. A late agent answer can still finish its original claim until that
 request is explicitly retried. Cancelling an inbox claim does not remove work already
 submitted to the harness's native queue.
 
+For the original v1 inbox, use:
+
 ```bash
 commentry agent --project . list
 commentry agent --project . attach 'TARGET_ID_FROM_LIST'
@@ -524,8 +544,12 @@ commentry agent --project . dispatch --thread t-THREAD --queue-id e-REQUEST
 commentry agent --project . steer t-THREAD
 ```
 
-Use the targeted dispatch command for a request already saved through Executor.
-It submits that request through the project's selected local agent.
+The targeted `dispatch --thread ... --queue-id ...` form submits a saved v1
+request through the project's selected local agent. For a bound v2 project,
+use `attach --select-only` to select without dispatching v1 work, and use
+`commentry agent --project . inbox-v2 --workspace WORKSPACE --project-id PROJECT
+--action dispatch` to deliver saved v2 work. Include `--identity` if the
+binding selects one.
 
 Agent payloads retain original selection coordinates. `excerpt_first` identifies
 the original file line represented by `lines[0]` in a focused excerpt.
@@ -555,7 +579,10 @@ saves, `Ctrl-d` saves and queues, and normal-mode `q` or `:q` cancels. Saving or
 cancelling returns to the originating tab. Failed saves retain the draft.
 If sending fails after saving, the editor stays open with delivery guidance.
 `Ctrl-s` closes the saved capture. Inspect the inbox before retrying delivery.
-`commentry_new` opens the same editor without a clipboard attachment.
+`commentry_new` opens the same editor without a clipboard attachment. Both
+standalone composers save to the original inbox (v1), even from a bound
+checkout. Find those captures with `:Commentry inbox all`. For a bound v2
+capture, use `:Commentry capture-text +` or `:Commentry new-thread` in Neovim.
 `commentry_inbox` reuses Neovim in the current pane or an immediately adjacent
 pane on either side in the same Rex window. Otherwise it creates a pane to the
 right and starts Neovim there. Existing editors receive the inbox through RPC

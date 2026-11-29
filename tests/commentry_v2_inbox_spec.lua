@@ -3,7 +3,7 @@ local Executor = require("commentry.executor")
 local V2 = require("commentry.inbox.v2")
 
 describe("v2 conversation inbox", function()
-  local root, checkout, previous_cwd, previous_state, original_call, original_execute
+  local root, checkout, previous_cwd, previous_state, original_call
 
   local function key(buf, lhs)
     for _, mapping in ipairs(vim.api.nvim_buf_get_keymap(buf, "n")) do
@@ -19,13 +19,12 @@ describe("v2 conversation inbox", function()
     vim.fn.mkdir(root, "p")
     checkout = vim.uv.fs_realpath(root)
     previous_cwd, previous_state, original_call = vim.fn.getcwd(), vim.env.XDG_STATE_HOME, Executor.call
-    original_execute = Executor.execute
     vim.env.XDG_STATE_HOME = checkout .. "/state"
     vim.cmd.cd(vim.fn.fnameescape(checkout))
   end)
 
   after_each(function()
-    Executor.call, Executor.execute = original_call, original_execute
+    Executor.call = original_call
     local buf = vim.fn.bufnr("commentry://inbox")
     if buf >= 0 then
       local win = vim.fn.bufwinid(buf)
@@ -44,34 +43,30 @@ describe("v2 conversation inbox", function()
     local function summary(at)
       return { id = "thread", title = "Shared conversation", project_id = "project", last_change = at, unread = true }
     end
-    Executor.execute = function(program, done)
-      local args = program:match("^const input = (.-);\n")
-      assert(args)
-      local input = vim.json.decode(args)
-      assert.are.same("workspace", input.workspace)
-      assert.are.same("project", input.project_id)
-      if input.after then
-        polls[#polls + 1] = input.after
-      end
-      local snapshot = head
-      head = math.max(head, 9)
-      vim.schedule(function()
-        if input.after and input.after >= snapshot then
-          done({ unchanged = true })
-        else
-          done({
-            catalog = { items = { summary(snapshot) }, snapshot = snapshot },
-            thread = summary(snapshot),
-            history = { items = { { id = "a", actor_id = "other", body = "First page" } }, has_more = true, cursor = 5 },
-            members = { items = { { id = "other", name = "Other client", kind = "person" } } },
-          })
-        end
-      end)
-    end
     Executor.call = function(tool, input, _, done)
       assert.are.same("workspace", input.workspace)
       local result
-      if tool == "v2.threads.list" then
+      if tool == "v2.inbox.open" then
+        assert.are.same("project", input.project_id)
+        assert.are.same("oldest", input.history.order)
+        assert.is_true(input.history.include_evidence)
+        if input.after then
+          polls[#polls + 1] = input.after
+        end
+        local snapshot = head
+        head = math.max(head, 9)
+        if input.after and input.after >= snapshot then
+          result = { unchanged = true }
+        else
+          result = {
+            catalog = { items = { summary(snapshot) }, snapshot = snapshot },
+            thread = summary(snapshot),
+            history = { items = { { id = "a", actor_id = "other", body = "First page" } }, has_more = true, cursor = 5 },
+            viewer = { actor_id = "self" },
+            members = { items = { { id = "other", name = "Other client", kind = "person" } } },
+          }
+        end
+      elseif tool == "v2.threads.list" then
         assert.are.same("project", input.project_id)
         result = { items = { summary(head) }, snapshot = head }
       elseif tool == "v2.threads.locations" then
