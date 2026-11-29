@@ -63,7 +63,7 @@ export async function runJSON(
 
 export async function callExecutor<T = unknown>(
   cwd: string,
-  operation: Operation | "revision",
+  operation: Operation | "revision" | `v2.${string}`,
   input: Input,
   signal?: AbortSignal,
 ) {

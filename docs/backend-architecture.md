@@ -68,3 +68,12 @@ Agents fetch and finish a `COMMENTRY_BATCH_V2` delivery through the v2 API.
 Unbound project
 inboxes, named inboxes, the all-project legacy view, and Pi's original inbox
 tools remain separate. Neither a deploy nor a checkout binding migrates history.
+
+Pi's `/threads` view reads the same local project binding as Neovim. Its
+session view is a local filter over the shared project inbox, based on thread
+references saved in the Pi session. Pi saves and claims v2 requests addressed
+explicitly to the current session, then hands one batch of notices to Pi's
+native input queue. It does not change the project's selected Rex agent.
+The Pi UI keeps drafts and layout local; only explicit saves write messages.
+An ambiguous native submission retains its claim; the UI does not paste or
+replay the notification.

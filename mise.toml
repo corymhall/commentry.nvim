@@ -120,7 +120,7 @@ run = "node --test tests/pi*.test.ts"
 
 [tasks.lint_pi]
 description = "Type-check the Pi tool adapter, receiver and tests"
-run = "integrations/executor/node_modules/.bin/tsc --ignoreConfig --noEmit --strict --skipLibCheck --module nodenext --moduleResolution nodenext --target es2022 --types node --typeRoots integrations/executor/node_modules/@types --allowImportingTsExtensions integrations/pi/executor.ts integrations/pi/receiver.ts tests/pi*.test.ts"
+run = "integrations/executor/node_modules/.bin/tsc --ignoreConfig --noEmit --strict --skipLibCheck --module nodenext --moduleResolution nodenext --target es2022 --types node --typeRoots integrations/executor/node_modules/@types --allowImportingTsExtensions integrations/pi/executor.ts integrations/pi/receiver.ts integrations/pi/workspace.ts tests/pi*.test.ts"
 
 [tasks.smoke_pi]
 description = "Offline native-delivery smoke with an installed Pi host, no model calls"

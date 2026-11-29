@@ -362,7 +362,32 @@ the receiver; a stale or unavailable receiver fails visibly.
 Select the running Pi through the existing inbox agent picker. Threads remain
 session-independent. Queue and steer controls are unchanged. `/commentry`
 opens the project's Neovim inbox through the existing Rex opener. Outside Rex,
-the extension provides tools and guidance but no receiver for agent selection.
+the extension does not expose a receiver for external agent selection.
+
+#### Reviewing threads inside Pi
+
+With Pi 1.7+ and a checkout bound by `:Commentry inbox bind`, use
+`/threads inbox` for a full-terminal review or `/threads cards` for floating
+cards on the right. `/threads` reuses your last layout in that Pi process.
+Click a card in fullscreen mode, or select it with the arrows and press Enter.
+It opens below the stack when there is room; `z` expands or docks it, and
+`Esc` steps back. A narrow terminal opens the larger view directly.
+
+- `n` starts a thread (title on the first line, comment below); `r` replies.
+  `Shift+Enter` adds a line, `Enter` saves to Executor, and `Esc` keeps a
+  private draft in this Pi session. Draft text is not submitted or sent by
+  **Send All Ready**. Edit a draft saved from Neovim in Neovim before
+  replying to it in Pi.
+- `s` sends the current ready thread, `S` sends all ready threads in the
+  current view, and `t` explicitly steers with the selected thread. Normal
+  sends queue as native Pi follow-ups. Work is saved and claimed in Executor
+  first, then goes directly to the current Pi session, including outside Rex.
+  `d` delivers saved, unclaimed work already routed to this session.
+- `p` switches between the whole v2 project and threads opened for work from
+  this Pi session (saved or submitted here). A session with no tracked threads
+  starts in the project view. `m` marks the displayed revision read and `x`
+  resolves or reopens a thread independently of delivery. Pi shows the 25
+  most recent messages; open the Neovim inbox for older history.
 
 Pi delivery now requires the native extension by default. For an intentional
 terminal-only fallback, set `COMMENTRY_PI_TRANSPORT=rex` in the environment of

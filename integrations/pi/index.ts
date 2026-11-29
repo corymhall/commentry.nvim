@@ -7,6 +7,8 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { startReceiver } from "./receiver.ts";
+import type { Layout } from "./threads.ts";
+import { localThreads, readBinding, Workspace } from "./workspace.ts";
 import {
   callCommentry,
   callExecutor,
@@ -43,6 +45,15 @@ export default function commentry(pi: ExtensionAPI) {
   let location: Location | undefined;
   let receiver: Awaited<ReturnType<typeof startReceiver>> | undefined;
   let briefed = false;
+  let layout: Layout = "inbox";
+  let reviewOpen = false;
+  let review = localThreads([]);
+  const threadEntry = "commentry-pi-thread";
+  const submitToPi = (text: string, mode: "queue" | "steer") =>
+    pi.sendUserMessage(text, {
+      deliverAs: mode === "queue" ? "followUp" : "steer",
+      expandPromptTemplates: false,
+    });
 
   pi.registerTool({
     name: "commentry",
@@ -81,6 +92,17 @@ export default function commentry(pi: ExtensionAPI) {
     current = ctx;
     location = undefined;
     briefed = false;
+    review = localThreads(
+      ctx.sessionManager
+        .getEntries()
+        .flatMap((entry) =>
+          entry.type === "custom" &&
+          entry.customType === threadEntry &&
+          typeof entry.data === "string"
+            ? [entry.data]
+            : [],
+        ),
+    );
     if (!ctx.hasUI) return; // A one-shot run cannot receive later notifications.
     try {
       const local = await runLocal<Location>(ctx.cwd, [
@@ -104,10 +126,7 @@ export default function commentry(pi: ExtensionAPI) {
             directory: location.directory,
           },
           (text, mode) => {
-            pi.sendUserMessage(text, {
-              deliverAs: mode === "queue" ? "followUp" : "steer",
-              expandPromptTemplates: false,
-            });
+            submitToPi(text, mode);
           },
         );
         if (current !== ctx) {
@@ -148,6 +167,52 @@ export default function commentry(pi: ExtensionAPI) {
     location = undefined;
     await receiver?.close();
     receiver = undefined;
+  });
+  pi.registerCommand("threads", {
+    description: "Open Commentry v2 threads in Pi: /threads [inbox|cards]",
+    async handler(args, ctx) {
+      if (ctx.mode !== "tui" || reviewOpen) return;
+      const requested = args.trim();
+      if (requested && requested !== "inbox" && requested !== "cards") {
+        ctx.ui.notify("Use /threads inbox or /threads cards", "warning");
+        return;
+      }
+      if (requested) layout = requested;
+      reviewOpen = true;
+      try {
+        const session = ctx.sessionManager.getSessionId();
+        const project =
+          location?.project ??
+          (await runLocal<Location>(ctx.cwd, ["context", "--project", ctx.cwd]))
+            .project;
+        const scope = await readBinding(project);
+        const workspace = Workspace.connect(ctx.cwd, scope, session);
+        const { showThreads } = await import("./threads.ts");
+        await showThreads(
+          {
+            workspace,
+            ctx,
+            local: review,
+            track: (id) => pi.appendEntry(threadEntry, id),
+            submit(prompt, mode) {
+              if (current?.sessionManager.getSessionId() !== session)
+                throw new Error(
+                  "The active Pi session changed before submission",
+                );
+              return submitToPi(prompt, mode);
+            },
+          },
+          layout,
+        );
+      } catch (error) {
+        ctx.ui.notify(
+          error instanceof Error ? error.message : String(error),
+          "error",
+        );
+      } finally {
+        reviewOpen = false;
+      }
+    },
   });
   pi.registerCommand("commentry", {
     description: "Open the current project's Commentry inbox in Neovim",

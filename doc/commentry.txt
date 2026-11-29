@@ -486,8 +486,21 @@ can be inspected with evaler session show SESSION_ID or searched using
 evaler session search SESSION_ID --query "phrase" when locally available.
 Commentry does not upload transcripts. Retries preserve original attribution
 and repeated fetches from one session do not add duplicate claim visits.
-The socket closes on session shutdown, switch and reload. Outside Rex, tools
-are available but native receiver discovery is not implemented.
+The socket closes on session shutdown, switch and reload. Outside Rex, the
+extension does not expose a receiver for external agent selection.
+
+On Pi 1.7+ use /threads inbox or /threads cards in a checkout bound with
+:Commentry inbox bind. /threads reuses the last layout in the Pi process.
+Cards open on click (fullscreen) or Enter, and z changes their size. Esc
+steps back. n starts a thread (title first, then body), r replies, Enter
+saves, and Esc keeps a private draft. s sends one ready thread; S sends all
+ready threads in the current view. t steers explicitly. d delivers saved
+unclaimed work already routed to the session. Executor saves and claims work
+before Pi queues it in the current session, even outside Rex. p switches
+between project threads and threads saved or submitted here. m marks the
+displayed revision read and x resolves or reopens it. Edit drafts saved from
+Neovim in Neovim. Pi shows the 25 most recent messages; open the Neovim inbox
+for older history.
 A custom COMMENTRY_INBOX_DIR must match in Pi and Neovim.
 COMMENTRY_EXECUTABLE selects the extension's CLI; it otherwise prefers
 ~/.local/bin/commentry, then PATH. COMMENTRY_PI_RUNTIME_DIR overrides the
