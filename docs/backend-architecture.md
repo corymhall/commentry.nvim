@@ -42,8 +42,3 @@ UI and agents can present different workflows over the same durable records.
 The official `executor` CLI owns sign-in. Local clients capture editor and Git
 state, then send evidence to Executor. The Executor app saves the evidence and
 claims work. A local host submits claimed work to the selected runtime.
-
-Migration 0009 removes the original inbox tables without copying their data.
-Deploy updated clients before retiring those tables. Rolling back app code does
-not restore the original inbox; use a v2-capable build for subsequent deploys.
-Keep the applied migration files, including the retirement migration.

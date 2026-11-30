@@ -418,7 +418,7 @@ export default function (pi) {
     return not column("Enter save")
   end)
   send(esc)
-  wait("Expected Escape to close the original inbox", function()
+  wait("Expected Escape to close the inbox", function()
     return not column("Commentry Inbox")
   end)
   send("\004")

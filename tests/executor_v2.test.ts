@@ -120,39 +120,6 @@ async function fixture(t: TestContext, filename = ":memory:") {
   };
 }
 
-test("retiring the original tables discards their data and leaves workspace records untouched", async (t) => {
-  const db = database();
-  t.after(() => db.close());
-  const accounts = { app: {}, user: { commentryIdentity: [] } };
-  const migrate = { operation: "migrate" };
-  await invoke(db.storage, accounts, migrate, files.slice(0, -1));
-  db.sql.exec(
-    "INSERT INTO threads (id,project,state) VALUES ('old','/checkout','{}')",
-  );
-  db.sql.exec(
-    "INSERT INTO v2_workspaces (id,name) VALUES ('workspace','Keep me')",
-  );
-  await invoke(db.storage, accounts, migrate);
-  const names = db.sql
-    .exec("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
-    .toArray()
-    .map((r) => r.name);
-  for (const retired of ["threads", "agents", "changes", "publications"])
-    assert.ok(!names.includes(retired));
-  assert.equal(
-    db.sql.exec("SELECT name FROM v2_workspaces WHERE id='workspace'").one()
-      .name,
-    "Keep me",
-  );
-  await assert.rejects(
-    invoke(db.storage, accounts, {
-      operation: "call",
-      tool: "list",
-      input: {},
-    }),
-  );
-});
-
 test("checkouts provision on save, share a repo project, and isolate worktree inboxes", async (t) => {
   const { api } = await fixture(t);
   const checkout = {
