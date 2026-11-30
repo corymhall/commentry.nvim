@@ -74,17 +74,13 @@ end
 ---@param errors string[]
 ---@param label string
 ---@param content string
-local function validate_public_surface(errors, label, content)
+local function validate_help_reference(errors, help)
   for _, command_ref in ipairs(public_command_refs) do
-    expect_contains(errors, label, command_ref, content)
+    expect_contains(errors, "doc/commentry.txt", command_ref, help)
   end
 
   for _, action in ipairs(keymap_actions()) do
-    expect_contains(errors, label, action, content)
-  end
-
-  for _, token in ipairs({ "diffview.nvim", "Executor", "Rex", "auto_attach" }) do
-    expect_contains(errors, label, token, content)
+    expect_contains(errors, "doc/commentry.txt", action, help)
   end
 end
 
@@ -98,16 +94,13 @@ function M.check()
   local tags = validate_help_tags(help_path)
   local errors = {}
 
-  validate_public_surface(errors, "README.md", readme)
-  validate_public_surface(errors, "doc/commentry.txt", help)
+  validate_help_reference(errors, help)
 
-  expect_contains(errors, "README.md", "Validate docs: `mise run docs`", readme)
-  expect_contains(errors, "README.md", "Required:", readme)
-  expect_contains(errors, "README.md", "Optional integrations:", readme)
+  for _, token in ipairs({ ":Commentry inbox", ":help commentry", "executor login" }) do
+    expect_contains(errors, "README.md", token, readme)
+  end
 
   expect_contains(errors, "doc/commentry.txt", "*commentry.txt*", help)
-  expect_contains(errors, "doc/commentry.txt", "Required dependencies:", help)
-  expect_contains(errors, "doc/commentry.txt", "Optional integrations:", help)
 
   for _, tag in ipairs(required_help_tags) do
     expect_contains(errors, "doc/tags", tag .. "\tcommentry.txt", tags)

@@ -1,680 +1,177 @@
-*commentry.txt*  Local diff review workflows for Neovim
+*commentry.txt*  Commentry inbox and diff reviews
 
-INTRODUCTION                                     *commentry*
+INTRODUCTION                                      *commentry*
 
-commentry.nvim provides local diff review workflows inside Neovim with
-draft persistence, typed/range comments, reviewed-file tracking, and an
-optional provider-agnostic agent handoff path.
-Minimum Neovim version: 0.10+.
-
-UNIVERSAL INBOX                                   *commentry.inbox*
-
-The project inbox works without Diffview or Snacks.
-
-:Commentry comment
-    Comment on the current file line. A command range captures the selected
-    lines, for example :'<,'>Commentry comment. The multiline editor uses
-    Ctrl-s or normal-mode Enter to save. Normal-mode Esc, q, or Ctrl-c cancels.
-    Insert-mode Esc returns to normal mode.
-
-:Commentry capture-text [register]
-    Comment on copied text without a file anchor. Defaults to the unnamed
-    register. Use + for the system clipboard when a provider is installed.
-
-:Commentry inbox [all]
-    Open unresolved project threads. The list is on the left, the conversation
-    in the middle and source on the right when available. The default
-    scope is the canonical Git worktree root, or the containing directory
-    outside Git. The all scope includes unresolved threads from every project
-    and named inbox.
-    Use f and choose all or resolved to revisit resolved threads. An explicitly
-    requested resolved thread stays visible until R or a filter change.
-    Branch provenance is recorded but does not filter threads. Worktrees have
-    separate scopes.
-
-BOUND WORKSPACE PROJECTS                           *commentry.inbox-v2*
-
-:Commentry inbox bind [<workspace-id> <project-id> [identity]]
-    Bind the current Git worktree or directory to a Commentry workspace
-    project. Without IDs, select by name if there is more than one choice.
-    Your Executor account must have a Commentry workspace membership.
-    Neovim stores the binding and change cursor in its state directory.
-
-:Commentry inbox <thread-id>
-    Open a specific workspace conversation in a bound checkout. The normal
-    :Commentry inbox command opens the bound project with the existing
-    capture, pending comment, reply and agent delivery controls. Reopening
-    the view restores the last selection without marking it read. Press
-    Enter to mark the displayed version read. Neovim checks for updates
-    while the inbox is active. Expired deliveries show Needs attention
-    without a manual refresh. After checking for partial work, press t to
-    retry the saved request with the attached agent. Expiry does not resend.
-
-    New file comments save the selection and up to 16 nearby lines on each
-    side. Press e for expanded context. A verified Git blob can supply the
-    original file from the local repository, without a fetch. Two-sided
-    Diffview captures also retain the focused patch when it fits, folded in
-    the source pane. The selected text must fit within 256 KiB. Existing
-    captures and the original inbox are unchanged.
-
-:Commentry inbox unbind
-    Remove the local checkout binding, without changing any inbox data.
-    Reopen the inbox to return to the original project view. Binding does
-    not migrate history. The all scope and named inboxes remain on the
-    original backend.
-
-NAMED INBOXES
-
-:Commentry inbox named <name>
-    Open a named cross-project inbox, for example agent-friction. Each item
-    shows its originating project in the list and full project path in the
-    conversation. Use f to filter within this destination. Project inboxes
-    exclude named-inbox threads. Names have at most 64 lowercase letters,
-    digits, underscores or hyphens, starting with a letter or digit.
-    Inboxes exist once their first thread is created.
-    The n key creates a thread here with the current Neovim project as origin.
-    Threads save directly, without pending review or agent delivery. Replies,
-    read state and resolution work normally. These inboxes share the configured
-    backend and do not introduce cross-account sharing or new permissions.
-
-    Executor CLI submission and listing: >
-      printf '%s\n' '{"inbox":"agent-friction","project":"/path/to/project",' \
-        '"body":"Slow discovery"}' |
-        executor call tools.commentry.create --input-file -
-      printf '%s\n' '{"inbox":"agent-friction"}' |
-        executor call tools.commentry.list --input-file -
-<
-    Executor create/list/changes and publication manifests accept optional inbox.
-    Publish with a durable request_id for safe retries. Receipt lookups use the
-    same inbox, project and request_id. Omitting inbox retains project behavior.
-    Listing or change queries without either scope include all destinations;
-    project plus inbox filters the named inbox by originating project.
-    Deploy the updated Executor app and migrations before using named inboxes.
-
-:Commentry new-thread
-    Create a standalone project conversation with no file or copied excerpt.
-    Also available as n inside the inbox. In a named inbox, the composer saves
-    directly to that destination.
-
-Inbox-local keys:
-    j/k   Select a thread in the list.
-    r     Focus the reply area beneath the conversation.
-    visual r Quote selected source text into the reply.
-    visual mc Quote selected conversation text into the reply.
-    visual mn New thread composer from selected conversation text.
-    :write Save the inline reply. In project inboxes, s sends after saving.
-    n     New standalone thread.
-    Enter Open the conversation and mark displayed messages read.
-    u     Toggle read/unread.
-    f     Filter all/unread/read/open/resolved/queued.
-    m     Choose queue or steer send mode.
-    s     Queue or send the selected thread.
-    gs    Send all new project comments to the native agent queue.
-    S     Attach an existing Pi or Codex session in this project.
-    a     Attached session status, focus and delivery controls.
-    t     Retry a failed request after inspecting partial work.
-    gn    Notify again or explicitly hand off outstanding work.
-    d     Remove the oldest pending request from the selected thread.
-    Ctrl-d Save and dispatch from the new-thread composer. Ctrl-s only saves.
-    Ctrl-h/j/k/l Move between panels, keeping plain h/j/k/l for text.
-    x     Resolve or reopen. Resolving also marks current activity read.
-          Reopening preserves read state. Later activity can become unread.
-    gl    Jump to a section in the unified source pane.
-    gf    Go to code for the source section under the cursor.
-    za    Fold or unfold a source section.
-    e     Expand or collapse context from four to sixteen surrounding lines.
-    i     Inspect thread ID, capture details and Git provenance.
-    ?     Show inbox help.
-    R     Refresh external writes and current file contents.
-    q     Close the inbox tab.
-
-gs sends open threads with new comments from You across the project's filters.
-It submits one compact notification with the project, thread IDs and claim IDs.
-The agent fetches the submitted context through Executor and answers each item
-with finish. Each request includes a preview of the newest submitted human
-message, up to 1200 Unicode characters with a truncation flag. Captures and full
-history are not repeated in the paste.
-In the all-projects view it uses the selected thread's project. Resolved threads,
-agent-only notes and previously delivered comments are skipped. Existing pending
-requests are delivered without adding copies. With no attached agent, requests
-are saved for delivery. Attaching batches pending queue requests into one
-notification with separate claims. Pending steer requests stay separate and
-preserve delivery order. It reports counts and failures, or that nothing is new.
-Failed requests require explicit retry after inspection. gs always uses queue
-mode, independently of m.
-
-Message headers use full-width highlighted bands, bold uppercase author labels
-and non-italic timestamps. Taller windows add header padding; short windows
-keep single-row bands. The colors follow the active theme. Customize these
-highlight groups to override them: CommentryInboxMessageHeader,
-CommentryInboxMessageHuman, CommentryInboxMessageAgent,
-CommentryInboxMessageTime and CommentryInboxMessageFoldText.
-The latest message from You and the latest agent message start expanded.
-All older messages start folded into one-line author, time and text summaries.
-Consecutive folds stay compact, with one blank row before the next expanded
-message. za toggles a message; zR expands all. Manual fold choices survive
-refreshes and thread switches. Chronological order
-and full message text are preserved. The reply area is never folded.
-
-Replies are edited directly in the thread buffer below the Reply heading.
-Use :write to save a comment, then s to send the saved conversation. Saving
-again with an empty reply does not add a duplicate. Visual r in the source pane
-quotes the selected text with > prefixes and places the cursor beneath it.
-Diff markers remain in quotes; virtual line numbers are not included.
-Visual mc in the conversation quotes the exact selected text. Visual mn opens
-an independent thread composer with that text quoted and retained as a text
-capture linked to the original thread. Save or send explicitly.
-Optional Snacks animations briefly highlight code jump destinations and new
-agent messages. Set vim.g.snacks_animate = false to disable, or use the
-buffer-local equivalent.
-Drafts survive switches and inbox closure within the current Neovim session.
-Dirty replies keep their displayed history fixed until saved. Saving reloads
-new messages. Existing history cannot be changed through :write. Undo edits
-above the reply heading before saving. Failed saves retain the draft.
-The thread buffer keeps normal i/a/u/d/x and other text-editing keys. Filtering,
-resolution and other inbox actions remain available in the list/source panes.
-
-Native window commands that close a panel also close the inbox view. Reopen it
-with :Commentry inbox. Every comparison appears in the source pane with its
-label and author. The conversation begins with its current review summary,
-when present, followed by discussion.
-
-Copied questions and notes can acquire code locations without replacing their
-original text. Agents use attach with a label and a file source snapshot. The
-source includes a project-relative path, one-based first/last lines, the entire
-file's lines and optional filetype, modified and Git metadata. attachment_id
-replaces a previously read location with the same ID. Agent attachments become
-unread without resolving the thread.
-
-Agents may instead attach an excerpt with excerpt_first, the absolute file line
-of lines[0]. first/last remain absolute selection coordinates, contained within
-the excerpt. Omitted excerpt_first means the entire file starts at line 1.
-Unchanged excerpts follow unique code matches. Changed or ambiguous matches
-stay visible as saved excerpts and gf does not guess a destination. Unbound
-Neovim inboxes continue to capture full snapshots automatically.
-
-The source pane contains saved comparisons, every code attachment and original
-context together. The chosen primary comparison appears first and supporting
-evidence starts folded. Without a choice, the first saved comparison stays
-first when more evidence arrives. Comparisons may describe a proposal rather
-than current code. Code sections show current local excerpts or a diff
-labeled Changed locally since attached. Missing files retain a Saved snapshot.
-Original code context and long copied excerpts start folded. Use za to toggle
-sections. Fold choices survive refreshes. There is no comparison mode picker.
-
-Agents use revise to maintain a current review title and summary above the
-discussion. primary_comparison selects a saved comparison by ID. An update
-requires expected_review equal to the current review ID. The original capture
-and chronological messages stay intact. Original findings follow the same
-message-folding policy. They stay expanded if still the latest agent message;
-otherwise they start folded.
-comparison_id replaces an agent's own comparison at its existing ID. Prior
-review and comparison versions remain in history. These updates become unread
-without resolving the conversation or rewriting submitted requests.
-archiveComparison withdraws an agent's own comparison from the active view,
-retaining it in history and clearing its primary selection when needed.
-
-Press gl to jump to a section. gf opens current code for the source section
-under the cursor, in the editing window you came from. Saved comparisons
-without code locations never guess a file. From another panel gf uses the source
-section or the first code location. Changed or ambiguous destinations stay in
-the inbox. Visual r quotes carry the section's location or descriptive label.
-Code buffers show gutter markers for open threads loaded from the inbox.
-The active thread also has a range highlight and short reply preview.
-Markers track edits using cached snapshots. Refresh the inbox for new activity.
-gC in a visited code buffer opens its thread, or a picker when threads overlap.
-It is installed only when the key is free. <Plug>(CommentryThread) supports your
-own mapping.
-
-File captures preserve the entire buffer, including unsaved changes, selected
-range, and available Git HEAD, branch and original blob. The source pane shows
-the relevant surrounding region. Edited selections remain visible as Outdated
-with an approximate diff. Missing files retain the original excerpt. Original
-captures never change. Conversation resolution and location state are separate.
-The conversation is in the middle and source is on the right. Without captured
-text, code or comparisons, the source pane is hidden and only the list and
-conversation remain. Below 140 columns, source stacks below the conversation.
-At 140 columns and above they sit side by side. Resizing adapts the layout,
-including proportions when staying on the same side of the breakpoint.
-Thread selection and refresh preserve manually resized panes.
-Press gy in any inbox panel to copy the selected thread reference. The bound
-view copies workspace, project and thread IDs; the original view copies a
-project path and thread ID. Copying does not send or mark the thread read.
-/ in the list or g/ in any panel finds a conversation. Search previews never
-mark threads read. Tab and Shift-Tab cycle panels in normal mode. gz maximizes
-the current panel; pressing it again restores the layout. Insert-mode editing
-is unchanged. Compact status labels distinguish Draft, Unsent, Queued, Not
-fetched and Awaiting answer. Inbox counters show visible threads and unread activity.
-Key hints live in panel statuslines and ?. NUI provides padded, resizable
-composer and details popups. Commentry does not configure Snacks globally.
-Commentry does not set a colorscheme. Use your normal Neovim configuration to
-inherit its theme and integrations.
-Titles and compact location/status labels keep the inbox scannable. Diffs show
-original/current line numbers and theme-linked addition/deletion highlights.
-Conversation headers emphasize authors with quiet timestamps. Provenance is
-available through i. CommentryInbox highlight groups inherit the colorscheme.
-
-Unread activity is marked *. Incoming messages/attachments/comparisons have an author other
-than You. Own replies do not clear unread activity. List previews never mark a
-thread read. Enter or entering the conversation panel acknowledges only the
-displayed incoming version. New concurrent replies remain unread. Executor reads are
-non-consuming. Use u to toggle read/unread. :Commentry inbox unread opens a
-project filter. The other project filters are read, open, resolved, queued.
-Use :Commentry inbox all then f to filter all projects. A read thread remains
-visible in the unread filter until R or a filter change. External writes refresh
-about every 1.5 seconds in normal mode while the inbox is active, preserving
-selection and scroll position.
-
-S selects an existing Pi or Codex process in Rex, scoped to this project.
-Rex supplies discovery, status and terminal input for the existing agent.
-
-Load the general-purpose actions in Rex init.lua, then rex config reload:
->
-  dofile("/path/to/commentry.nvim/integrations/rex/agents.lua").setup()
-<
-These actions also work independently of Commentry:
->
-  rex do agent_list
-  rex do agent_list project=/absolute/project/path
-  rex do agent_get target=TARGET_ID_FROM_LIST
-  rex do agent_queue target=TARGET_ID_FROM_LIST text='Review this'
-  rex do agent_steer target=TARGET_ID_FROM_LIST text='Also check cancellation'
-  rex do agent_read target=TARGET_ID_FROM_LIST
-  rex do agent_focus target=TARGET_ID_FROM_LIST
-<
-Targets identify session, pane and foreground process. Restarting or replacing
-the agent requires selecting its new target. agent_list filters by an absolute
-directory and descendants. Commentry additionally resolves Git roots. The
-picker prefers agents in the current worktree. If none is found, it shows agents
-in other worktrees of the same repository, excluding separate clones.
-agent_get returns status. agent_read returns terminal text, not a structured
-conversation transcript. OpenCode is not implemented.
-
-Queue and steer both submit immediately, including while working. Codex uses
-Tab for its native queue and Enter for steering. Pi normally uses its native
-extension APIs. Its explicit terminal fallback uses Alt-Enter for follow-ups
-and Enter for steering. An idle agent may start immediately.
-The harness owns scheduling. No Commentry worker waits for idle or starts agents.
-Terminal delivery uses bracketed paste and the submission key in one PTY write.
-Its composer should be clear of unfinished drafts. Native Pi delivery does not
-touch the composer. Blocked, unknown or
-error states require attention before sending. Agent status must be reported by
-the foreground process. Approvals and questions stay in the agent interface.
-
-Customized keybindings can be supplied as terminal byte sequences:
->
-  dofile("/path/to/agents.lua").setup({ adapters = {
-    codex = { queue = "\t", steer = "\r" },
-    pi = { queue = "\27\r", steer = "\r" },
-  } })
-<
-Commentry keeps immutable snapshots, inbox thread IDs and claim IDs. Requests
-include instructions for Executor's finish tool, saving the reply
-and completing the claim atomically. Terminal writes and status changes do not
-complete inbox requests. Pending means locally waiting for delivery, Sent means
-submitted to the harness. Completion does not resolve conversations. Comparisons
-can be attached through the CLI while preserving the original capture.
-
-Sending an unchanged active request shows "Nothing new to send. There are no
-new messages." Without a selected agent, requests remain locally pending.
-Selecting an agent
-or using a to deliver pending requests sends them to its native queue. Press a
-for status, focus, selection or detach. Detaching leaves delivered work intact.
-Failed or partial writes are never replayed automatically. Inspect the agent
-before retrying with t. Sending the same failed snapshot keeps its failure
-visible. A late agent answer can finish its original claim until explicitly
-retried. Cancelling a delivered inbox claim does not remove work
-from the harness's native queue.
-
-Rex clipboard capture:
-Install the binary with mise run install-commentry. Actions extend Rex's PATH
-with ~/.local/bin, REX_BIN_DIR or the managed macOS Rex install directory,
-and standard Homebrew directories so nested rex and nvim commands work.
-In Rex init.lua:
->
-  dofile("/path/to/commentry.nvim/integrations/rex/commentry.lua")
-  rex.bind("ctrl+a>a", "commentry_capture")
-  rex.bind("ctrl+a>shift+a", "commentry_new")
-  rex.bind("ctrl+a>i", "commentry_inbox")
-<
-The first action snapshots the macOS clipboard, reads the originating pane's
-project directory, and opens a temporary New comment tab. Captured text appears
-above a multiline editor using your Neovim configuration and theme. Ctrl-p
-changes project. Ctrl-s saves. Ctrl-d saves and queues. Normal-mode q or :q
-cancels. Saving or cancelling returns to the originating tab. Failed saves
-retain the draft. The second action starts without a clipboard attachment.
-If sending fails after saving, the editor stays open with delivery guidance.
-Ctrl-s closes the saved capture. Inspect the inbox before retrying delivery.
-commentry_inbox reuses Neovim in the current pane or an immediately adjacent
-pane to the left or right in the same Rex window. Otherwise it creates a
-right-hand pane and starts Neovim there. Existing editors use RPC when available,
-otherwise a Normal-mode command.
-Both paths retain unsaved buffers and the working directory. Invoking from
-a recognized agent pane selects that agent for the project without submitting
-pending requests. The equivalent shell command is commentry rex inbox.
-The Lua entry point accepts an explicit project:
->
-  require("commentry.inbox").open(nil, { project = "/path/to/project" })
-<
-The bindings work while Rex is focused, not as OS-wide hotkeys.
-
-The same composer runs with commentry capture --project . or --empty.
-These standalone composers save to the original inbox (v1), even from a
-bound checkout. Use :Commentry inbox all to find them, or use Neovim's
-:Commentry capture-text + and :Commentry new-thread for bound v2 captures.
-commentry rex capture opens it in Rex using REX_SESSION and REX_BLOCK.
-Use --client when several Rex apps are connected. The rex executable must be
-on PATH. Capture currently requires local macOS and Neovim 0.10+.
-
-Existing session commands:
->
-  commentry agent --project . list
-  commentry agent --project . attach TARGET_ID_FROM_LIST
-  commentry agent --project . status
-  commentry agent --project . dispatch
-  commentry agent --project . dispatch --thread t-THREAD --queue-id e-REQUEST
-  commentry agent --project . dispatch-batch --queue-id e-REQUEST --queue-id e-OTHER
-  commentry agent --project . steer t-THREAD
-<
-Pass both IDs to dispatch one saved request through the selected local agent.
-There is one selected existing session per project. Selection is independent
-of delivered work. All discovery and delivery go through the Rex actions.
-Agent payloads retain original first/last selection coordinates. excerpt_first
-maps lines[0] to the original file line in a focused excerpt.
-
-The Executor Commentry app owns the shared inbox in its SQLite database.
-Neovim, Pi and the local runtime adapter call its MCP tools through the
-official Executor CLI. Install executor and add it to PATH. Sign in to the
-host where the app is deployed under the slug commentry:
->
-  executor login --host https://YOUR_EXECUTOR
-  executor search --namespace commentry
-<
-Approve the browser link and code printed by login. Executor manages credentials.
-The clients use the selected host. You can set EXECUTOR_HOST in the client
-environment when using multiple hosts.
-
-The local commentry binary resolves worktree context, captures text, opens Rex
-panes and delivers to existing agents. From a source checkout, run mise install
-and mise run setup_executor for the build checks before mise run install-commentry.
-Use commentry context --project . to resolve the canonical project and local
-runtime directory. COMMENTRY_INBOX_DIR and --directory select this runtime
-directory, which includes Pi receiver context. Neovim and Pi need the same
-value for native delivery when you set it.
-
-To import a previously exported legacy inbox:
->
-  executor call tools.commentry.migration.import --input-file inbox-backup.json
-<
-Import preserves IDs, timestamps, captures and history. Conflicts abort the
-batch.
-
-Agents discover the installed Commentry app in Executor codemode. Its native
-tools are publish, publications.read, requests.read, requests.context, list, read, create, reply, finish,
-attach, comparison, archiveComparison, revise, resolve, readState,
-changes and revision. finish atomically replies and completes the supplied
-claim_ids without resolving the thread. reply only adds a comment. The packaged
-commentry skill describes the flow. Local canonical checkout paths remain the
-project identities; different machines' paths are not automatically linked.
-
-publish atomically saves 1 to 25 independent topics with current summaries and
-evidence. Supply project, request_id, author and items. Each item has a unique
-key, title and body, with optional source, attachments and comparisons.
-Comparison keys are local to the item; primary_comparison selects one by key.
-The response maps topic keys to saved thread/evidence IDs without echoing code.
-There is no need to create then revise each new thread separately.
-
-Persist the manifest and request_id before submitting. publications.read looks
-up a completed receipt by project/request_id. If a response is lost, retry only
-the exact original ID and payload. That returns the original IDs without
-overwriting later replies or creating copies. Changed content at the same ID
-is rejected. A missing status while an earlier call runs does not prove failure.
-All topics commit together or none do. Executor approval/input pauses still use
-resume rather than repeating the publication.
-
-For delivered comments, requests.read accepts the exact project and items from
-the notification. It returns five claims per page and up to 2000 Unicode
-characters per context. next_cursor continues the batch; requests.context uses
-context.next_offset to continue one request. History and source sections expose
-more submitted context. Comparison sections expose current enrichment. Later
-replies never enter the saved submission. Inactive claims return status only.
-Full read remains available for explicit complete-thread inspection.
-requests.read is a mutation that acknowledges only returned active claims.
-It returns acknowledged_at, bounded recent_history, available sections and the
-current latest_activity and submitted_activity message IDs, separate from frozen
-submitted context.
-Acknowledgement does not alter human read state, completion or resolution.
-
-Submitted / Not acknowledged means the agent has not fetched the request.
-Fetched / Awaiting answer means context was fetched, not that work has begun.
-Press gn to notify again with the same claim and saved submission. When changing
-agents, explicitly choose handoff, invalidating the old claim before dispatch.
-Late completion using the old claim is rejected. A reminder cannot guarantee
-that an agent will not independently repeat effects.
->
-  commentry agent --project . notify t-THREAD --queue-id e-REQUEST
-  commentry agent --project . notify t-THREAD --queue-id e-REQUEST --handoff
-<
-The requests.read tool acknowledges fetched claims. Reply and finish accept
-a durable request_id. Exact retries return the original
-receipt without duplicating the answer; changed content at that ID is rejected.
-Finish atomically saves the answer and completes claims without resolving.
-Keep answers in the originating inbox thread, not only terminal chat.
-When wrapping MCP, emit checked execution.value, avoiding duplicated envelopes.
-
-Native Pi integration uses the local integrations/pi package:
->
-  mise run install-commentry
-  pi install /absolute/path/to/commentry.nvim/integrations/pi
-<
-Restart Pi or use /reload. Install the shared skills/commentry skill if needed.
-The extension exposes the commentry tool through the official Executor CLI and
-briefs connected interactive/RPC sessions to use the inbox proactively. The
-local Commentry CLI supplies project context and opens the inbox through Rex.
-
-In Rex, a private Unix socket connects delivery to Pi's native follow-up or
-steering API. The CLI validates target, session, project and inbox directory.
-Native submission errors never trigger terminal fallback. Pi now needs the
-extension by default. Set COMMENTRY_PI_TRANSPORT=rex for an explicit terminal
-fallback. Codex still uses Rex. Threads are not bound to Pi sessions.
-Optional session_activity entries trace acting Pi sessions across mutations
-and active request fetches, separately from the delivery target. Entries retain
-action, timestamp, event/message ID and applicable claim IDs. Native Pi tools
-supply their current session automatically. Direct Executor mutations and
-requests.read accept session = { harness = "pi", id = "<actual session ID>" }.
-Missing and historical identities remain unknown. Read-only inspection is
-not logged. Identity is caller provenance, not authentication or working status.
-Full thread reads expose the log. For a delivered request, requests.context
-section "sessions" provides paginated activity using next_offset. Recorded IDs
-can be inspected with evaler session show SESSION_ID or searched using
-evaler session search SESSION_ID --query "phrase" when locally available.
-Commentry does not upload transcripts. Retries preserve original attribution
-and repeated fetches from one session do not add duplicate claim visits.
-The socket closes on session shutdown, switch and reload. Outside Rex, the
-extension does not expose a receiver for external agent selection.
-
-On Pi 1.7+ use /threads inbox or /threads cards in a checkout bound with
-:Commentry inbox bind. /threads reuses the last layout in the Pi process.
-The view starts the local commentry helper on first use per session, using
-existing Executor sign-in. It reuses its connection across view changes and
-closes it on session switch, reload, or exit. Recent conversations are
-cached for the bound project in memory. Switching threads fetches only the
-conversation if needed. The view checks for updates when Pi finishes a turn
-with work outstanding and polls for changes from other clients.
-
-Parked cards leave the Main editor active. In fullscreen mode, click a card
-or its conversation to focus it. Click the Main composer to type there with
-the docked conversation still open. Click the Cards header if the composer
-is covered. F8 switches focus and parks the conversation on returning to
-Main. Both drafts are kept. Arrows switch threads, z changes the conversation
-size, and Esc steps back to the parked cards. /threads close hides the stack
-from Main. n starts a thread (title first, then body), r replies, Enter
-saves, and Esc keeps a private draft. s sends one ready thread; S sends all
-ready threads in the current view. t steers explicitly. d delivers saved
-unclaimed work already routed to the session. Executor saves and claims work
-before Pi queues it in the current session, even outside Rex. p switches
-between project threads and threads saved or submitted here. m marks the
-whole thread version read, including saved evidence. x resolves or reopens
-it. Edit drafts saved from Neovim in Neovim. Pi shows the 25 most recent
-messages; use Neovim for older history and saved evidence.
-A custom COMMENTRY_INBOX_DIR must match in Pi and Neovim.
-COMMENTRY_EXECUTABLE selects the extension's CLI; it otherwise prefers
-~/.local/bin/commentry, then PATH. COMMENTRY_PI_RUNTIME_DIR overrides the
-private /tmp/commentry-pi-UID socket directory.
-/commentry opens the Neovim inbox through Rex. Detailed guidance stays in the
-Commentry skill. Plannotator remains optional per session:
->
-  pi -e npm:@plannotator/pi-extension
-<
-Do not duplicate reports or questions into both inboxes by default.
-
-Use executor call for persistent operations. For example:
->
-  executor call tools.commentry.read --input '{"thread":"t-THREAD"}'
-  executor call tools.commentry.changes --input '{"cursor":0}'
-  executor call tools.commentry.rpc --input '{"action":"queue","thread":"t-THREAD"}'
-<
-A completed call includes execution.ok and execution.value.ok. Check both
-before using execution.value.value. A paused call returns a request ID for
-executor resume. Save the cursor from changes to continue from the latest
-page. Neovim polls for committed revisions while the inbox is idle.
-readState with read=true and seen=e-VERSION acknowledges the version displayed.
-read=false marks unread. Author labels describe attribution.
-
-Read docs/backend-architecture.md for Executor and client ownership rules.
-Bound Pi and Neovim inboxes require the current local commentry CLI and v2
-Executor deployment (integrations/executor/README.md).
-They use the same helper to keep an Executor connection warm. Unbound project
-inboxes and the original all and named views still use the original MCP tools.
+Commentry provides an inbox for comments on files, copied text, and Git diffs.
+You can discuss a thread and send work to an existing agent.
 
 INSTALL                                           *commentry.install*
 
-Required dependencies:
-    Neovim 0.10+, nui.nvim, the official Executor CLI, the local Commentry
-    CLI and the Commentry Executor app. Add "MunifTanjim/nui.nvim" to your
-    plugin manager dependencies. Run executor login --host ORIGIN.
+Required dependencies: Neovim 0.10+, nui.nvim, the Executor CLI, the local
+Commentry CLI, and the Commentry Executor app. See the repository README for
+installation and Executor sign-in.
 
-Optional integrations:                           *commentry.dependencies*
-    diffview.nvim for capture from Git changes.
-    snacks.nvim for fuzzy conversation search with Markdown previews.
-    Without Snacks, search uses your configured vim.ui.select provider.
-    Rex for external capture and delivery to existing agent panes.
+Optional integrations:                            *commentry.dependencies*
+- diffview.nvim captures comments from Git diffs.
+- snacks.nvim provides fuzzy conversation search and optional animations.
+- Rex connects Commentry to existing agent sessions and clipboard capture.
 
 SETUP                                             *commentry.setup*
->
-    require("commentry").setup({
-      diffview = { enabled = true, auto_attach = true },
-      keymaps = {
-        add_comment = "mc",
-        add_range_comment = "mc",
-        list_comments = "ml",
-      },
-    })
+
+A plugin manager can call setup with the defaults: >
+
+    require("commentry").setup({})
 <
-DIFFVIEW AND AGENTS                                *commentry.agent*
+Bind the checkout to a workspace project, then open the inbox: >
 
-:Commentry open [arguments] opens Diffview. Direct :DiffviewOpen also attaches
-Commentry when auto_attach is enabled. Both sides save to the shared inbox,
-including staged, base, deleted and renamed file versions. Captures retain the
-displayed text, path and revision. Empty and binary sides cannot be captured.
+    :Commentry inbox bind
+    :Commentry inbox
+<
+Without IDs, binding prompts you to select a workspace and project when needed.
+For automation, use: >
 
-mc opens the inbox composer. Visual mc captures the selected lines. Ctrl-s
-saves to the inbox. Persistent boxed multiline comment cards appear below the
-code, with range gutter marks and subtle line highlighting. Cards follow the
-latest reply. gC opens the full thread.
-ml opens the project inbox. All replies, resolution, read state and Rex delivery
-use that same inbox. Changed and missing locations remain saved conversations.
-Sidekick and the separate draft-review handoff have been removed.
+    :Commentry inbox bind WORKSPACE_ID PROJECT_ID [IDENTITY]
+<
+Binding is local to the worktree or directory. :Commentry inbox unbind removes
+the binding without deleting or moving conversations.
 
-KEYMAP CONFIG                                     *commentry.keymaps*
+INBOX                                             *commentry.inbox*
 
-setup() installs global_keymaps in normal buffers and Diffview.
-Set vim.g.mapleader before setup(). Defaults:
+:Commentry comment
+    Comment on the current line. Use a command range to capture multiple lines.
+    Ctrl-s or normal-mode Enter saves. Normal-mode Esc, q, or Ctrl-c cancels.
+    Insert-mode Esc returns to normal mode.
 
-    add_comment       <leader>cc  Normal, comment on current line
-    add_range_comment <leader>cc  Visual, comment on selected lines
-    edit_comment      <leader>ce  Normal, edit pending comment at cursor
-    new_thread        <leader>cn  Normal, unanchored project thread
-    inbox             <leader>ci  Normal, project inbox
-    unread            <leader>cu  Normal, project unread inbox
-    all_projects      <leader>ca  Normal, inbox across all projects
-    clipboard         <leader>cp  Normal, comment on clipboard text
-    open_diff         <leader>cd  Normal, open Diffview
->
+:Commentry capture-text [register]
+    Comment on copied text. The default is the unnamed register. Use + for
+    the system clipboard when a clipboard provider is available.
+
+:Commentry new-thread
+    Start a project conversation without captured text. Inside the inbox, n
+    starts a new conversation.
+
+:Commentry inbox [unread|read|open|resolved|queued]
+    Open the project inbox. The default view excludes resolved threads.
+    :Commentry inbox THREAD_ID opens a workspace thread in a bound checkout.
+
+New comments are pending until sent. In the inbox, ge edits a pending comment
+and gd discards it after confirmation. Saving does not send it. Press s to send
+one thread or gs to send new project comments. Sending freezes the pending
+comment, even if delivery fails. Later messages are replies.
+
+Inbox keys:
+    j, k       Select a thread.
+    r          Edit a pending comment or reply.
+    :write     Save a reply. Press s to send after saving.
+    s, gs      Send one thread or new project comments.
+    S          Select an existing agent.
+    m          Choose queue or steer.
+    t          Retry after inspecting partial work.
+    x          Resolve or reopen a thread.
+    u          Toggle read state.
+    f          Choose a filter.
+    /, g/      Search from the list or any panel.
+    gy         Copy a thread reference.
+    gl, gf     Select a source section or open its file.
+    za, zR     Toggle a fold or expand all folds.
+    e          Expand or collapse source context.
+    i          Inspect capture and Git details.
+    R          Refresh.
+    ?          Show all inbox keys.
+    q          Close the inbox.
+
+Select text in the source pane and press r to quote it in a reply. In the
+conversation pane, visual mc quotes selected text and visual mn starts a new
+thread with that text. Unsaved replies survive thread switches and closing the
+inbox during the current Neovim session. Saved history cannot be edited through
+the reply buffer.
+
+Resolving marks displayed activity read. Reopening preserves read state. New
+activity can make a resolved thread unread again. Search previews and copying a
+thread reference do not mark it read.
+
+COMMANDS                                          *commentry.commands*
+
+    :Commentry inbox       Open the inbox.
+    :Commentry comment     Capture a line or range.
+    :Commentry edit        Edit a pending comment at the cursor.
+    :Commentry capture-text [register]
+                           Capture copied text.
+    :Commentry new-thread  Start a conversation without a capture.
+    :Commentry open [args] Open Diffview with optional arguments.
+    :Commentry diagnostics Show connection and plugin diagnostics.
+    :Commentry help        Open this help.
+
+KEYMAPS                                           *commentry.keymaps*
+
+setup() installs these global_keymaps in normal buffers and Diffview:
+
+    add_comment        <leader>cc  Normal
+    add_range_comment  <leader>cc  Visual
+    edit_comment       <leader>ce  Normal
+    new_thread         <leader>cn  Normal
+    inbox              <leader>ci  Normal
+    unread             <leader>cu  Normal
+    all_projects       <leader>ca  Normal
+    clipboard          <leader>cp  Normal
+    open_diff          <leader>cd  Normal
+
+Set vim.g.mapleader before setup(). To change or disable a mapping: >
+
     require("commentry").setup({
       global_keymaps = { inbox = "<leader>ci", clipboard = "" },
     })
 <
-Empty strings disable individual mappings. Existing mappings are preserved
-with a warning. Repeating setup() removes only old mappings still owned by
-Commentry, then applies the new configuration. Descriptions support keymap
-discovery tools such as which-key without requiring them.
-Inbox-local mappings remain unchanged.
+Existing mappings are preserved. An empty string disables a Commentry mapping.
 
-Use <leader>ce or :Commentry edit on a commented line to edit an unsent
-comment's text. The start or any line within the range works in ordinary
-buffers and Diffview. Overlapping threads offer a picker. The saved range and
-original capture are preserved. Sent comments use replies instead.
+Diffview file buffers also use these keymaps:
 
-Ordinary file buffers show persistent comment cards and range marks too.
-Saving a comment refreshes the cards. Locations follow unchanged code through
-unsaved edits. gC at a marked line opens its conversation. Resolved threads
-are hidden unless selected in the inbox. Both surfaces use the appearance
-settings under diffview.comment_cards and diffview.comment_ranges.
+    add_comment        mc  Normal
+    add_range_comment  mc  Visual
+    list_comments      ml  Normal
 
-The existing keymaps options are optional Diffview buffer-local shortcuts:
+Set individual keys under keymaps, or use an empty string to disable them.
+Set diffview.auto_attach = false to disable automatic Diffview attachment.
+Use gC to open a thread at a marked line.
 
-    add_comment       mc    Normal, capture current line
-    add_range_comment mc    Visual, capture selected range
-    list_comments     ml    Normal, open project inbox
+AGENT DELIVERY                                    *commentry.agent*
 
-Empty strings disable a mapping. Set diffview.auto_attach=false to disable
-Diffview integration. These mappings only attach to Diffview file buffers.
+In Rex, load the agent actions and reload the Rex configuration: >
 
-Visual settings under diffview:
-    comment_cards.max_width       76
-    comment_cards.max_body_lines  6
-    comment_cards.show_markers    true
-    comment_ranges.enabled        true
-    comment_ranges.line_highlight true
+    dofile("/path/to/commentry.nvim/integrations/rex/agents.lua").setup()
+<
+Select a running Pi or Codex session with S in the inbox. Queue sends a
+follow-up; steer submits directly. Check the agent before retrying uncertain
+or failed delivery. Submitting to an agent is not proof that it read or
+answered the request. Cancelling a request cannot remove work already sent to
+an agent's queue.
 
-Long cards show a continuation hint. gC opens the full conversation. Card and
-range highlights follow the current theme.
+For Pi, install the local Commentry CLI and the extension: >
 
-COMMANDS                                          *commentry.commands*
+    mise run install-commentry
+    pi install /absolute/path/to/commentry.nvim/integrations/pi
+<
+Restart Pi or run /reload. Pi 1.7+ can open a bound project with /threads inbox
+or /threads cards. Use /threads close to hide the view. Pi shows the 25 most
+recent messages; use Neovim for older messages and saved evidence.
 
-    :Commentry inbox [all|unread|read|open|resolved|queued]
-    :Commentry inbox named <name>
-    :Commentry comment
-    :Commentry capture-text [register]
-    :Commentry new-thread
-    :Commentry open [arguments]
-    :Commentry diagnostics
-    :Commentry help
-
-PENDING REVIEWS
-
-New Neovim comments and project threads are pending until sent. Saving keeps
-these comments editable without queuing delivery. In the inbox, ge edits and
-gd discards a pending comment after confirmation. r also edits pending comments.
-s sends one thread; gs sends new project comments. Queuing freezes the comment,
-even if delivery fails or is cancelled. Afterwards r adds replies. Edits never
-change captured source. Existing conversations are not converted to pending.
+Pi normally uses native delivery. Set COMMENTRY_PI_TRANSPORT=rex for an
+intentional terminal fallback. Native delivery errors never trigger fallback.
+The Pi extension and Neovim must use the same COMMENTRY_INBOX_DIR when set.
+Install the shared Commentry skill for agent request and recovery instructions.
 
 PERSISTENCE                                       *commentry.persistence*
 
-All conversations live in the configured Executor inbox. Captures are immutable,
-thread IDs survive source changes and resolution is independent of location.
-The branch-scoped commentry.json store is no longer loaded or written. Existing
-~/.commentry files remain untouched. There is no automatic import. The old draft
-picker, types, reviewed-file tracking and export commands have been removed.
+Executor stores conversations and immutable captures. A workspace file capture
+contains the selection and up to 16 nearby lines on each side. It can include
+Git provenance and a focused Diffview patch. A selection must fit in one
+256 KiB artifact. Unsaved text remains part of the capture.
 
-TROUBLESHOOTING                               *commentry.troubleshooting*
+TROUBLESHOOTING                                   *commentry.troubleshooting*
 
-Run :checkhealth commentry for CLI readiness. Configure Executor before capture.
-Use :Commentry diagnostics for the selected connection directory and executable.
-Changed or deleted source remains in the inbox. Agents may attach current code
-without replacing the original capture. Delivery uses existing Rex agent panes.
+Run :checkhealth commentry and :Commentry diagnostics. Confirm that commentry
+and executor are on PATH and that Executor is signed in to the correct host.
+Inspect the agent session before retrying delivery.
 
 =============================================================================
 vim:tw=78:ts=8:noet:ft=help:norl:

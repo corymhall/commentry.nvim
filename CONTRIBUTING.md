@@ -1,26 +1,25 @@
 # Contributing
 
-## Workflow
+## Make a change
 
-1. Create a focused branch.
-2. Make scoped changes with tests/docs updates where relevant.
-3. Run local validation:
+1. Create a branch for the change.
+2. Update the code, tests, and documentation as needed.
+3. Run the local checks:
    - `mise run format`
    - `mise run lint`
    - `mise run test`
    - `mise run health`
-4. Open a PR using `.github/pull_request_template.md`.
+   - `mise run docs`
+4. Open a pull request using `.github/pull_request_template.md`.
 
-## AI-Assisted Contributions
+## AI-assisted contributions
 
-- Follow `AGENTS.md` as the source-of-truth contract.
-- Keep edits limited to requested scope; do not touch unrelated files.
-- Report exact validation commands run and pass/fail status.
-- Escalate when behavior/API compatibility changes are required.
+Follow `AGENTS.md` when an agent works on this repository. Keep changes within
+the requested scope. Report each validation command and its result. Escalate
+changes that require an incompatible behavior or API change.
 
-## Docs Note
+## Documentation
 
-`mise run docs` validates the manually maintained release docs surface
-(`README.md` + `doc/commentry.txt` help tags/public command coverage). If a
-change affects user-facing behavior, update those docs directly and rerun the
-docs task.
+Maintain `README.md` and `doc/commentry.txt` by hand. Update both when
+user-facing behavior changes. `mise run docs` validates help tags and public
+command coverage.
