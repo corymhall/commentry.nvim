@@ -94,23 +94,22 @@ function M.setup()
       local project = require("commentry.inbox.source").project()
       local ok, err = require("commentry.inbox.v2").unbind(project)
       if ok then
-        Util.info("Checkout unbound. Reopen :Commentry inbox to use the original project inbox")
+        Util.info("Checkout unbound. Reopen :Commentry inbox to resolve the automatic destination")
       else
         Util.error(err)
       end
       return
     end
     if #scope == 36 and scope:match("^[%x%-]+$") then
-      require("commentry.inbox").open(nil, { thread = scope, require_v2 = true })
+      require("commentry.inbox").open(nil, { thread = scope, whole = true })
       return
     end
-    local name = scope:match("^named ([a-z0-9][a-z0-9_-]*)$")
-    if name and #name <= 64 then
-      require("commentry.inbox").open(nil, { inbox = name })
+    if scope == "project" then
+      require("commentry.inbox").open(nil, { whole = true })
       return
     end
-    if not vim.tbl_contains({ "", "all", "unread", "read", "open", "resolved", "queued" }, scope) then
-      Util.error("Use :Commentry inbox [all|unread|read|open|resolved|queued] or :Commentry inbox named <name>")
+    if not vim.tbl_contains({ "", "unread", "read", "open", "resolved", "queued" }, scope) then
+      Util.error("Use :Commentry inbox [project|unread|read|open|resolved|queued]")
       return
     end
     require("commentry.inbox").open(scope)

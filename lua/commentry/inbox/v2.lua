@@ -2,10 +2,13 @@ local Evidence = require("commentry.inbox.v2_evidence")
 local Executor = require("commentry.executor")
 local M = {}
 
-local function state_path(checkout, scope)
+local function state_path(checkout, scope, whole)
   local key = { checkout }
   if scope then
     key = { checkout, scope.workspace, scope.project_id, scope.identity or "" }
+    if scope.worktree_id then
+      key[#key + 1] = whole and "whole-project" or scope.worktree_id
+    end
   end
   local name = (scope and "progress-" or "binding-") .. vim.fn.sha256(vim.json.encode(key)) .. ".json"
   return vim.fs.joinpath(vim.fn.stdpath("state"), "commentry", "v2", name)
@@ -49,7 +52,7 @@ end
 function M.call(scope, route, input, done)
   input = vim.tbl_extend("force", {}, input)
   input.workspace, input.identity = scope.workspace, scope.identity
-  return Executor.call("v2." .. route, input, nil, done)
+  return Executor.call("v2." .. route, input, done)
 end
 
 local function collect(scope, route, input, first_page, done, current)
@@ -111,6 +114,7 @@ end
 function M.catalog(scope, request, members, done)
   local input = {
     project_id = scope.project_id,
+    worktree_id = not request.whole and scope.worktree_id or nil,
     after = request.after,
     paths_after = request.paths_after,
     thread_id = request.requested,
@@ -137,7 +141,7 @@ function M.catalog(scope, request, members, done)
     collect(
       scope,
       "threads.list",
-      { project_id = scope.project_id, limit = 100 },
+      { project_id = scope.project_id, worktree_id = input.worktree_id, limit = 100 },
       result.catalog,
       function(threads, failure)
         if not threads then
@@ -236,6 +240,7 @@ function M.summary(thread, checkout, scope)
     workspace = scope,
     title = one_line(thread.title),
     project = checkout,
+    worktree_id = type(thread.worktree_id) == "string" and thread.worktree_id or nil,
     resolved = thread.resolved,
     unread = thread.unread,
     incoming = thread.last_change,
@@ -289,7 +294,8 @@ function M.create(scope, input, key)
   local args = {
     key = key,
     title = M.title(input.body),
-    project_id = scope.project_id,
+    project_id = not scope.checkout and scope.project_id or nil,
+    checkout = scope.checkout,
     pending = input.pending,
     message = { body = input.body },
     origin = origin and { thread_id = origin } or nil,
@@ -299,7 +305,7 @@ function M.create(scope, input, key)
   if result and patch_warning then
     require("commentry.util").warn(patch_warning)
   end
-  return result and result.id or nil, err
+  return result and result.id or nil, err, result
 end
 
 function M.change(scope, thread, input)
@@ -360,7 +366,7 @@ local function location_rows(scope, checkout, items)
 end
 
 function M.locations(scope, checkout, path, done)
-  local input = { project_id = scope.project_id, limit = 8, path = path }
+  local input = { project_id = scope.project_id, worktree_id = scope.worktree_id, limit = 8, path = path }
   M.call(scope, "threads.locations", input, function(page, err)
     if not page then
       done(nil, err)
@@ -387,6 +393,41 @@ function M.lookup(checkout)
     return nil, "Invalid v2 workspace or project binding"
   end
   return scope
+end
+
+function M.automatic(checkout, provision, done)
+  local args = { "scope", "--project", checkout }
+  if provision then
+    args[#args + 1] = "--provision"
+  end
+  local function normalize(scope, err)
+    if scope and scope.checkout then
+      if scope.worktree_id and scope.project_id then
+        local bound, binding_err = M.lookup(checkout)
+        if bound or binding_err then
+          return bound, binding_err
+        end
+        write(state_path(checkout), scope)
+      end
+      scope.worktree_id = scope.worktree_id or scope.checkout.worktree_key
+    end
+    return scope, err
+  end
+  local command = require("commentry.inbox.store").command
+  if done then
+    return command(args, nil, function(scope, err)
+      done(normalize(scope, err))
+    end)
+  end
+  return normalize(command(args))
+end
+
+function M.save_automatic(checkout, scope, result)
+  local saved = vim.tbl_extend("force", scope, {
+    project_id = result.project_id,
+    worktree_id = result.worktree_id,
+  })
+  return write(state_path(checkout), saved)
 end
 
 function M.choose_project(bind, report_error)
@@ -465,14 +506,14 @@ function M.unbind(checkout)
   return ok or code == "ENOENT", code ~= "ENOENT" and err or nil
 end
 
-function M.progress(checkout, scope)
-  return read(state_path(checkout, scope))
+function M.progress(checkout, scope, whole)
+  return read(state_path(checkout, scope, whole))
 end
 
 -- Bindings and progress have separate files so a running view cannot replace
 -- a new checkout binding while persisting its previous scope's cursor.
-function M.save_progress(checkout, scope, progress)
-  return write(state_path(checkout, scope), progress)
+function M.save_progress(checkout, scope, progress, whole)
+  return write(state_path(checkout, scope, whole), progress)
 end
 
 function M.key()

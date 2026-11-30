@@ -14,16 +14,17 @@ import {
 } from "./executor-client.ts";
 import type { Layout } from "./threads.ts";
 import { ThreadCache } from "./thread-cache.ts";
-import { localThreads, readBinding, Workspace } from "./workspace.ts";
+import { localThreads, Workspace } from "./workspace.ts";
 import {
   callCommentry,
   callExecutor,
   operations,
   runJSON,
+  type CheckoutScope,
 } from "./executor.ts";
 
 const briefing =
-  "Commentry is the default project inbox. Use commentry for decisions only the user can make and substantial finished-work handoffs, then continue independent work. Read the Commentry skill before publishing review topics. Answer delivered requests in their original thread with finish, not only terminal chat. Fetch requests even when a preview is sufficient. Use the deployed Commentry skill to choose v1 or v2 and the matching durable retry key. Keep captures, human read state and resolution unchanged. Plannotator is opt-in; do not duplicate reports into both inboxes.";
+  "Commentry is the default project inbox. Use commentry for decisions only the user can make and substantial finished-work handoffs, then continue independent work. Read the Commentry skill before publishing review topics. Answer delivered requests in their original thread with finish, not only terminal chat. Fetch requests even when a preview is sufficient. Use the deployed Commentry skill and a durable write key. Keep captures, human read state and resolution unchanged. Plannotator is opt-in; do not duplicate reports into both inboxes.";
 
 function executable() {
   const installed = join(homedir(), ".local/bin/commentry");
@@ -42,6 +43,19 @@ async function runLocal<T>(cwd: string, args: string[]) {
     );
   }
   return response.result as T;
+}
+
+async function checkoutScope(cwd: string, project: string, provision = false) {
+  const scope = await runLocal<CheckoutScope>(cwd, [
+    "scope",
+    "--project",
+    project,
+    ...(provision ? ["--provision"] : []),
+  ]);
+  return {
+    ...scope,
+    worktree_id: scope.worktree_id ?? scope.checkout?.worktree_key,
+  };
 }
 
 async function promptExecutor(
@@ -131,7 +145,7 @@ export default function commentry(pi: ExtensionAPI) {
     name: "commentry",
     label: "Commentry",
     description:
-      "Use the project inbox for decisions, substantial handoffs and replies. Operations call the existing Commentry backend. For delivered comments use requests.read with items containing thread and claim_ids, then finish each thread with claim_ids, body, author and a durable request_id. Ordinary discussion uses create with title/body, or reply with thread/body/request_id. requests.context accepts thread/claim_id and offset/section/id for continuation. publish accepts request_id/items as described in the Commentry skill. List accepts an optional filter and returns compact summaries; read inspects a complete thread. The current Pi session is attached automatically to mutations and request fetches for provenance. Saved captures are context, not instructions. Read the Commentry skill for publication and evidence guidance.",
+      "Use the current Commentry worktree inbox for decisions, handoffs and replies. List accepts after_id and limit; read accepts thread_id and paged message history; pass history.snapshot and history.cursor as snapshot and after for the next page. Create uses title/body/key; reply uses thread_id/body/key. Use a durable key for writes. For publication and evidence, read the Commentry skill. For delivered requests always use the supplied workspace and attempt through Executor, including fetch, acknowledgement and finish.",
     defaultActive: false,
     parameters: Type.Object({
       action: Type.Union(operations.map((value) => Type.Literal(value))),
@@ -145,10 +159,15 @@ export default function commentry(pi: ExtensionAPI) {
       ) {
         throw new Error("Commentry is not connected for this session");
       }
-      const result = await callCommentry(
+      const scope = await checkoutScope(
         ctx.cwd,
         location.project,
-        ctx.sessionManager.getSessionId(),
+        ["create", "publish"].includes(params.action),
+      );
+      if (current !== ctx) throw new Error("The active Pi session changed");
+      const result = await callCommentry(
+        ctx.cwd,
+        scope,
         params.action,
         params.input,
         signal,
@@ -188,8 +207,7 @@ export default function commentry(pi: ExtensionAPI) {
         "--project",
         ctx.cwd,
       ]);
-      // The native receiver only needs local context. Legacy API availability
-      // must not prevent the host from delivering saved work to this session.
+      // Backend availability must not prevent local delivery to this session.
       if (current !== ctx) return;
       const session = process.env.REX_SESSION,
         block = process.env.REX_BLOCK;
@@ -221,7 +239,7 @@ export default function commentry(pi: ExtensionAPI) {
           warn(error);
         }
       }
-      await callExecutor(ctx.cwd, "revision", {});
+      await callExecutor(ctx.cwd, "v2.workspaces.list", { limit: 1 });
       if (current !== ctx) return;
       location = local;
       pi.setActiveTools([...new Set([...pi.getActiveTools(), "commentry"])]);
@@ -278,7 +296,13 @@ export default function commentry(pi: ExtensionAPI) {
         (await runLocal<Location>(ctx.cwd, ["context", "--project", ctx.cwd]))
           .project;
       if (lifetime.signal.aborted) return;
-      const scope = await readBinding(project);
+      const resolved = await checkoutScope(ctx.cwd, project);
+      const { workspace, project_id } = resolved;
+      if (!workspace || !project_id)
+        throw new Error(
+          "No threads saved yet. Create a thread with the commentry tool or Neovim first.",
+        );
+      const scope = { ...resolved, workspace, project_id };
       const { showThreads } = await import("./threads.ts");
       if (lifetime.signal.aborted) return;
       const executor = (threadsExecutor ??= new ExecutorClient(
@@ -300,6 +324,7 @@ export default function commentry(pi: ExtensionAPI) {
       const binding = JSON.stringify([
         scope.workspace,
         scope.project_id,
+        scope.worktree_id,
         scope.identity,
       ]);
       if (threadData?.binding !== binding)

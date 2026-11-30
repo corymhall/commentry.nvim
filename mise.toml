@@ -97,19 +97,15 @@ run = "node --import ./tests/executor_loader.mjs --disable-warning=ExperimentalW
 
 [tasks.format_executor]
 description = "Format Executor TypeScript sources"
-run = "integrations/executor/node_modules/.bin/prettier --write 'integrations/executor/*.{ts,json}' 'tests/executor*.ts' tests/executor_loader.mjs scripts/agent-trial.ts 'integrations/pi/*.{ts,json}' 'tests/pi*.ts' scripts/pi-smoke.mjs"
+run = "integrations/executor/node_modules/.bin/prettier --write 'integrations/executor/*.{ts,json}' 'tests/executor*.ts' tests/executor_loader.mjs 'integrations/pi/*.{ts,json}' 'tests/pi*.ts' scripts/pi-smoke.mjs"
 
 [tasks.lint_executor]
 description = "Type-check and check formatting of the Executor app"
 run = """
-integrations/executor/node_modules/.bin/prettier --check 'integrations/executor/*.{ts,json}' 'tests/executor*.ts' tests/executor_loader.mjs scripts/agent-trial.ts 'integrations/pi/*.{ts,json}' 'tests/pi*.ts' scripts/pi-smoke.mjs
+integrations/executor/node_modules/.bin/prettier --check 'integrations/executor/*.{ts,json}' 'tests/executor*.ts' tests/executor_loader.mjs 'integrations/pi/*.{ts,json}' 'tests/pi*.ts' scripts/pi-smoke.mjs
 integrations/executor/node_modules/.bin/tsc --ignoreConfig --noEmit --strict --skipLibCheck --module nodenext --moduleResolution nodenext --target es2022 integrations/executor/index.ts
 """
 
-
-[tasks.agent_trials]
-description = "Run isolated Commentry consumer trial fixtures"
-run = "node --import ./tests/executor_loader.mjs --disable-warning=ExperimentalWarning scripts/agent-trial.ts"
 
 [tasks.test_pi]
 description = "Test Pi tool calls, the shared Executor client and the private local receiver"

@@ -143,7 +143,7 @@ describe("review presentation", function()
     assert.is_true(ok, tostring(err))
   end)
 
-  it("shows the current review and folds an original finding when a newer agent message exists", function()
+  it("folds an earlier agent message when a newer one exists", function()
     local buf = vim.api.nvim_create_buf(false, true)
     local win = vim.api.nvim_get_current_win()
     local previous = vim.api.nvim_win_get_buf(win)
@@ -151,11 +151,6 @@ describe("review presentation", function()
     local thread = {
       id = "revised-review-presentation",
       title = "References appear as literal markup",
-      queue = {},
-      review = {
-        summary = "Backticks prevent references from resolving. The local fix removes them.",
-        author = "Agent",
-      },
       messages = {
         {
           author = "Agent",
@@ -170,7 +165,6 @@ describe("review presentation", function()
       local view = { thread_buf = buf, thread_win = win, outdated = {} }
       Render.conversation(view, thread)
       local contents = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
-      assert.is_true(contents:find("Backticks prevent", 1, true) < contents:find("Discussion", 1, true))
       assert.is_truthy(contents:find("Old confusing explanation", 1, true))
       local original = view.message_presentation.messages[1]
       assert.are.same(original.first, vim.fn.foldclosed(original.first))

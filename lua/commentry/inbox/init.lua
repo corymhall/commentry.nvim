@@ -39,10 +39,6 @@ local function close_view(view)
   end
 end
 
-local function stamp()
-  return Store.revision() or "unavailable"
-end
-
 local function report(value, err)
   if not value then
     Util.error(err or "Inbox operation failed")
@@ -58,7 +54,7 @@ local function inspect(thread)
     "",
     "ID       " .. thread.id,
     "Project  " .. thread.project,
-    "Inbox    " .. (thread.inbox or "Project inbox"),
+    "Workspace " .. thread.workspace.workspace,
     "Created  "
       .. (thread.created_at or (thread.messages and thread.messages[1] and thread.messages[1].at) or "Unknown"),
     "Source   " .. (thread.source and (thread.source.path or thread.source.origin or "Copied text") or "Not loaded"),
@@ -147,31 +143,15 @@ local function compose(title, initial, save, dispatch)
 end
 
 local function send_thread(id, mode, workspace, project)
-  if workspace then
-    require("commentry.inbox.agent").send_v2(project, workspace, id, mode, function()
-      if active and vim.api.nvim_tabpage_is_valid(active.tab) then
-        refresh(active)
-      end
-    end)
+  if not workspace then
+    Util.warn("Open the saved thread in its worktree inbox to send it")
     return
   end
-  local result, err = require("commentry.inbox.agent").send(id, mode)
-  if not report(result, err) then
-    return
-  end
-  if not result.delivery_error then
-    if result.skipped then
-      Util.info("Nothing new to send. Use gn to notify again about outstanding work.")
-    else
-      Util.info(
-        mode == "queue" and (result.status == "claimed" and "Sent to the agent queue" or "Saved for delivery")
-          or "Steering submitted"
-      )
+  require("commentry.inbox.agent").send_v2(project, workspace, id, mode, function()
+    if active and vim.api.nvim_tabpage_is_valid(active.tab) then
+      refresh(active)
     end
-  end
-  if active and vim.api.nvim_tabpage_is_valid(active.tab) then
-    refresh(active)
-  end
+  end)
 end
 
 local function refresh_code(project, path, thread_id)
@@ -180,18 +160,14 @@ local function refresh_code(project, path, thread_id)
     Util.warn(err)
     return
   end
-  Render.highlights()
-  if scope then
-    if thread_id then
-      Locations.invalidate_thread(project, scope, thread_id)
-    end
-    Locations.refresh_path(project, scope, path)
-  else
-    local threads, failure = Store.list(project)
-    if report(threads, failure) then
-      Locations.set(threads)
-    end
+  if not scope then
+    return
   end
+  Render.highlights()
+  if thread_id then
+    Locations.invalidate_thread(project, scope, thread_id)
+  end
+  Locations.refresh_path(project, scope, path)
 end
 
 local function edit_pending_comment(thread, saved)
@@ -221,39 +197,33 @@ end
 function M.new_thread(initial, source, project)
   local view = active and vim.api.nvim_get_current_tabpage() == active.tab and active or nil
   project = project or (view and view.project) or Source.project()
-  local inbox = view and view.inbox
-  local legacy = view and not view.v2
-  local workspace, binding_error
-  if not inbox and not legacy then
-    workspace, binding_error = V2.lookup(project)
-    if binding_error then
-      Util.error(binding_error)
-      return
-    end
+  local workspace, binding_error = V2.lookup(project)
+  if binding_error then
+    Util.error(binding_error)
+    return
   end
-  local send
-  if not inbox then
-    send = function(id)
-      send_thread(id, view and view.delivery_mode or "queue", workspace, project)
-    end
+  local function send(id)
+    send_thread(id, view and view.delivery_mode or "queue", V2.lookup(project) or workspace, project)
   end
   local previous, key
-  return compose(inbox and ("New thread / " .. inbox) or "New project thread", initial, function(body)
+  return compose("New project thread", initial, function(body)
     if body ~= previous then
       previous, key = body, V2.key()
     end
     local id, err = Store.create({
       project = project,
-      inbox = inbox,
       body = body,
-      pending = not inbox,
+      pending = true,
       source = source or { kind = "text", lines = {}, origin = "general" },
-    }, { key = key, legacy = legacy, expected_binding = workspace or false })
+    }, { key = key, expected_binding = workspace or false })
     if not report(id, err) then
       return false
     end
     if view then
       view.filter = "open"
+      if view.v2 and not view.v2.scope.project_id then
+        view.v2.scope = V2.lookup(project) or view.v2.scope
+      end
       refresh(view, id)
     end
     return id
@@ -339,7 +309,7 @@ local function remember_workspace(view, thread)
   local sync = view.v2
   local progress = { cursor = sync.cursor, thread_id = thread and thread.id or sync.saved.thread_id }
   if not vim.deep_equal(progress, sync.saved) then
-    local ok, err = V2.save_progress(view.project, sync.scope, progress)
+    local ok, err = V2.save_progress(view.project, sync.scope, progress, view.whole)
     if not ok then
       Util.warn("Unable to save Commentry progress: " .. err)
     end
@@ -455,17 +425,11 @@ render_detail = function(view)
     return
   end
   local thread = selected(view)
-  if view.v2 then
-    if vim.api.nvim_get_current_tabpage() == view.tab then
-      Locations.select(thread and thread.id)
-    end
-  else
-    Locations.set(view.location_threads or view.threads, thread and thread.id)
+  if vim.api.nvim_get_current_tabpage() == view.tab then
+    Locations.select(thread and thread.id)
   end
   if not thread then
-    if view.v2 then
-      view.v2.detail = nil
-    end
+    view.v2.detail = nil
     Render.remember_source(view)
     view.source_sections, view.source_thread = nil, nil
     Render.clear_conversation(view)
@@ -477,7 +441,7 @@ render_detail = function(view)
       "",
       view.loading and "  Loading conversations..." or "  No threads in this scope",
       "",
-      view.inbox and "  n   Start a conversation in this inbox" or "  n   Start a project conversation",
+      "  n   Start a project conversation",
       "  f   Choose another filter",
       "",
       "  Capture code with :Commentry comment",
@@ -594,15 +558,7 @@ local function show_threads(view, threads, select_id)
       return thread.resolved
     end
     if view.filter == "queued" then
-      if thread.workspace then
-        return thread.delivery ~= nil
-      end
-      for _, item in ipairs(thread.queue or {}) do
-        if item.status == "pending" or item.status == "claimed" then
-          return true
-        end
-      end
-      return false
+      return thread.delivery ~= nil
     end
     return true
   end, threads)
@@ -633,6 +589,10 @@ end
 
 local function refresh_workspace(view, select_id, opts)
   local sync = view.v2
+  if not sync.scope.project_id then
+    show_threads(view, {})
+    return
+  end
   if sync.catalog then
     if not opts.poll and (select_id or not sync.pending) then
       sync.pending = { id = select_id, opts = opts }
@@ -666,6 +626,7 @@ local function refresh_workspace(view, select_id, opts)
       paths_after = paths_after,
       selected = thread and thread.id,
       default_open = view.filter == "open",
+      whole = view.whole,
       pinned = view.pin_id,
       after = use_feed and sync.cursor or nil,
       cached = cached,
@@ -756,56 +717,9 @@ local function refresh_workspace(view, select_id, opts)
   )
 end
 
-local function poll_legacy(view)
-  if view.legacy_poll then
-    return
-  end
-  local poll = {}
-  view.legacy_poll = poll
-  Store.revision(nil, function(revision)
-    if view.closed or view.legacy_poll ~= poll then
-      return
-    end
-    if revision == nil or revision == view.stamp then
-      view.legacy_poll = nil
-      return
-    end
-    Store.list(view.project, { inbox = view.inbox }, function(threads, err)
-      if view.closed or view.legacy_poll ~= poll then
-        return
-      end
-      view.legacy_poll = nil
-      if
-        vim.api.nvim_get_current_tabpage() == view.tab
-        and vim.api.nvim_get_mode().mode == "n"
-        and report(threads, err)
-      then
-        view.stamp = revision
-        show_threads(view, threads)
-      end
-    end)
-  end)
-end
-
 refresh = function(view, select_id, opts)
-  if view.closed or not vim.api.nvim_tabpage_is_valid(view.tab) then
-    return
-  end
-  if view.v2 then
+  if not view.closed and vim.api.nvim_tabpage_is_valid(view.tab) then
     refresh_workspace(view, select_id, opts or {})
-    return
-  end
-  if opts and opts.poll then
-    poll_legacy(view)
-    return
-  end
-  view.legacy_poll = nil
-  -- Activity during the list read must still differ from this earlier stamp.
-  local revision = stamp()
-  local threads, err = Store.list(view.project, { inbox = view.inbox })
-  if report(threads, err) then
-    view.stamp = revision
-    show_threads(view, threads, select_id)
   end
 end
 
@@ -889,24 +803,23 @@ function M.open(scope, opts)
   local origin = vim.api.nvim_get_current_win()
   Render.highlights()
   local project = Source.project(opts and opts.project)
-  local inbox = opts and opts.inbox
-  local binding, binding_error
   local thread_id = opts and opts.thread
-  if scope == "all" or inbox then
-    project = nil
-  elseif not (opts and opts.legacy) then
-    binding, binding_error = V2.lookup(project)
-    if binding_error or (opts and opts.require_v2 and not binding) then
-      Util.error(binding_error or "Bind this checkout with :Commentry inbox bind")
-      return
-    end
+  local binding, binding_error = V2.lookup(project)
+  if not binding and not binding_error then
+    binding, binding_error = V2.automatic(project, false)
   end
+  if not binding or (thread_id and not binding.project_id) then
+    Util.error(binding_error or "No saved Commentry project for this checkout")
+    return
+  end
+  local whole = binding and binding.worktree_id and opts and opts.whole or nil
   if
     active
     and (
       active.closed
-      or not vim.deep_equal(active.v2 and active.v2.scope, binding)
-      or (binding and active.project ~= project)
+      or not vim.deep_equal(active.v2.scope, binding)
+      or active.project ~= project
+      or active.whole ~= whole
     )
   then
     close_view(active)
@@ -914,8 +827,7 @@ function M.open(scope, opts)
   if active and vim.api.nvim_tabpage_is_valid(active.tab) then
     vim.api.nvim_set_current_tabpage(active.tab)
     active.project = project
-    active.inbox = inbox
-    active.filter = scope and scope ~= "" and scope ~= "all" and scope or "open"
+    active.filter = scope and scope ~= "" and scope or "open"
     active.pin_id = nil
     layout(active)
     refresh(active, thread_id, { focus = binding ~= nil and thread_id ~= nil })
@@ -928,9 +840,9 @@ function M.open(scope, opts)
   local view = {
     tab = vim.api.nvim_get_current_tabpage(),
     project = project,
-    inbox = inbox,
+    whole = whole,
     context = 4,
-    filter = scope and scope ~= "" and scope ~= "all" and scope or "open",
+    filter = scope and scope ~= "" and scope or "open",
     source_win = -1,
     delivery_mode = "queue",
     threads = {},
@@ -940,13 +852,14 @@ function M.open(scope, opts)
     source_buf = scratch("commentry://source"),
     thread_buf = scratch("commentry://thread"),
   }
-  if binding then
-    local saved, err = V2.progress(project, binding)
-    if err then
-      Util.warn(err)
-    end
-    view.v2 = { scope = binding, saved = saved or {}, history = {}, members = {}, seen = {} }
+  local saved, progress_err
+  if binding.project_id then
+    saved, progress_err = V2.progress(project, binding, whole)
   end
+  if progress_err then
+    Util.warn(progress_err)
+  end
+  view.v2 = { scope = binding, saved = saved or {}, history = {}, members = {}, seen = {} }
   active = view
   vim.bo[view.source_buf].bufhidden = "hide"
   view.list_win = window(view.list_buf)
@@ -957,15 +870,6 @@ function M.open(scope, opts)
   vim.api.nvim_set_current_win(view.list_win)
   local function close()
     close_view(view)
-  end
-  local function update(input)
-    local thread = selected(view)
-    if thread then
-      local event, err = Store.update(thread.id, input)
-      if report(event, err) then
-        refresh(view)
-      end
-    end
   end
   local function edit_pending()
     local thread = selected(view)
@@ -1015,7 +919,7 @@ function M.open(scope, opts)
   end
   local function toggle()
     local thread = selected(view)
-    if thread and view.v2 then
+    if thread then
       V2.call(view.v2.scope, "threads.resolve", {
         thread_id = thread.id,
         resolved = not thread.resolved,
@@ -1028,8 +932,6 @@ function M.open(scope, opts)
           refresh(view)
         end
       end)
-    elseif thread then
-      update({ kind = "resolve", resolved = not thread.resolved })
     end
   end
   local function mark_read(read)
@@ -1040,38 +942,14 @@ function M.open(scope, opts)
     if not thread then
       return
     end
-    if view.v2 then
-      if read then
-        workspace_read(view, thread)
-      else
-        V2.call(view.v2.scope, "threads.unread", { thread_id = thread.id, key = V2.key() }, function(result, err)
-          if not view.closed and report(result, err) then
-            refresh(view)
-          end
-        end)
-      end
-      return
-    end
-    if read and not thread.unread then
-      return
-    end
-    -- A dirty inline reply still displays its saved history. Never acknowledge
-    -- a newer incoming version that has not been rendered beneath that draft.
-    local seen = thread.incoming
-    if read and view.reply and view.reply.id == thread.id then
-      seen = view.reply.incoming
-      if not seen and thread.incoming then
-        return
-      end
-    end
-    local event, err = Store.update(thread.id, { kind = "read", read = read, seen = seen })
-    if report(event, err) then
-      thread.unread = not read or thread.incoming ~= seen
-      if read and view.filter == "unread" then
-        view.pin_id = thread.id
-      end
-      Render.list(view)
-      render_detail(view)
+    if read then
+      workspace_read(view, thread)
+    else
+      V2.call(view.v2.scope, "threads.unread", { thread_id = thread.id, key = V2.key() }, function(result, err)
+        if not view.closed and report(result, err) then
+          refresh(view)
+        end
+      end)
     end
   end
   local function enter()
@@ -1082,11 +960,7 @@ function M.open(scope, opts)
     require("commentry.inbox.picker").open(view.threads, function(id)
       if not view.closed and vim.api.nvim_win_is_valid(view.list_win) then
         vim.api.nvim_set_current_win(view.list_win)
-        if view.v2 then
-          show_threads(view, view.location_threads or {}, id)
-        else
-          refresh(view, id)
-        end
+        show_threads(view, view.location_threads or {}, id)
       end
     end)
   end
@@ -1112,10 +986,6 @@ function M.open(scope, opts)
     end
   end
   local delivery_keys = { s = true, gs = true, gn = true, S = true, a = true, t = true, d = true, m = true }
-  local function shared_thread()
-    local thread = selected(view)
-    return view.inbox or (thread and thread.inbox)
-  end
   for _, buf in ipairs({ view.list_buf, view.source_buf, view.thread_buf }) do
     for key, mapping in pairs({
       ["g/"] = { find_thread, "Find inbox conversation" },
@@ -1150,11 +1020,7 @@ function M.open(scope, opts)
             if filter and vim.api.nvim_tabpage_is_valid(view.tab) then
               view.pin_id = nil
               view.filter = filter
-              if view.v2 then
-                show_threads(view, view.location_threads or {})
-              else
-                refresh(view)
-              end
+              show_threads(view, view.location_threads or {})
             end
           end)
         end,
@@ -1186,125 +1052,47 @@ function M.open(scope, opts)
           if not thread then
             return
           end
-          if thread.workspace then
-            local attempt = thread.delivery_attempt_id
-            if not attempt then
-              Util.info("No active claim. Use s to send or a to deliver pending work.")
-              return
-            end
-            vim.ui.select({ "Notify again", "Hand off to selected agent", "Cancel" }, {
-              prompt = "Remind the agent, or invalidate the old claim for a handoff?",
-            }, function(choice)
-              if choice and choice ~= "Cancel" then
-                local action = choice == "Notify again" and "notify" or "handoff"
-                Agent.workspace_delivery(
-                  thread.project,
-                  thread.workspace,
-                  action,
-                  thread.id,
-                  nil,
-                  refresh_delivery,
-                  attempt
-                )
-              end
-            end)
+          local attempt = thread.delivery_attempt_id
+          if not attempt then
+            Util.info("No active claim. Use s to send or a to deliver pending work.")
             return
           end
-          for _, item in ipairs(thread.queue) do
-            if item.status == "claimed" or item.status == "failed" then
-              local choices = { "Notify again", "Hand off to selected agent", "Cancel" }
-              vim.ui.select(
-                choices,
-                { prompt = "Remind the agent, or invalidate the old claim for a handoff?" },
-                function(choice)
-                  if not choice or choice == "Cancel" then
-                    return
-                  end
-                  local args = { "agent", "--project", thread.project, "notify", thread.id, "--queue-id", item.id }
-                  if choice == "Hand off to selected agent" then
-                    args[#args + 1] = "--handoff"
-                  end
-                  local result, err = Store.command(args)
-                  if report(result, err) then
-                    Util.info("Notification submitted. This does not prove the agent fetched it.")
-                    if vim.api.nvim_tabpage_is_valid(view.tab) then
-                      refresh(view)
-                    end
-                  end
-                end
+          vim.ui.select({ "Notify again", "Hand off to selected agent", "Cancel" }, {
+            prompt = "Remind the agent, or invalidate the old claim for a handoff?",
+          }, function(choice)
+            if choice and choice ~= "Cancel" then
+              local action = choice == "Notify again" and "notify" or "handoff"
+              Agent.workspace_delivery(
+                thread.project,
+                thread.workspace,
+                action,
+                thread.id,
+                nil,
+                refresh_delivery,
+                attempt
               )
-              return
             end
-          end
-          Util.info("No outstanding submitted request. Use s to send new comments.")
+          end)
         end,
         "Notify again or explicitly hand off an outstanding request",
       },
       gs = {
         function()
-          local target_project = view.project or (selected(view) and selected(view).project)
-          if not target_project then
-            Util.warn("Select a project thread first")
-            return
-          end
-          if Reply.unsaved(view, target_project) then
-            return
-          end
-          if view.v2 then
-            Agent.workspace_delivery(target_project, view.v2.scope, "send-all", nil, nil, refresh_delivery)
-            return
-          end
-          local result, err = Agent.send_all(target_project)
-          if not report(result, err) then
-            return
-          end
-          refresh(view)
-          if result.failed > 0 then
-            Util.warn(
-              ("Sent %d thread(s), saved %d for delivery, %d need attention.\n"):format(
-                result.sent,
-                result.queued,
-                result.failed
-              ) .. table.concat(result.errors, "\n")
-            )
-          elseif result.queued > 0 then
-            Util.warn(
-              ("Sent %d thread(s). %d queued, not delivered. Press S in the inbox to attach a running project agent.\n"):format(
-                result.sent,
-                result.queued
-              ) .. ("Skipped %d unchanged or resolved."):format(result.skipped)
-            )
-          elseif result.sent == 0 then
-            Util.info("Nothing new to send. There are no new comments.")
-          else
-            Util.info(
-              ("Sent %d thread(s), saved %d for delivery, skipped %d unchanged or resolved."):format(
-                result.sent,
-                result.queued,
-                result.skipped
-              )
-            )
+          if not Reply.unsaved(view, view.project) then
+            Agent.workspace_delivery(view.project, view.v2.scope, "send-all", nil, nil, refresh_delivery)
           end
         end,
         "Send all new project comments to the agent queue",
       },
       S = {
         function()
-          local target_project = view.project or (selected(view) and selected(view).project)
-          if not target_project then
-            Util.warn("Select a project thread first")
-            return
-          end
-          Agent.choose(target_project, view.v2 and view.v2.scope, refresh_delivery)
+          Agent.choose(view.project, view.v2.scope, refresh_delivery)
         end,
         "Attach an existing project agent",
       },
       a = {
         function()
-          local target_project = view.project or (selected(view) and selected(view).project)
-          if target_project then
-            Agent.controls(target_project, view.v2 and view.v2.scope, refresh_delivery)
-          end
+          Agent.controls(view.project, view.v2.scope, refresh_delivery)
         end,
         "Attached agent status and delivery",
       },
@@ -1314,44 +1102,26 @@ function M.open(scope, opts)
           if not thread then
             return
           end
-          if thread.workspace then
-            local attempt = thread.delivery_attempt_id
-            if thread.delivery ~= "needs_attention" or not attempt then
-              Util.info("No expired deliveries in this thread")
-              return
-            end
-            vim.ui.select({ "Keep expired", "Retry request" }, {
-              prompt = "Inspect partial work before retrying the same request",
-            }, function(choice)
-              if choice == "Retry request" then
-                Agent.workspace_delivery(
-                  thread.project,
-                  thread.workspace,
-                  "retry",
-                  thread.id,
-                  nil,
-                  refresh_delivery,
-                  attempt
-                )
-              end
-            end)
+          local attempt = thread.delivery_attempt_id
+          if thread.delivery ~= "needs_attention" or not attempt then
+            Util.info("No expired deliveries in this thread")
             return
           end
-          for _, item in ipairs(thread.queue) do
-            if item.status == "failed" then
-              vim.ui.select(
-                { "Keep failed", "Retry request" },
-                { prompt = item.error or "Inspect partial work before retrying" },
-                function(choice)
-                  if choice == "Retry request" then
-                    update({ kind = "retry", queue_id = item.id })
-                  end
-                end
+          vim.ui.select({ "Keep expired", "Retry request" }, {
+            prompt = "Inspect partial work before retrying the same request",
+          }, function(choice)
+            if choice == "Retry request" then
+              Agent.workspace_delivery(
+                thread.project,
+                thread.workspace,
+                "retry",
+                thread.id,
+                nil,
+                refresh_delivery,
+                attempt
               )
-              return
             end
-          end
-          Util.info("No failed requests in this thread")
+          end)
         end,
         "Retry a failed or expired request after inspecting partial work",
       },
@@ -1361,17 +1131,7 @@ function M.open(scope, opts)
           if not thread then
             return
           end
-          if thread.workspace then
-            Agent.cancel_v2(thread, refresh_delivery)
-            return
-          end
-          for _, item in ipairs(thread.queue) do
-            if item.status == "pending" then
-              update({ kind = "cancel", queue_id = item.id, pending_only = true })
-              return
-            end
-          end
-          Util.info("No pending request to remove; claimed work must finish or be explicitly cancelled through the CLI")
+          Agent.cancel_v2(thread, refresh_delivery)
         end,
         "Remove the oldest pending request from the queue",
       },
@@ -1471,8 +1231,8 @@ function M.open(scope, opts)
           end
           local text = table.concat({
             "Read this Commentry inbox thread and use it as context for my request.",
-            "Project: " .. (view.v2 and view.v2.scope.project_id or thread.project),
-            view.v2 and ("Workspace: " .. view.v2.scope.workspace) or ("Inbox: " .. (thread.inbox or "Project inbox")),
+            "Project: " .. view.v2.scope.project_id,
+            "Workspace: " .. view.v2.scope.workspace,
             "Thread: " .. thread.id,
             "Keep replies in the same thread.",
           }, "\n")
@@ -1487,15 +1247,14 @@ function M.open(scope, opts)
       },
       ["?"] = {
         function()
-          local shared = shared_thread()
           local keys = {
             "Inbox keys",
             "",
             "j / k   Select a thread in the list",
-            shared and "r       Focus the inline reply" or "r       Edit pending comment or focus the inline reply",
+            "r       Edit pending comment or focus the inline reply",
             "visual mc Quote selected thread text into the reply",
             "visual mn Start a new thread from selected thread text",
-            shared and ":write  Save the reply" or ":write  Save the reply, then s sends it",
+            ":write  Save the reply, then s sends it",
             "n       New standalone thread",
             "Enter   Open and mark read",
             "f       Filter threads",
@@ -1519,23 +1278,21 @@ function M.open(scope, opts)
             "gf      Go to code, gC returns to its thread",
             "e       Expand or collapse code context",
           })
-          if not shared then
-            vim.list_extend(keys, {
-              "",
-              "Project review and delivery",
-              "ge      Edit a pending comment before sending",
-              "gd      Discard a pending comment",
-              "m       Choose queue or steer mode",
-              "s       Queue or send the selected thread",
-              "gs      Send all new project comments to the agent queue",
-              "gn      Notify again or explicitly hand off outstanding work",
-              "S       Attach an existing project agent",
-              "a       Attached agent status and delivery",
-              "t       Retry a failed or expired request",
-              "d       Remove the oldest pending queue request",
-              "Ctrl-d  Save and send from the composer",
-            })
-          end
+          vim.list_extend(keys, {
+            "",
+            "Project review and delivery",
+            "ge      Edit a pending comment before sending",
+            "gd      Discard a pending comment",
+            "m       Choose queue or steer mode",
+            "s       Queue or send the selected thread",
+            "gs      Send all new project comments to the agent queue",
+            "gn      Notify again or explicitly hand off outstanding work",
+            "S       Attach an existing project agent",
+            "a       Attached agent status and delivery",
+            "t       Retry a failed or expired request",
+            "d       Remove the oldest pending queue request",
+            "Ctrl-d  Save and send from the composer",
+          })
           details(keys)
         end,
         "Show inbox help",
@@ -1548,8 +1305,19 @@ function M.open(scope, opts)
         local callback = mapping[1]
         if delivery_keys[key] then
           callback = function()
-            if shared_thread() then
-              Util.warn("Named inboxes do not support agent delivery")
+            local target_scope = view.v2.scope
+            local thread = selected(view)
+            if target_scope and not target_scope.project_id then
+              return
+            end
+            if
+              target_scope
+              and view.whole
+              and thread
+              and thread.worktree_id ~= target_scope.worktree_id
+              and (key == "s" or key == "gn" or key == "t")
+            then
+              Util.warn("Open the thread's worktree to deliver to its selected agent")
               return
             end
             mapping[1]()
@@ -1729,10 +1497,8 @@ function M.open(scope, opts)
     callback = function()
       if vim.api.nvim_get_current_tabpage() == view.tab then
         layout(view, view.source_thread ~= nil)
-        if view.v2 then
-          local thread = selected(view)
-          Locations.select(thread and thread.id)
-        end
+        local thread = selected(view)
+        Locations.select(thread and thread.id)
         refresh(view, nil, { poll = true })
       end
     end,
@@ -1751,10 +1517,10 @@ function M.open(scope, opts)
       end
     end,
   })
-  local restored = view.v2 and view.v2.saved.thread_id
+  local restored = view.v2.saved.thread_id
   refresh(view, thread_id or (type(restored) == "string" and restored or nil), {
-    focus = view.v2 ~= nil and thread_id ~= nil,
-    seen = view.v2 ~= nil and thread_id ~= nil,
+    focus = thread_id ~= nil,
+    seen = thread_id ~= nil,
   })
   local function poll()
     if view.closed or not vim.api.nvim_tabpage_is_valid(view.tab) then
@@ -1768,9 +1534,9 @@ function M.open(scope, opts)
     then
       refresh(view, nil, { poll = true })
     end
-    vim.defer_fn(poll, view.v2 and (view.v2.error and 10000 or 2500) or 1500)
+    vim.defer_fn(poll, view.v2.error and 10000 or 2500)
   end
-  vim.defer_fn(poll, view.v2 and 2500 or 1500)
+  vim.defer_fn(poll, 2500)
   return view
 end
 

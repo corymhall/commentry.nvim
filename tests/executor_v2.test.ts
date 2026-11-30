@@ -42,25 +42,10 @@ async function invoke(
 }
 
 async function fixture(t: TestContext, filename = ":memory:") {
-  let db = database(filename, false);
+  let db = database(filename);
   let appFiles = files;
   t.after(() => db.close());
   const empty = { app: {}, user: { commentryIdentity: [] } };
-  const legacy = (tool: string, input: Input = {}) =>
-    invoke(db.storage, empty, { operation: "call", tool, input });
-
-  const before = files.slice(0, 3);
-  await invoke(db.storage, empty, { operation: "migrate" }, before);
-  const legacyThread = await invoke(
-    db.storage,
-    empty,
-    {
-      operation: "call",
-      tool: "create",
-      input: { project: "/legacy", body: "old inbox" },
-    },
-    before,
-  );
   await invoke(db.storage, empty, { operation: "migrate" });
   const declaration = await invoke(db.storage, empty, {
     operation: "requirements",
@@ -115,8 +100,6 @@ async function fixture(t: TestContext, filename = ":memory:") {
   return {
     db,
     client,
-    legacy,
-    legacyThread,
     owner,
     workspace,
     actor_id,
@@ -131,19 +114,167 @@ async function fixture(t: TestContext, filename = ":memory:") {
     },
     async reopen() {
       db.close();
-      db = database(filename, false);
+      db = database(filename);
       await invoke(db.storage, empty, { operation: "migrate" });
     },
   };
 }
 
-test("the migrated app publishes separate v2 routes and accepts v1 callers without an identity link", async (t) => {
-  const { legacy, legacyThread, client, owner, api, workspace, actor_id } =
-    await fixture(t);
-  assert.equal(
-    (await legacy("read", { thread: legacyThread })).messages[0].body,
-    "old inbox",
+test("retiring the original tables discards their data and leaves workspace records untouched", async (t) => {
+  const db = database();
+  t.after(() => db.close());
+  const accounts = { app: {}, user: { commentryIdentity: [] } };
+  const migrate = { operation: "migrate" };
+  await invoke(db.storage, accounts, migrate, files.slice(0, -1));
+  db.sql.exec(
+    "INSERT INTO threads (id,project,state) VALUES ('old','/checkout','{}')",
   );
+  db.sql.exec(
+    "INSERT INTO v2_workspaces (id,name) VALUES ('workspace','Keep me')",
+  );
+  await invoke(db.storage, accounts, migrate);
+  const names = db.sql
+    .exec("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+    .toArray()
+    .map((r) => r.name);
+  for (const retired of ["threads", "agents", "changes", "publications"])
+    assert.ok(!names.includes(retired));
+  assert.equal(
+    db.sql.exec("SELECT name FROM v2_workspaces WHERE id='workspace'").one()
+      .name,
+    "Keep me",
+  );
+  await assert.rejects(
+    invoke(db.storage, accounts, {
+      operation: "call",
+      tool: "list",
+      input: {},
+    }),
+  );
+});
+
+test("checkouts provision on save, share a repo project, and isolate worktree inboxes", async (t) => {
+  const { api } = await fixture(t);
+  const checkout = {
+    repository_key: "a".repeat(64),
+    worktree_key: "b".repeat(64),
+    name: "repo",
+  };
+  const other = { ...checkout, worktree_key: "c".repeat(64) };
+  const { name: _name, ...keys } = checkout;
+  assert.deepEqual(await api("checkouts.lookup", keys), {
+    project_id: null,
+    worktree_id: null,
+  });
+  assert.equal((await api("projects.list")).items.length, 0);
+  await assert.rejects(
+    api("threads.create", {
+      checkout,
+      title: "rollback",
+      anchors: ["missing"],
+    }),
+  );
+  assert.equal((await api("projects.list")).items.length, 0);
+  const a = await api("threads.create", {
+    checkout,
+    title: "Main",
+    key: "first-save",
+  });
+  assert.deepEqual(
+    await api("threads.create", { checkout, title: "Main", key: "first-save" }),
+    a,
+  );
+  const b = await api("threads.capture", {
+    checkout: other,
+    title: "Topic",
+    evidence: [],
+  });
+  const main = await api("checkouts.lookup", keys);
+  assert.equal((await api("projects.list")).items.length, 1);
+  assert.equal(main.worktree_id, checkout.worktree_key);
+  assert.deepEqual(
+    (await api("threads.list", main)).items.map(({ id }: Input) => id),
+    [a.id],
+  );
+  const topic = await api("inbox.open", {
+    ...main,
+    worktree_id: other.worktree_key,
+  });
+  assert.deepEqual(
+    topic.catalog.items.map(({ id }: Input) => id),
+    [b.id],
+  );
+  const project = await api("threads.list", { project_id: main.project_id });
+  assert.deepEqual(
+    new Set(project.items.map(({ id }: Input) => id)),
+    new Set([a.id, b.id]),
+  );
+  await api("messages.post", { thread_id: a.id, body: "Main work" });
+  await api("messages.post", { thread_id: b.id, body: "Topic work" });
+  const wrong = await api("requests.send_batch", {
+    ...main,
+    thread_ids: [b.id],
+  });
+  assert.equal(wrong.items[0].status, "skipped");
+  const {
+    items: [saved],
+  } = await api("requests.send_batch", main);
+  assert.equal(saved.thread_id, a.id);
+  const peek = await api("requests.pending", main);
+  assert.deepEqual(
+    peek.items.map(({ id }: Input) => id),
+    [saved.request_id],
+  );
+  const session = await api("sessions.register", {
+    runtime: "pi",
+    host: "test-host",
+    external_id: "topic",
+  });
+  const claims = await api("requests.claim_batch", {
+    ...main,
+    worktree_id: other.worktree_key,
+    request_ids: [saved.request_id],
+    session_id: session.id,
+    mode: "queue",
+  });
+  assert.equal(claims.items[0].attempt_id, null);
+});
+
+test("runtime selection is scoped to its checkout and actor, and detach is conditional", async (t) => {
+  const { api, member } = await fixture(t);
+  const { id: project_id } = await api("projects.create", {
+    name: "Workspace project",
+  });
+  const scope = { project_id, checkout_key: "a".repeat(64) };
+  const target = {
+    id: "rex/block/1",
+    harness: "pi",
+    rex_session: "rex",
+    rex_block: "block",
+  };
+  assert.deepEqual(await api("runtime_targets.get", scope), {});
+  await api("runtime_targets.replace", { ...scope, target });
+  assert.deepEqual(await api("runtime_targets.get", scope), { target });
+  assert.deepEqual(
+    await api("runtime_targets.get", {
+      ...scope,
+      checkout_key: "b".repeat(64),
+    }),
+    {},
+  );
+  const another = await member("Collaborator");
+  assert.deepEqual(await another.api("runtime_targets.get", scope), {});
+  await assert.rejects(
+    api("runtime_targets.replace", { ...scope, expected: "stale" }),
+    /selected runtime changed/,
+  );
+  assert.deepEqual(await api("runtime_targets.get", scope), { target });
+  await api("runtime_targets.replace", { ...scope, expected: target.id });
+  assert.deepEqual(await api("runtime_targets.get", scope), {});
+});
+
+test("workspace access requires a linked identity and does not leak membership", async (t) => {
+  const { client, owner, api, workspace, actor_id } = await fixture(t);
   assert.deepEqual(await api("threads.list"), {
     items: [],
     next: null,
@@ -1076,7 +1207,7 @@ test("empty claim receipts expire while successful claims remain replayable", as
 });
 
 test("upgrading v2 moves only old empty claim receipts to expiring storage", async (t) => {
-  const db = database(":memory:", false);
+  const db = database();
   t.after(() => db.close());
   const accounts = { app: {}, user: { commentryIdentity: [] } };
   const migrate = { operation: "migrate" };

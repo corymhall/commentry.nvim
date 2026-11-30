@@ -39,36 +39,6 @@ function M.clip(text, width)
   return width < 3 and string.rep(".", math.max(0, width)) or out .. "..."
 end
 
--- Queue snapshots contain the message IDs that were submitted together.
-local function has_unsent_reply(thread)
-  if thread.resolved then
-    return false
-  end
-  local latest
-  for _, message in ipairs(thread.messages or {}) do
-    if message.author == "You" then
-      latest = message.id
-    end
-  end
-  if not latest then
-    return false
-  end
-  for _, request in ipairs(thread.queue) do
-    if request.status ~= "cancelled" then
-      local encoded = (request.message or ""):match("\n({.*})$")
-      local ok, payload = pcall(vim.json.decode, encoded or "")
-      if ok and type(payload) == "table" and type(payload.messages) == "table" then
-        for _, message in ipairs(payload.messages) do
-          if message.id == latest then
-            return false
-          end
-        end
-      end
-    end
-  end
-  return true
-end
-
 local delivery_status = {
   queued = { "Queued", "Accent", "Queued for delivery" },
   not_fetched = { "Not fetched", "Accent", "Agent has not acknowledged receipt. Use gn to inspect delivery options." },
@@ -81,38 +51,18 @@ local delivery_status = {
 }
 
 function M.status(thread, outdated)
-  if thread.workspace then
-    if thread.delivery == "needs_attention" then
-      return "Needs attention", "Warning"
-    end
-    if thread.pending then
-      return "Draft", "Accent"
-    end
-    if thread.unsent then
-      return "Unsent", "Accent"
-    end
-    local delivery = delivery_status[thread.delivery]
-    if delivery then
-      return delivery[1], delivery[2]
-    end
-  end
-  for _, item in ipairs(thread.queue or {}) do
-    if item.status == "failed" then
-      return "Failed", "Warning"
-    end
+  if thread.delivery == "needs_attention" then
+    return "Needs attention", "Warning"
   end
   if thread.pending then
     return "Draft", "Accent"
   end
-  if thread.queue and has_unsent_reply(thread) then
+  if thread.unsent then
     return "Unsent", "Accent"
   end
-  for _, item in ipairs(thread.queue or {}) do
-    if item.status == "pending" then
-      return "Queued", "Accent"
-    elseif item.status == "claimed" then
-      return item.acknowledged_at and "Awaiting answer" or "Not fetched", "Accent"
-    end
+  local delivery = delivery_status[thread.delivery]
+  if delivery then
+    return delivery[1], delivery[2]
   end
   if outdated then
     return "Outdated", "Warning"
@@ -388,44 +338,17 @@ function M.conversation(view, thread)
   end
   local rows =
     { thread.title, status .. " / " .. (thread.unread and "Unread / " or "") .. #thread.messages .. " messages", "" }
-  if thread.inbox then
-    vim.list_extend(rows, { "Inbox: " .. thread.inbox, "Project: " .. thread.project, "" })
-  end
   local delivery = delivery_status[thread.delivery]
   if delivery then
     vim.list_extend(rows, { delivery[3], "" })
   end
-  for _, item in ipairs(thread.queue or {}) do
-    if item.status == "claimed" then
-      vim.list_extend(rows, {
-        item.acknowledged_at and "Fetched by agent / Awaiting answer"
-          or "Submitted / Agent has not acknowledged receipt",
-        "Press gn to notify again or explicitly hand off.",
-        "",
-      })
-    end
-    if item.status == "failed" then
-      vim.list_extend(rows, vim.split("Request failed: " .. (item.error or "Delivery failed"), "\n", { plain = true }))
-      vim.list_extend(rows, { "Inspect partial work, then press t to retry.", "" })
-    end
-  end
-  local review = thread.review
   local headings = {}
-  if review then
-    headings[#headings + 1] = #rows
-    rows[#rows + 1] = "Current review / " .. review.author
-    vim.list_extend(rows, vim.split(review.summary, "\n", { plain = true }))
-    headings[#headings + 1] = #rows + 1
-    vim.list_extend(rows, { "", "Discussion", "" })
-  end
   local messages, latest = {}, {}
   for index, message in ipairs(thread.messages) do
     latest[is_human(message) and "human" or "agent"] = index
   end
   for index, message in ipairs(thread.messages) do
-    local label = (review and index == 1 and message.author == review.author and "Original finding / " or "")
-      .. message.author
-    local header = label .. message_time(message.at)
+    local header = message.author .. message_time(message.at)
     local human = is_human(message)
     local first = #rows + 1
     rows[first] = header
@@ -435,7 +358,7 @@ function M.conversation(view, thread)
       first = first,
       last = #rows + 1,
       header = header,
-      label_length = #label,
+      label_length = #message.author,
       human = human,
       default_closed = index ~= latest[human and "human" or "agent"],
       summary = vim.fn.strcharpart(vim.trim(message.body:gsub("%s+", " ")), 0, 160),

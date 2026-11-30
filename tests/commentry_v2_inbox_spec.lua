@@ -43,7 +43,7 @@ describe("v2 conversation inbox", function()
     local function summary(at)
       return { id = "thread", title = "Shared conversation", project_id = "project", last_change = at, unread = true }
     end
-    Executor.call = function(tool, input, _, done)
+    Executor.call = function(tool, input, done)
       assert.are.same("workspace", input.workspace)
       local result
       if tool == "v2.inbox.open" then

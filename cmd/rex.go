@@ -170,13 +170,20 @@ func newRexInbox(directory, project *string, target *rex.Client) *cobra.Command 
 }
 
 func selectOriginAgent(ctx context.Context, directory, project string, target rex.Client) error {
-	discovered, err := agent.Discover(ctx, project)
+	scope, err := inbox.ResolveWorkspace(ctx, project, directory, false)
+	if err != nil || scope.ProjectID == "" || (scope.Checkout != nil && scope.WorktreeID == "") {
+		return err
+	}
+	options := agent.WorkspaceDelivery{
+		Workspace: scope.Workspace, ProjectID: scope.ProjectID, WorktreeID: scope.WorktreeID, Identity: scope.Identity,
+	}
+	discovered, err := agent.DiscoverWorkspace(ctx, project, options)
 	if err != nil {
 		return err
 	}
 	for _, candidate := range discovered.Sessions {
 		if candidate.RexSession == target.Session && candidate.RexBlock == target.Block {
-			_, err = agent.Attach(ctx, directory, project, candidate.ID)
+			_, err = agent.SelectWorkspaceTarget(ctx, directory, project, candidate.ID, options)
 			return err
 		}
 	}

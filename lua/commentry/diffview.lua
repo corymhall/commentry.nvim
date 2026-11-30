@@ -130,22 +130,7 @@ function M.refresh()
   local Locations = require("commentry.inbox.locations")
   local warn = require("commentry.util").warn
   local project = context.project
-  local scope, err = V2.lookup(project)
-  if err then
-    warn(err)
-    return
-  end
   require("commentry.inbox.render").highlights()
-  if not scope then
-    local threads, failure = require("commentry.inbox.store").list(project)
-    if threads then
-      Locations.set(threads)
-    else
-      warn(failure)
-    end
-    return
-  end
-
   local paths = {}
   for _, slot in pairs(context.view.cur_entry.layout) do
     local file = type(slot) == "table" and slot.file
@@ -154,8 +139,20 @@ function M.refresh()
       paths[side.file_path] = true
     end
   end
-  for path in pairs(paths) do
-    Locations.refresh_path(project, scope, path)
+  local function refresh(scope, err)
+    if err then
+      warn(err)
+    elseif scope and scope.project_id then
+      for path in pairs(paths) do
+        Locations.refresh_path(project, scope, path)
+      end
+    end
+  end
+  local scope, err = V2.lookup(project)
+  if scope or err then
+    refresh(scope, err)
+  else
+    V2.automatic(project, false, refresh)
   end
 end
 

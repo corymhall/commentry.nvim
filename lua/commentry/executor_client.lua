@@ -105,7 +105,7 @@ local function start()
   if executable == "" then
     return nil, "Install the local Commentry CLI and add it to PATH"
   end
-  local key = { executable, vim.fn.exepath("executor"), vim.env.EXECUTOR_HOST or "" }
+  local key = { executable, vim.fn.exepath("executor"), vim.env.EXECUTOR_HOST or "", vim.env.COMMENTRY_INBOX_DIR or "" }
   if active then
     if vim.deep_equal(active.key, key) then
       return active

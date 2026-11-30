@@ -71,12 +71,12 @@ function M.capture(source, references)
     side = (origin == "diffview:a" or origin == "diffview:left") and "old"
       or (origin == "diffview:b" or origin == "diffview:right") and "new"
       or nil,
-    capture = {
+    capture = vim.tbl_extend("force", vim.empty_dict(), {
       origin = origin,
       filetype = source.filetype ~= "" and source.filetype or nil,
       modified = source.modified,
       git = next(git) and git or nil,
-    },
+    }),
   },
     start,
     finish

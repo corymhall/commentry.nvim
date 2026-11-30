@@ -22,18 +22,24 @@ A plugin manager can call setup with the defaults: >
 
     require("commentry").setup({})
 <
-Bind the checkout to a workspace project, then open the inbox: >
+Open the inbox with :Commentry inbox. An unbound Git checkout in a single
+workspace uses an automatically matched repository project. A directory
+outside Git uses its own project. The first save creates the project and
+registers the checkout if needed. Opening the inbox alone does not create
+either record. Linked Git worktrees share a project but
+have separate thread lists by default. Use :Commentry inbox project to see
+threads across that repository. Delivery still uses the current worktree's
+selected agent; batch send is limited to that worktree. An explicitly bound
+project without a checkout record remains a project-wide destination.
 
-    :Commentry inbox bind
-    :Commentry inbox
-<
-Without IDs, binding prompts you to select a workspace and project when needed.
-For automation, use: >
+To override the destination, use :Commentry inbox bind to select an existing
+workspace project. For automation, use: >
 
     :Commentry inbox bind WORKSPACE_ID PROJECT_ID [IDENTITY]
 <
 Binding is local to the worktree or directory. :Commentry inbox unbind removes
-the binding without deleting or moving conversations.
+the binding without deleting or moving conversations. A Git checkout can then
+be matched automatically again.
 
 INBOX                                             *commentry.inbox*
 
@@ -112,7 +118,7 @@ setup() installs these global_keymaps in normal buffers and Diffview:
     new_thread         <leader>cn  Normal
     inbox              <leader>ci  Normal
     unread             <leader>cu  Normal
-    all_projects       <leader>ca  Normal
+    all_projects       <leader>ca  Normal (whole repository)
     clipboard          <leader>cp  Normal
     open_diff          <leader>cd  Normal
 
@@ -151,9 +157,12 @@ For Pi, install the local Commentry CLI and the extension: >
     mise run install-commentry
     pi install /absolute/path/to/commentry.nvim/integrations/pi
 <
-Restart Pi or run /reload. Pi 1.7+ can open a bound project with /threads inbox
-or /threads cards. Use /threads close to hide the view. Pi shows the 25 most
-recent messages; use Neovim for older messages and saved evidence.
+Restart Pi or run /reload. Pi 1.7+ can open the current worktree with /threads
+inbox or /threads cards. Use /threads close to hide the view. The native
+commentry tool and the standalone Rex clipboard composer use the same v2
+destination as Neovim. Pi shows the 25 most recent messages in its view; use
+Neovim for older messages and saved evidence. For an empty worktree, save
+the first thread from Neovim or use the native commentry tool to create it.
 
 Pi normally uses native delivery. Set COMMENTRY_PI_TRANSPORT=rex for an
 intentional terminal fallback. Native delivery errors never trigger fallback.

@@ -6,14 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-
-	"github.com/corymhall/commentry.nvim/executor"
 )
-
-// Store routes local delivery operations to Executor.
-type Store struct {
-	remote *executor.Client
-}
 
 // DefaultDirectory matches Neovim's default data directory on Unix systems.
 func DefaultDirectory() (string, error) {
@@ -33,11 +26,6 @@ func DefaultDirectory() (string, error) {
 		app = "nvim"
 	}
 	return filepath.Join(base, app, "commentry", "inbox"), nil
-}
-
-// Open connects local delivery to the app selected by Executor's CLI.
-func Open(directory string) *Store {
-	return &Store{remote: &executor.Client{Directory: directory}}
 }
 
 // Project resolves a project directory to its Git root or canonical directory.

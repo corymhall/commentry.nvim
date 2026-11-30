@@ -14,5 +14,3 @@ ln -s /absolute/path/to/commentry.nvim/skills/commentry ~/.agents/skills/comment
 An agent can use the skill when you ask it to read the project inbox or leave
 a note in Commentry. A delivered request can also select the skill. The skill
 does not apply to ordinary code comments or plugin work.
-
-To evaluate review behavior, see [Run an agent review trial](../docs/agent-review-trials.md).

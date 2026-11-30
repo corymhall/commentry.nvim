@@ -3,16 +3,13 @@ package agent
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/corymhall/commentry.nvim/inbox"
-	"github.com/corymhall/commentry.nvim/pibridge"
 	"github.com/corymhall/commentry.nvim/rex"
 )
 
@@ -41,6 +38,10 @@ type rexAgent struct {
 
 // Discover finds existing agents through the configured Rex actions.
 func Discover(ctx context.Context, project string) (Discovery, error) {
+	return discover(ctx, project, true)
+}
+
+func discover(ctx context.Context, project string, allowRelated bool) (Discovery, error) {
 	project, err := inbox.Project(ctx, project)
 	if err != nil {
 		return Discovery{}, err
@@ -65,7 +66,7 @@ func Discover(ctx context.Context, project string) (Discovery, error) {
 		a := inbox.Agent{ID: item.ID, Project: project, Harness: item.Harness, Name: item.Name, RexSession: item.Session, RexBlock: item.Block}
 		if root == project {
 			result.Sessions = append(result.Sessions, a)
-		} else if sameRepository(ctx, root, project) {
+		} else if allowRelated && sameRepository(ctx, root, project) {
 			fallback = append(fallback, a)
 		}
 	}
@@ -94,33 +95,13 @@ func sameRepository(ctx context.Context, first, second string) bool {
 	return common != "" && common == commonGitDirectory(ctx, second)
 }
 
-// Attach selects an existing agent without creating or resuming a session.
-func Attach(ctx context.Context, directory, project, id string) (inbox.Agent, error) {
-	found, err := Discover(ctx, project)
-	if err != nil {
-		return inbox.Agent{}, err
-	}
-	for _, a := range found.Sessions {
-		if a.ID != id {
-			continue
-		}
-		store := inbox.Open(directory)
-		previous, err := store.Agent(ctx, a.Project)
-		if err != nil {
-			return inbox.Agent{}, err
-		}
-		return a, store.RegisterAgent(ctx, a, previous.ID)
-	}
-	return inbox.Agent{}, fmt.Errorf("session is no longer available in this project; list sessions again")
-}
-
 // Inspect checks the selected session without sending input.
-func Inspect(ctx context.Context, a inbox.Agent) (Status, error) {
+func Inspect(ctx context.Context, a inbox.Agent, exactCheckout bool) (Status, error) {
 	status := Status{Agent: a, State: "detached"}
 	if a.ID == "" {
 		return status, nil
 	}
-	state, err := sessionState(ctx, a)
+	state, err := sessionState(ctx, a, exactCheckout)
 	if err != nil {
 		status.State, status.Error = "offline", err.Error()
 		return status, nil
@@ -129,7 +110,7 @@ func Inspect(ctx context.Context, a inbox.Agent) (Status, error) {
 	return status, nil
 }
 
-func sessionState(ctx context.Context, a inbox.Agent) (string, error) {
+func sessionState(ctx context.Context, a inbox.Agent, exactCheckout bool) (string, error) {
 	var current rexAgent
 	if err := rex.Do(ctx, "agent_get", map[string]string{"target": a.ID}, &current); err != nil {
 		return "", err
@@ -138,72 +119,15 @@ func sessionState(ctx context.Context, a inbox.Agent) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if current.CWD == "" || current.ID != a.ID || current.Session != a.RexSession || current.Block != a.RexBlock || current.Harness != a.Harness || (project != a.Project && !sameRepository(ctx, project, a.Project)) {
+	if current.CWD == "" || current.ID != a.ID || current.Session != a.RexSession || current.Block != a.RexBlock || current.Harness != a.Harness {
+		return "", fmt.Errorf("selected Rex agent changed; select it again")
+	}
+	// Managed worktrees must not deliver to a sibling, even if the same
+	// process and pane are still running there.
+	if project != a.Project && (exactCheckout || !sameRepository(ctx, project, a.Project)) {
 		return "", fmt.Errorf("selected Rex agent changed; select it again")
 	}
 	return current.State, nil
-}
-
-// Dispatch delivers pending immutable requests. Claims stay active until the
-// agent explicitly replies with their IDs, never inferred from terminal output.
-func Dispatch(ctx context.Context, directory, project, thread, queueID string) (int, error) {
-	project, err := inbox.Project(ctx, project)
-	if err != nil {
-		return 0, err
-	}
-	store := inbox.Open(directory)
-	a, err := store.Agent(ctx, project)
-	if err != nil || a.ID == "" {
-		return 0, err
-	}
-	return dispatchToAgent(ctx, store, a, directory, thread, queueID)
-}
-
-func dispatchToAgent(ctx context.Context, store *inbox.Store, a inbox.Agent, directory, thread, queueID string) (int, error) {
-	if _, err := sessionState(ctx, a); err != nil {
-		return 0, err
-	}
-	directory, err := dataDirectory(directory)
-	if err != nil {
-		return 0, err
-	}
-	return dispatchPending(ctx, store, a, directory, thread, queueID)
-}
-
-func dispatchPending(ctx context.Context, store *inbox.Store, a inbox.Agent, directory, thread, queueID string) (int, error) {
-	sent := 0
-	for range 100 {
-		selected, err := store.Agent(ctx, a.Project)
-		if err != nil {
-			return sent, err
-		}
-		if selected.ID != a.ID {
-			return sent, fmt.Errorf("project agent selection changed during delivery")
-		}
-		result, err := store.Execute(ctx, inbox.Request{Action: "claim", Project: a.Project, Thread: thread, QueueID: queueID, Author: a.ID})
-		if err != nil {
-			return sent, err
-		}
-		item, ok := result.(map[string]string)
-		if !ok {
-			return sent, nil
-		}
-		prompt := batchPrompt([]map[string]string{item}, a)
-		err = deliver(ctx, a, prompt, item["mode"], directory)
-		if err != nil {
-			// A lost acknowledgement may follow acceptance. Never put this back in
-			// pending automatically, since a replay could repeat real code changes.
-			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-			_, saveErr := store.Execute(cleanup, inbox.Request{Action: "fail", Thread: item["thread"], ClaimID: item["claim_id"], Body: "Delivery failed or its acceptance is unknown. Inspect the existing agent before retrying. " + err.Error()})
-			cancel()
-			return sent, errors.Join(err, saveErr)
-		}
-		sent++
-		if queueID != "" {
-			return sent, nil
-		}
-	}
-	return sent, nil
 }
 
 func dataDirectory(directory string) (string, error) {
@@ -221,12 +145,9 @@ func nativePi(a inbox.Agent) bool {
 	return a.Harness == "pi" && os.Getenv("COMMENTRY_PI_TRANSPORT") != "rex"
 }
 
-func deliver(ctx context.Context, a inbox.Agent, prompt, mode, directory string) error {
+func deliver(ctx context.Context, a inbox.Agent, prompt, mode string) error {
 	if mode != "queue" && mode != "steer" {
 		return fmt.Errorf("unknown delivery mode %q", mode)
-	}
-	if nativePi(a) {
-		return pibridge.Send(ctx, a.ID, a.Project, directory, prompt, mode)
 	}
 	var receipt struct {
 		Target    string `json:"target"`
@@ -242,50 +163,9 @@ func deliver(ctx context.Context, a inbox.Agent, prompt, mode, directory string)
 	return nil
 }
 
-// Steer validates scope and liveness before saving or delivering native input.
-func Steer(ctx context.Context, directory, project, thread string) (any, error) {
-	project, err := inbox.Project(ctx, project)
-	if err != nil {
-		return nil, err
-	}
-	store := inbox.Open(directory)
-	a, err := store.Agent(ctx, project)
-	if err != nil {
-		return nil, err
-	}
-	if a.ID == "" {
-		return nil, fmt.Errorf("no project agent selected; attach an existing session first")
-	}
-	if _, err = sessionState(ctx, a); err != nil {
-		return nil, err
-	}
-	result, err := store.Execute(ctx, inbox.Request{Action: "read", Thread: thread})
-	if err != nil {
-		return nil, err
-	}
-	if result.(inbox.Thread).Project != project {
-		return nil, fmt.Errorf("thread belongs to another project")
-	}
-	result, err = store.Execute(ctx, inbox.Request{Action: "queue", Thread: thread, Mode: "steer"})
-	if err != nil {
-		return nil, err
-	}
-	queued := result.(inbox.Queued)
-	if queued.Status != "pending" {
-		return queued, nil
-	}
-	// Retain the session checked before saving. Dispatch checks the current
-	// selection before claiming work, so a replacement never receives a steer.
-	sent, err := dispatchToAgent(ctx, store, a, directory, thread, queued.ID)
-	if err == nil && sent != 1 {
-		err = fmt.Errorf("request was not submitted; inspect pending delivery")
-	}
-	return map[string]int{"sent": sent}, err
-}
-
 // Focus selects the existing agent's Rex pane through the shared action.
-func Focus(ctx context.Context, a inbox.Agent) error {
-	if _, err := sessionState(ctx, a); err != nil {
+func Focus(ctx context.Context, a inbox.Agent, exactCheckout bool) error {
+	if _, err := sessionState(ctx, a, exactCheckout); err != nil {
 		return err
 	}
 	return rex.Do(ctx, "agent_focus", map[string]string{"target": a.ID}, nil)

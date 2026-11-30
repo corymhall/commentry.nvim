@@ -18,7 +18,7 @@ func NewRootCmd() *cobra.Command {
 		RunE: func(command *cobra.Command, _ []string) error { return command.Help() },
 	}
 	root.PersistentFlags().StringVar(&directory, "directory", "", "Local Commentry data directory")
-	root.AddCommand(newContext(&directory), newCapture(&directory), newRex(&directory), newAgent(&directory), newExecutorClient())
+	root.AddCommand(newContext(&directory), newScope(&directory), newCapture(&directory), newRex(&directory), newAgent(&directory), newExecutorClient())
 	return root
 }
 
@@ -36,6 +36,27 @@ func newContext(directory *string) *cobra.Command {
 			return emit(command, nil, err)
 		}
 		return emit(command, map[string]string{"project": canonical, "directory": dir}, nil)
+	}
+	return command
+}
+
+func newScope(directory *string) *cobra.Command {
+	var project string
+	var provision bool
+	command := &cobra.Command{Use: "scope", Short: "Resolve the v2 destination of a local checkout", Args: cobra.NoArgs}
+	command.Flags().StringVar(&project, "project", "", "Checkout directory, defaults to the current directory")
+	command.Flags().BoolVar(&provision, "provision", false, "Create the default workspace if none exists")
+	command.RunE = func(command *cobra.Command, _ []string) error {
+		checkout, err := inbox.Project(command.Context(), project)
+		if err != nil {
+			return emit(command, nil, err)
+		}
+		dir, err := resolveDirectory(*directory)
+		if err != nil {
+			return emit(command, nil, err)
+		}
+		scope, err := inbox.ResolveWorkspace(command.Context(), checkout, dir, provision)
+		return emit(command, scope, err)
 	}
 	return command
 }

@@ -30,7 +30,7 @@ if (cliTrace && (command === "call" || command === "resume"))
 
 async function executor() {
   mkdirSync(dirname(path), { recursive: true });
-  const db = database(path, false);
+  const db = database(path);
   const dir = new URL("../integrations/executor/migrations/", import.meta.url);
   const files = readdirSync(dir)
     .filter((name) => name.endsWith(".sql"))

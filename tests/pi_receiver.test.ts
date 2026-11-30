@@ -43,7 +43,7 @@ test("native receiver validates session identity, uses queue/steer and releases 
     const input = {
       ...identity,
       mode: "queue",
-      text: "COMMENTRY_BATCH_V1\nA user followup",
+      text: "COMMENTRY_BATCH_V2\nA user followup",
     };
     assert.equal(
       (

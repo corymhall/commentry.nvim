@@ -15,6 +15,21 @@ describe("bound project inbox workflow", function()
     return vim.trim(result.stdout)
   end
 
+  local function select_target(scope)
+    assert(Store.command({
+      "agent",
+      "--project",
+      checkout,
+      "workspace-target",
+      "--workspace",
+      scope.workspace,
+      "--project-id",
+      scope.project_id,
+      "select",
+      "fixture/session/123",
+    }))
+  end
+
   local function evidence(scope, id)
     local anchors = assert(V2.call(scope, "threads.anchors", { thread_id = id })).items
     local ids = vim.tbl_map(function(item)
@@ -102,8 +117,52 @@ describe("bound project inbox workflow", function()
     vim.fn.delete(checkout, "rf")
   end)
 
+  it("creates a repository project on first save and keeps linked worktrees separate", function()
+    git("init")
+    git(
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=fixture@example.invalid",
+      "-c",
+      "commit.gpgSign=false",
+      "commit",
+      "--allow-empty",
+      "-m",
+      "fixture"
+    )
+    local linked = checkout .. "/linked"
+    git("worktree", "add", "--detach", linked)
+    local workspace = assert(V2.automatic(checkout, false))
+    assert.is_nil(workspace.project_id)
+    vim.cmd("Commentry inbox")
+    assert.is_nil(V2.lookup(checkout))
+    assert.is_nil(assert(V2.automatic(checkout, false)).project_id)
+    mapped(vim.fn.bufnr("commentry://inbox"), "n")
+    save("Main worktree conversation")
+    displayed("Main worktree conversation")
+    local main = assert(V2.lookup(checkout))
+    mapped(vim.fn.bufnr("commentry://inbox"), "q")
+    vim.cmd.cd(vim.fn.fnameescape(linked))
+    vim.cmd("Commentry inbox")
+    mapped(vim.fn.bufnr("commentry://inbox"), "n")
+    save("Linked worktree conversation")
+    displayed("Linked worktree conversation")
+    local topic = assert(V2.lookup(linked))
+    assert.are.same(main.project_id, topic.project_id)
+    assert.are_not.same(main.worktree_id, topic.worktree_id)
+    local function listing()
+      return table.concat(vim.api.nvim_buf_get_lines(vim.fn.bufnr("commentry://inbox"), 0, -1, false), "\n")
+    end
+    assert.is_nil(listing():find("Main worktree", 1, true))
+    vim.cmd("Commentry inbox project")
+    assert.is_true(vim.wait(8000, function()
+      local text = listing()
+      return text:find("Main worktree", 1, true) ~= nil and text:find("Linked worktree", 1, true) ~= nil
+    end))
+  end)
+
   it("captures, edits, sends and answers a v2 thread through the existing controls", function()
-    local legacy = assert(Store.create({ project = checkout, pending = true, body = "Old draft stays put" }))
     vim.cmd("Commentry inbox bind")
     local scope = assert(V2.lookup(checkout))
     local line = "local " .. vim.fn.nr2char(945) .. " = 1"
@@ -202,21 +261,6 @@ describe("bound project inbox workflow", function()
       end),
       "the inbox refresh retains cards for unselected code threads"
     )
-    assert.is_true(assert(Store.get(legacy)).pending)
-    assert.are.same(0, #assert(Store.get(legacy)).queue)
-    for _, entry in ipairs({
-      { route = "all", text = "Only in the original project inbox" },
-      { route = "named review-check", inbox = "review-check", text = "Only in the named inbox" },
-    }) do
-      vim.cmd("Commentry inbox " .. entry.route)
-      mapped(vim.fn.bufnr("commentry://inbox"), "n")
-      save(entry.text)
-      displayed(entry.text)
-      assert.is_true(vim.iter(assert(Store.list(checkout, { inbox = entry.inbox }))):any(function(row)
-        return row.messages[1].body == entry.text
-      end))
-      assert.are.same(scope, V2.lookup(checkout))
-    end
     vim.cmd("Commentry inbox " .. id)
     displayed("Reproduced.")
     local saved = assert(V2.call(scope, "requests.get", { request_id = item.request_id }))
@@ -241,9 +285,11 @@ describe("bound project inbox workflow", function()
     vim.api.nvim_buf_set_lines(file, 0, -1, false, { "changed code" })
     assert(V2.unbind(checkout))
     mapped(composer, "<CR>")
-    local legacy = assert(Store.list(checkout))
-    assert.are.same(1, #legacy)
-    assert.are.same({ "original code" }, legacy[1].source.lines)
+    local discovered = assert(V2.lookup(checkout))
+    assert.are_not.same(scope.project_id, discovered.project_id)
+    local created = assert(V2.call(discovered, "threads.list", { project_id = discovered.project_id }))
+    assert.are.same(1, #created.items)
+    assert.are.same("original code\n", Evidence.excerpt(evidence(discovered, created.items[1].id)[1]))
 
     assert(V2.bind(checkout, scope))
     local register = vim.fn.getreginfo("a")
@@ -255,7 +301,6 @@ describe("bound project inbox workflow", function()
     save("Review the original register")
     assert.are.same(composer, vim.api.nvim_get_current_buf())
     assert.are.same({ "Review the original register" }, vim.api.nvim_buf_get_lines(composer, 0, -1, false))
-    assert.are.same(1, #assert(Store.list(checkout)))
     assert(V2.bind(checkout, scope))
     mapped(composer, "<CR>")
     local catalog = assert(V2.call(scope, "threads.list", { project_id = scope.project_id }))
@@ -565,7 +610,7 @@ describe("bound project inbox workflow", function()
     local id = assert(Store.create({ project = checkout, body = "Original request", pending = true }))
     local request = assert(V2.call(scope, "requests.send", { thread_id = id, key = "send-before-expiry" }))
     assert(V2.call(scope, "messages.post", { thread_id = id, key = "later-note", body = "Later unsent note" }))
-    assert(Store.command({ "agent", "--project", checkout, "attach", "fixture/session/123", "--select-only" }))
+    select_target(scope)
     local claim = assert(V2.call(scope, "requests.claim", {
       request_id = request.id,
       lease_ms = 4000,
@@ -615,7 +660,7 @@ describe("bound project inbox workflow", function()
     local existing_request = assert(V2.call(scope, "requests.send", { thread_id = existing, key = "existing" }))
     local resolved_request = assert(V2.call(scope, "requests.send", { thread_id = resolved, key = "resolved" }))
     assert(V2.call(scope, "threads.resolve", { thread_id = resolved, resolved = true, key = "resolve" }))
-    assert(Store.command({ "agent", "--project", checkout, "attach", "fixture/session/123", "--select-only" }))
+    select_target(scope)
     local session = assert(V2.call(scope, "sessions.register", {
       key = "batch-session",
       host = assert(vim.uv.os_gethostname()),
@@ -704,7 +749,7 @@ describe("bound project inbox workflow", function()
     local scope = assert(V2.lookup(checkout))
     local id = assert(Store.create({ project = checkout, body = "Commit before disconnect" }))
     local request = assert(V2.call(scope, "requests.send", { thread_id = id, key = "lost-claim-request" }))
-    assert(Store.command({ "agent", "--project", checkout, "attach", "fixture/session/123", "--select-only" }))
+    select_target(scope)
     local marker = db .. ".lost"
     vim.env.COMMENTRY_V2_FIXTURE_LOSE_CLAIM_REPLY = marker
     local args = {
@@ -741,7 +786,7 @@ describe("bound project inbox workflow", function()
     vim.env.COMMENTRY_INBOX_DIR = checkout .. "/owner's inbox"
     local first = assert(Store.create({ project = checkout, body = "Approved work", pending = true }))
     local second = assert(Store.create({ project = checkout, body = "Also approved", pending = true }))
-    assert(Store.command({ "agent", "--project", checkout, "attach", "fixture/session/123", "--select-only" }))
+    select_target(scope)
     vim.env.COMMENTRY_V2_FIXTURE_BROWSER = "1"
     local args = {
       "agent",
@@ -797,7 +842,7 @@ describe("bound project inbox workflow", function()
     vim.cmd("Commentry inbox bind")
     local scope = assert(V2.lookup(checkout))
     assert(Store.create({ project = checkout, body = "Approve this form" }))
-    assert(Store.command({ "agent", "--project", checkout, "attach", "fixture/session/123", "--select-only" }))
+    select_target(scope)
     vim.env.COMMENTRY_V2_FIXTURE_BROWSER = "form"
     local base =
       { "agent", "--project", checkout, "inbox-v2", "--workspace", scope.workspace, "--project-id", scope.project_id }
@@ -849,7 +894,7 @@ describe("bound project inbox workflow", function()
     vim.cmd("Commentry inbox bind")
     local scope = assert(V2.lookup(checkout))
     local thread = assert(Store.create({ project = checkout, body = "Steer-only work" }))
-    assert(Store.command({ "agent", "--project", checkout, "attach", "fixture/session/123", "--select-only" }))
+    select_target(scope)
     local host = assert(vim.uv.os_gethostname())
     local session = assert(V2.call(scope, "sessions.register", {
       key = "mode-session",

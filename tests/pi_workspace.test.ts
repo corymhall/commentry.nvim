@@ -1,14 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import test from "node:test";
 import { ThreadCache } from "../integrations/pi/thread-cache.ts";
-import {
-  readBinding,
-  type Thread,
-  Workspace,
-} from "../integrations/pi/workspace.ts";
+import { type Thread, Workspace } from "../integrations/pi/workspace.ts";
 
 const scope = {
   workspace: "workspace",
@@ -315,16 +308,4 @@ test("cache keeps newer history and forces a catalog read when a lease expires",
   cache.remember({ id: "selected", cursor: 13, messages: [] });
   assert.equal(cache.history("selected"), latest);
   assert.deepEqual(cache.versions(), { selected: 15 });
-});
-
-test("an unbound checkout gets binding guidance instead of an inferred workspace", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "commentry-pi-bind-"));
-  t.after(() => rm(root, { recursive: true }));
-  await assert.rejects(
-    readBinding("/work/tree", {
-      XDG_STATE_HOME: root,
-      NVIM_APPNAME: "review-nvim",
-    }),
-    /Bind this checkout/,
-  );
 });

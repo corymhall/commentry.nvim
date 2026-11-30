@@ -18,10 +18,10 @@ vim.wo[body_win].number = false
 vim.wo[body_win].relativenumber = false
 vim.wo[body_win].list = false
 local preview, preview_win
-local thread
-local queued
+local thread, destination, send_error
+local key, previous, attempted
 local function header()
-  vim.wo[body_win].winbar = " Comment / Original inbox (v1) / "
+  vim.wo[body_win].winbar = " Comment / Worktree inbox / "
     .. vim.fn.fnamemodify(options.project, ":t"):gsub("%%", "%%%%")
   vim.wo[body_win].statusline = " Ctrl-s Save  Ctrl-d Save + queue  Ctrl-p Project  :q Cancel"
 end
@@ -44,8 +44,8 @@ if options.text ~= nil then
   vim.api.nvim_win_set_height(preview_win, math.max(2, math.min(8, math.floor(vim.o.lines / 3))))
   vim.api.nvim_set_current_win(body_win)
 end
-local function request(input)
-  local path = "tools.commentry.rpc"
+local function request(route, input)
+  local path = "tools.commentry.v2." .. route
   local launched, result = pcall(function()
     return vim
       .system({ "executor", "call", path, "--input-file", "-" }, {
@@ -98,49 +98,92 @@ local function local_command(args)
   local stderr = vim.trim(result.stderr or "")
   return nil, stderr ~= "" and stderr or "Local Commentry command failed."
 end
--- This standalone composer has no Neovim workspace binding. Keep its
--- original inbox destination visible instead of silently switching backends.
-local function save(queue)
-  if not thread then
-    local text = table.concat(vim.api.nvim_buf_get_lines(body, 0, -1, false), "\n")
-    thread = request({ action = "create", project = options.project, body = text, text = options.text, pending = true })
-    if not thread then
-      return
-    end
-    -- A queue failure must not create another thread when the user retries.
-    vim.bo[body].modifiable = false
+local function save_thread()
+  local text = table.concat(vim.api.nvim_buf_get_lines(body, 0, -1, false), "\n")
+  if vim.trim(text) == "" then
+    vim.notify("Enter a comment first", vim.log.levels.WARN)
+    return
   end
-  if queue then
-    if not queued then
-      queued = request({ action = "queue", thread = thread })
-      if not queued then
-        return
-      end
-      -- Retain the receipt so another Ctrl-d cannot replay uncertain delivery.
-      if queued.status == "pending" then
-        local _, err = local_command({
-          "agent",
-          "--project",
-          options.project,
-          "dispatch",
-          "--thread",
-          thread,
-          "--queue-id",
-          queued.id,
-        })
-        queued.delivery_error = err
-      end
-    end
-    if queued.delivery_error then
-      vim.wo[body_win].statusline = " Saved / delivery failed. Inspect inbox. Ctrl-s Close"
-      vim.notify(
-        "Comment saved. "
-          .. queued.delivery_error
-          .. " Use :Commentry inbox all to inspect original inbox delivery before retrying.",
-        vim.log.levels.WARN
-      )
+  if not destination then
+    local err
+    destination, err = local_command({ "scope", "--project", options.project, "--provision" })
+    if not destination then
+      vim.notify(err, vim.log.levels.ERROR)
       return
     end
+  end
+  if text ~= previous then
+    key = (assert(vim.uv.random(16)):gsub(".", function(byte)
+      return ("%02x"):format(byte:byte())
+    end))
+    previous = text
+  end
+  local input = {
+    workspace = destination.workspace,
+    identity = destination.identity,
+    project_id = not destination.checkout and destination.project_id or nil,
+    checkout = destination.checkout,
+    key = key,
+    title = vim.fn.strcharpart(vim.trim(text):match("[^\r\n]+") or "Conversation", 0, 100),
+    message = { body = text },
+    pending = true,
+  }
+  if options.text and options.text ~= "" then
+    input.evidence = {
+      {
+        artifact = {
+          name = "Captured text",
+          encoding = "text",
+          media_type = "text/plain",
+          data = options.text,
+          capture = { origin = "clipboard" },
+        },
+      },
+    }
+  end
+  local result = request(input.evidence and "threads.capture" or "threads.create", input)
+  if result then
+    destination.project_id = result.project_id or destination.project_id
+    destination.worktree_id = result.worktree_id or destination.worktree_id
+    vim.bo[body].modifiable = false
+    return result.id
+  end
+end
+
+local function save(queue)
+  thread = thread or save_thread()
+  if not thread then
+    return
+  end
+  if queue and not attempted then
+    attempted = true
+    local args = {
+      "agent",
+      "--project",
+      options.project,
+      "inbox-v2",
+      "--workspace",
+      destination.workspace,
+      "--project-id",
+      destination.project_id,
+      "--action",
+      "send",
+      "--thread",
+      thread,
+    }
+    if destination.identity then
+      vim.list_extend(args, { "--identity", destination.identity })
+    end
+    if destination.worktree_id then
+      vim.list_extend(args, { "--worktree-id", destination.worktree_id })
+    end
+    local result, err = local_command(args)
+    send_error = err or (result and result.failed > 0 and table.concat(result.errors, "\n"))
+  end
+  if queue and send_error then
+    vim.wo[body_win].statusline = " Saved / delivery failed. Inspect inbox. Ctrl-s Close"
+    vim.notify("Comment saved. " .. send_error .. " Inspect :Commentry inbox before retrying.", vim.log.levels.WARN)
+    return
   end
   vim.cmd("qa!")
 end
@@ -167,7 +210,7 @@ for key, action in pairs({
           vim.notify(err, vim.log.levels.ERROR)
           return
         end
-        options.project = location.project
+        options.project, destination, previous = location.project, nil, nil
         header()
       end
     end)

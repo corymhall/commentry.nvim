@@ -35,12 +35,10 @@ sign in to the app's host:
 executor login --host https://YOUR_EXECUTOR
 ```
 
-In your checkout, bind the workspace and open the inbox:
-
-```vim
-:Commentry inbox bind
-:Commentry inbox
-```
+In your checkout, open the worktree inbox with `:Commentry inbox`. The first
+save creates the project and registers the checkout if needed. Use
+`:Commentry inbox project` to see all worktrees in the repository, or
+`:Commentry inbox bind` to choose a different destination.
 
 ## Use the inbox
 

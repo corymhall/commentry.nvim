@@ -1,5 +1,6 @@
 ---@module 'luassert'
-local Store = require("commentry.inbox.store")
+local Evidence = require("commentry.inbox.v2_evidence")
+local V2 = require("commentry.inbox.v2")
 
 describe("external capture composer", function()
   local root, previous
@@ -41,6 +42,16 @@ describe("external capture composer", function()
       :wait(10000)
   end
 
+  local function saved()
+    local scope = assert(V2.automatic(root, false))
+    if not scope.project_id then
+      return scope, {}
+    end
+    local result =
+      assert(V2.call(scope, "threads.list", { project_id = scope.project_id, worktree_id = scope.worktree_id }))
+    return scope, result.items
+  end
+
   it("retains invalid drafts and saves the clipboard, multiline body and queue request", function()
     local result = run([[
       keys['<C-S>']()
@@ -49,26 +60,35 @@ describe("external capture composer", function()
       keys['<C-D>']()
     ]])
     assert.are.same(0, result.code, result.stderr)
-    local threads = assert(Store.list(root))
+    local scope, threads = saved()
     assert.are.same(1, #threads)
-    assert.are.same({ "Copied error", "with context" }, threads[1].source.lines)
-    assert.are.same("Explain this error\nCan we make it clearer?", threads[1].messages[1].body)
-    assert.are.same("pending", threads[1].queue[1].status)
+    local id = threads[1].id
+    local anchors = assert(V2.call(scope, "threads.anchors", { thread_id = id })).items
+    local excerpts = assert(V2.call(scope, "anchors.evidence", { anchor_ids = { anchors[1].anchor_id } }))
+    assert.are.same("Copied error\nwith context", Evidence.excerpt(excerpts[1]))
+    local history = assert(V2.call(scope, "messages.list", { thread_id = id })).items
+    assert.are.same("Explain this error\nCan we make it clearer?", history[1].body)
+    assert.are.same("queued", threads[1].delivery)
   end)
 
   it("cancels without creating a thread", function()
     local result = run("keys.q()")
     assert.are.same(0, result.code, result.stderr)
-    assert.are.same({}, assert(Store.list(root)))
+    local scope, threads = saved()
+    assert.is_nil(scope.project_id)
+    assert.are.same({}, threads)
   end)
 
   it("keeps delivery failures visible and does not resend an uncertain request", function()
     local result = run([[
       local system, attempts = vim.system, 0
       vim.system = function(argv, opts)
-        if argv[1] == 'commentry' and vim.tbl_contains(argv, 'dispatch') then
+        if argv[1] == 'commentry' and vim.tbl_contains(argv, 'inbox-v2') then
           attempts = attempts + 1
-          return {wait=function() return {code=1,stdout=vim.json.encode({ok=false,error='Acceptance is unknown'})} end}
+          return {wait=function(timeout)
+            assert(system(argv, opts):wait(timeout).code == 0)
+            return {code=1,stdout=vim.json.encode({ok=false,error='Acceptance is unknown'})}
+          end}
         end
         return system(argv, opts)
       end
@@ -81,9 +101,10 @@ describe("external capture composer", function()
       keys['<C-S>']()
     ]])
     assert.are.same(0, result.code, result.stderr)
-    local threads = assert(Store.list(root))
+    local scope, threads = saved()
     assert.are.same(1, #threads)
-    assert.are.same("A saved comment with uncertain delivery", threads[1].messages[1].body)
-    assert.are.same(1, #threads[1].queue)
+    assert.are.same("A saved comment with uncertain delivery", threads[1].title)
+    local requests = assert(V2.call(scope, "requests.list", { thread_id = threads[1].id })).items
+    assert.are.same(1, #requests)
   end)
 end)

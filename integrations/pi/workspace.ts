@@ -1,13 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
-import { homedir, hostname } from "node:os";
-import { join } from "node:path";
+import { hostname } from "node:os";
+import type { CheckoutScope } from "./executor.ts";
 
-export type Scope = {
-  workspace: string;
-  project_id: string;
-  identity?: string;
-};
+export type Scope = CheckoutScope & { workspace: string; project_id: string };
 export type Thread = {
   id: string;
   title: string;
@@ -85,45 +80,6 @@ type Call = <T>(
 type Mode = "queue" | "steer";
 type Item = { thread_id: string; request_id: string; attempt_id: string };
 
-export async function readBinding(
-  project: string,
-  env = process.env,
-): Promise<Scope> {
-  const key = createHash("sha256")
-    .update(JSON.stringify([project]))
-    .digest("hex");
-  const path = join(
-    env.XDG_STATE_HOME || join(homedir(), ".local", "state"),
-    env.NVIM_APPNAME || "nvim",
-    "commentry",
-    "v2",
-    `binding-${key}.json`,
-  );
-  let raw: string;
-  try {
-    raw = await readFile(path, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT")
-      throw new Error(
-        "Bind this checkout in Neovim with :Commentry inbox bind, then reopen /threads.",
-      );
-    throw error;
-  }
-  const value: Partial<Scope> | null = JSON.parse(raw);
-  if (
-    !value ||
-    typeof value.workspace !== "string" ||
-    !value.workspace ||
-    typeof value.project_id !== "string" ||
-    !value.project_id ||
-    (value.identity != null && typeof value.identity !== "string")
-  ) {
-    throw new Error("Invalid Commentry v2 checkout binding");
-  }
-  const { workspace, project_id, identity } = value;
-  return { workspace, project_id, ...(identity ? { identity } : {}) };
-}
-
 export function ready(thread: Thread) {
   return thread.unsent && !thread.resolved && !thread.pending;
 }
@@ -192,6 +148,7 @@ export class Workspace {
       "threads.list",
       {
         project_id: this.scope.project_id,
+        worktree_id: this.scope.worktree_id,
         after_id: after,
         limit: 100,
       },
@@ -219,6 +176,7 @@ export class Workspace {
       "inbox.open",
       {
         project_id: this.scope.project_id,
+        worktree_id: this.scope.worktree_id,
         after: request.after,
         thread_id: request.selected,
         fallback: request.defaultSelection && {
@@ -271,7 +229,13 @@ export class Workspace {
   create(title: string, body: string, key: string) {
     return this.write<{ id: string }>(
       "threads.create",
-      { project_id: this.scope.project_id, title, message: { body } },
+      {
+        ...(this.scope.checkout
+          ? { checkout: this.scope.checkout }
+          : { project_id: this.scope.project_id }),
+        title,
+        message: { body },
+      },
       key,
     );
   }
@@ -317,6 +281,7 @@ export class Workspace {
           }[];
         }>("requests.send_batch", {
           project_id: this.scope.project_id,
+          worktree_id: this.scope.worktree_id,
           thread_ids: eligible.slice(offset, offset + 25).map(({ id }) => id),
           mode,
           recipient_session_id: session,
@@ -357,6 +322,7 @@ export class Workspace {
       const page: { items: Request[]; cursor: number; has_more: boolean } =
         await this.read("requests.pending", {
           project_id: this.scope.project_id,
+          worktree_id: this.scope.worktree_id,
           thread_id: thread.id,
           after,
           limit: 25,
@@ -395,6 +361,7 @@ export class Workspace {
       }[];
     }>("requests.claim_batch", {
       project_id: this.scope.project_id,
+      worktree_id: this.scope.worktree_id,
       request_ids: ids,
       session_id: session,
       mode,

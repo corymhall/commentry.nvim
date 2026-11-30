@@ -16,15 +16,16 @@ import (
 
 // WorkspaceDelivery identifies a v2 project and a local inbox action.
 type WorkspaceDelivery struct {
-	Workspace string
-	ProjectID string
-	Identity  string
-	Thread    string
-	AttemptID string
-	ResumeID  string
-	Approve   bool
-	Action    string
-	Mode      string
+	Workspace  string
+	ProjectID  string
+	WorktreeID string
+	Identity   string
+	Thread     string
+	AttemptID  string
+	ResumeID   string
+	Approve    bool
+	Action     string
+	Mode       string
 }
 
 // WorkspaceReceipt keeps queued work distinct from locally submitted work.
@@ -35,6 +36,8 @@ type WorkspaceReceipt struct {
 	Failed  int      `json:"failed"`
 	Errors  []string `json:"errors"`
 }
+
+const batchQueueMode = "queue"
 
 type workspaceAPI struct {
 	*executor.CommandClient
@@ -48,6 +51,14 @@ func (api workspaceAPI) call(ctx context.Context, name string, input map[string]
 		input["identity"] = api.Identity
 	}
 	return api.Call(ctx, "v2."+name, input, out)
+}
+
+func (api workspaceAPI) deliveryScope(input map[string]any) map[string]any {
+	input["project_id"] = api.ProjectID
+	if api.WorktreeID != "" {
+		input["worktree_id"] = api.WorktreeID
+	}
+	return input
 }
 
 func (api workspaceAPI) write(ctx context.Context, name string, input map[string]any, out any) error {
@@ -99,8 +110,7 @@ Save the answer with requests.finish, using that same attempt_id, the answer bod
 ` + string(body)
 }
 
-// The local host owns the selected session and submits notifications after
-// Executor has saved and claimed the request. No v1 thread is read or replayed.
+// The local host checks the selected session before submitting claimed work.
 type workspaceHost struct {
 	api       workspaceAPI
 	project   string
@@ -111,16 +121,20 @@ type workspaceHost struct {
 }
 
 // DeliverWorkspace saves or delivers v2 work through the selected local agent.
-func DeliverWorkspace(ctx context.Context, directory, project string, selected inbox.Agent, options WorkspaceDelivery) (WorkspaceReceipt, error) {
+func DeliverWorkspace(ctx context.Context, directory, project string, options WorkspaceDelivery) (WorkspaceReceipt, error) {
 	client := executor.NewCommandClient(ctx, directory, os.Stderr)
 	defer client.Close()
 	host := workspaceHost{
-		api:      workspaceAPI{CommandClient: client, WorkspaceDelivery: options, directory: directory},
-		project:  project,
-		selected: selected,
-		receipt:  WorkspaceReceipt{Errors: []string{}},
+		api:     workspaceAPI{CommandClient: client, WorkspaceDelivery: options, directory: directory},
+		project: project,
+		receipt: WorkspaceReceipt{Errors: []string{}},
 	}
-	err := host.run(ctx)
+	selected, err := host.api.selectedTarget(ctx, project)
+	if err != nil {
+		return host.receipt, err
+	}
+	host.selected = selected
+	err = host.run(ctx)
 	return host.receipt, err
 }
 
@@ -162,7 +176,8 @@ func (api workspaceAPI) checkThread(ctx context.Context) error {
 	}
 	var detail struct {
 		Thread struct {
-			Project string `json:"project_id"`
+			Project  string `json:"project_id"`
+			Worktree string `json:"worktree_id"`
 		} `json:"thread"`
 	}
 	if err := api.call(ctx, "threads.get", map[string]any{"thread_id": api.Thread}, &detail); err != nil {
@@ -170,6 +185,9 @@ func (api workspaceAPI) checkThread(ctx context.Context) error {
 	}
 	if detail.Thread.Project != api.ProjectID {
 		return fmt.Errorf("thread is outside the bound workspace project")
+	}
+	if api.WorktreeID != "" && detail.Thread.Worktree != api.WorktreeID {
+		return fmt.Errorf("thread is outside the bound worktree")
 	}
 	return nil
 }
@@ -182,7 +200,7 @@ func (h *workspaceHost) prepare(ctx context.Context) error {
 	if a.ID == "" {
 		return fmt.Errorf("no project agent selected; attach an existing session first")
 	}
-	if _, err := sessionState(ctx, a); err != nil {
+	if _, err := sessionState(ctx, a, h.api.WorktreeID != ""); err != nil {
 		return err
 	}
 	host, err := os.Hostname()
@@ -321,7 +339,7 @@ func (api workspaceAPI) saveProjectRequests(ctx context.Context, result *Workspa
 			Items []stagedRequest `json:"items"`
 			Next  string          `json:"next"`
 		}
-		args := map[string]any{"project_id": api.ProjectID, "mode": batchQueueMode}
+		args := api.deliveryScope(map[string]any{"mode": batchQueueMode})
 		if after != "" {
 			args["after_id"] = after
 		}
@@ -358,7 +376,7 @@ func (api workspaceAPI) pending(ctx context.Context) ([]workspaceRequest, error)
 	var after int64
 	for {
 		var page workspaceRequestPage
-		if err := api.call(ctx, "requests.pending", map[string]any{"project_id": api.ProjectID, "after": after}, &page); err != nil {
+		if err := api.call(ctx, "requests.pending", api.deliveryScope(map[string]any{"after": after}), &page); err != nil {
 			return nil, err
 		}
 		work = append(work, page.Items...)
@@ -439,10 +457,10 @@ func (h *workspaceHost) dispatchBatch(ctx context.Context, work []workspaceReque
 		ids = append(ids, req.ID)
 	}
 	var claims claimBatchReceipt
-	input := map[string]any{
-		"project_id": h.api.ProjectID, "request_ids": ids, "mode": work[0].Mode,
+	input := h.api.deliveryScope(map[string]any{
+		"request_ids": ids, "mode": work[0].Mode,
 		"session_id": h.sessionID, "lease_ms": 3600000,
-	}
+	})
 	if expectedRoute != nil {
 		input["expected_route"] = *expectedRoute
 		input["exact_session"] = true
@@ -486,14 +504,14 @@ func (h *workspaceHost) probePi(ctx context.Context) (string, error) {
 
 func (h *workspaceHost) submit(ctx context.Context, mode string, items []workspaceNotice) error {
 	dir, a := h.api.directory, h.selected
-	current, err := inbox.Open(dir).Agent(ctx, h.project)
+	current, err := h.api.selectedTarget(ctx, h.project)
 	if err != nil {
 		return err
 	}
 	if current != a {
 		return fmt.Errorf("project agent selection changed during delivery")
 	}
-	if _, err = sessionState(ctx, a); err != nil {
+	if _, err = sessionState(ctx, a, h.api.WorktreeID != ""); err != nil {
 		return err
 	}
 	directory, err := dataDirectory(dir)
@@ -504,5 +522,5 @@ func (h *workspaceHost) submit(ctx context.Context, mode string, items []workspa
 	if nativePi(a) {
 		return pibridge.SendToSession(ctx, a.ID, a.Project, directory, h.piSession, prompt, mode)
 	}
-	return deliver(ctx, a, prompt, mode, directory)
+	return deliver(ctx, a, prompt, mode)
 }

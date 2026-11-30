@@ -12,6 +12,7 @@ type Thread = {
   id: string;
   title: string;
   project_id: string | null;
+  worktree_id: string | null;
   actor_id: string;
   resolved: number;
   last_change: number;
@@ -561,6 +562,65 @@ export function catalogList(
   };
 }
 
+type TargetKey = { project_id: string; checkout_key: string };
+type RuntimeTarget = {
+  id: string;
+  harness: string;
+  name?: string;
+  rex_session: string;
+  rex_block: string;
+};
+
+function targetKey(ctx: Scope, input: TargetKey) {
+  row(ctx, "projects", input.project_id);
+  fingerprint(input.checkout_key);
+  return [
+    ctx.workspace,
+    input.project_id,
+    ctx.actor,
+    input.checkout_key,
+  ] as const;
+}
+
+export function runtimeTarget(ctx: Scope, input: TargetKey) {
+  const saved = ctx.sql
+    .exec<{ target: string }>(
+      `SELECT target FROM v2_runtime_targets
+     WHERE (workspace_id,project_id,actor_id,checkout_key)=(?,?,?,?)`,
+      ...targetKey(ctx, input),
+    )
+    .toArray()[0];
+  return saved ? { target: JSON.parse(saved.target) as RuntimeTarget } : {};
+}
+
+export function replaceRuntimeTarget(
+  ctx: Scope,
+  input: TargetKey & { expected?: string; target?: RuntimeTarget },
+) {
+  const key = targetKey(ctx, input);
+  const { target } = runtimeTarget(ctx, input);
+  requireThat(
+    target?.id === input.expected,
+    "selected runtime changed; inspect it before replacing it",
+  );
+  if (!input.target) {
+    ctx.sql.exec(
+      `DELETE FROM v2_runtime_targets WHERE (workspace_id,project_id,actor_id,checkout_key)=(?,?,?,?)`,
+      ...key,
+    );
+  } else {
+    for (const value of Object.values(input.target))
+      boundedText(value, 512, "runtime target field");
+    ctx.sql.exec(
+      `INSERT INTO v2_runtime_targets VALUES (?,?,?,?,?)
+     ON CONFLICT(workspace_id,project_id,actor_id,checkout_key) DO UPDATE SET target=excluded.target`,
+      ...key,
+      JSON.stringify(input.target),
+    );
+  }
+  return { cursor: change(ctx, "runtime_target.updated", input.checkout_key) };
+}
+
 export function registerSession(
   ctx: Scope,
   input: { runtime: string; host: string; external_id: string },
@@ -670,9 +730,56 @@ function membership(
   };
 }
 
+type Checkout = { repository_key: string; worktree_key: string; name: string };
+
+export function checkoutLookup(
+  ctx: Scope,
+  input: Pick<Checkout, "repository_key" | "worktree_key">,
+) {
+  fingerprint(input.repository_key);
+  fingerprint(input.worktree_key);
+  return (
+    ctx.sql
+      .exec<{ project_id: string; worktree_id: string | null }>(
+        `SELECT p.project_id,w.id AS worktree_id FROM v2_repo_projects p
+     LEFT JOIN v2_worktrees w ON (w.workspace_id,w.project_id,w.id)=(p.workspace_id,p.project_id,?)
+     WHERE (p.workspace_id,p.repository_key)=(?,?)`,
+        input.worktree_key,
+        ctx.workspace,
+        input.repository_key,
+      )
+      .toArray()[0] ?? { project_id: null, worktree_id: null }
+  );
+}
+
+function registerCheckout(ctx: Scope, input: Checkout) {
+  const known = checkoutLookup(ctx, input);
+  boundedText(input.name, 256, "repository name");
+  const project = known.project_id ?? catalogCreate(ctx, "projects", input).id;
+  if (!known.project_id) {
+    ctx.sql.exec(
+      "INSERT INTO v2_repo_projects VALUES (?,?,?)",
+      ctx.workspace,
+      input.repository_key,
+      project,
+    );
+  }
+  if (!known.worktree_id) {
+    ctx.sql.exec(
+      "INSERT INTO v2_worktrees VALUES (?,?,?)",
+      ctx.workspace,
+      project,
+      input.worktree_key,
+    );
+    change(ctx, "worktree.registered", input.worktree_key);
+  }
+  return { project_id: project, worktree_id: input.worktree_key };
+}
+
 type ThreadInput = {
   title: string;
   project_id?: string;
+  checkout?: Checkout;
   origin?: { thread_id: string; anchor_id?: string };
   message?: MessageInput;
   anchors?: readonly string[];
@@ -683,13 +790,19 @@ export function threadCreate(ctx: Scope, input: ThreadInput) {
   boundedText(input.title, 512, "title");
   if (input.pending)
     requireThat(input.message, "a pending draft needs a message");
+  requireThat(
+    !(input.checkout && input.project_id),
+    "choose a checkout or an explicit project",
+  );
   if (input.project_id) row(ctx, "projects", input.project_id);
+  const checkout = input.checkout && registerCheckout(ctx, input.checkout);
   const id = identifier();
   ctx.sql.exec(
-    "INSERT INTO v2_threads(workspace_id,id,project_id,actor_id,title,last_change) VALUES (?,?,?,?,?,0)",
+    "INSERT INTO v2_threads(workspace_id,id,project_id,worktree_id,actor_id,title,last_change) VALUES (?,?,?,?,?,?,0)",
     ctx.workspace,
     id,
-    asNull(input.project_id),
+    asNull(checkout?.project_id ?? input.project_id),
+    asNull(checkout?.worktree_id),
     ctx.actor,
     input.title,
   );
@@ -712,7 +825,7 @@ export function threadCreate(ctx: Scope, input: ThreadInput) {
       ctx.workspace,
       id,
     );
-  return { id, cursor: head(ctx) };
+  return { id, cursor: head(ctx), ...checkout };
 }
 
 function draftMessage(ctx: Scope, thread: string, expected?: string) {
@@ -892,7 +1005,7 @@ const messageAndAnchorChanges =
   "'thread.created','message.posted','message.revised','thread.attached'";
 const contentChanges = `${messageAndAnchorChanges},'comparison.created'`;
 const cardChanges = `${messageAndAnchorChanges},'thread.resolved','thread.reopened','thread.discarded','request.created'`;
-const threadProjection = `t.id,t.title,t.project_id,t.actor_id,t.resolved,t.last_change,
+const threadProjection = `t.id,t.title,t.project_id,t.worktree_id,t.actor_id,t.resolved,t.last_change,
   coalesce((SELECT c.seq FROM v2_changes c
     WHERE (c.workspace_id,c.thread_id)=(t.workspace_id,t.id) AND c.kind IN (${contentChanges})
     ORDER BY c.seq DESC LIMIT 1),0) AS content_change,
@@ -949,6 +1062,7 @@ export function threadList(
     after_id?: string;
     limit?: number;
     project_id?: string;
+    worktree_id?: string;
     collection_id?: string;
   },
 ) {
@@ -971,16 +1085,22 @@ export function threadList(
         sort: "t.id",
         args: [ctx.workspace, input.after_id ?? ""],
       };
+  requireThat(
+    !input.worktree_id || input.project_id,
+    "worktree scope requires a project",
+  );
   const project = input.project_id ? " AND t.project_id=?" : "";
+  const worktree = input.worktree_id ? " AND t.worktree_id=?" : "";
   const items = ctx.sql
     .exec<ThreadSummary>(
       `${viewer} SELECT ${threadProjection} FROM ${from.tables} CROSS JOIN viewer ${threadDelivery}
-       WHERE ${from.predicate}${project} AND t.draft_state<>'discarded'
+       WHERE ${from.predicate}${project}${worktree} AND t.draft_state<>'discarded'
        ORDER BY ${from.sort} LIMIT ?`,
       ctx.actor,
       Date.now(),
       ...from.args,
       ...(input.project_id ? [input.project_id] : []),
+      ...(input.worktree_id ? [input.worktree_id] : []),
       size + 1,
     )
     .toArray();
@@ -1001,6 +1121,7 @@ type InboxHistory = {
 
 type InboxOpen = {
   project_id: string;
+  worktree_id?: string;
   after?: number;
   paths_after?: number;
   limit?: number;
@@ -1027,13 +1148,19 @@ function memberChanged(ctx: Scope, since: number) {
   );
 }
 
-function changedPaths(ctx: Scope, project: string, since: number) {
+function changedPaths(
+  ctx: Scope,
+  project: string,
+  since: number,
+  worktree?: string,
+) {
   return ctx.sql
     .exec<{ path: string }>(
       `WITH changed_threads AS (
       SELECT DISTINCT c.thread_id FROM v2_changes c
       JOIN v2_threads t ON (t.workspace_id,t.id)=(c.workspace_id,c.thread_id)
       WHERE c.workspace_id=? AND c.seq>? AND t.project_id=? AND c.kind IN (${cardChanges})
+        AND (? IS NULL OR t.worktree_id=?)
     )
     SELECT DISTINCT v.path FROM changed_threads c
     JOIN v2_thread_anchors ta ON ta.workspace_id=? AND ta.thread_id=c.thread_id
@@ -1043,6 +1170,8 @@ function changedPaths(ctx: Scope, project: string, since: number) {
       ctx.workspace,
       since,
       project,
+      asNull(worktree),
+      asNull(worktree),
       ctx.workspace,
     )
     .toArray()
@@ -1062,10 +1191,13 @@ export function inboxOpen(ctx: Scope, input: InboxOpen) {
         .exec(
           `SELECT 1 FROM v2_changes c JOIN v2_threads t
        ON (t.workspace_id,t.id)=(c.workspace_id,c.thread_id)
-       WHERE c.workspace_id=? AND c.seq>? AND t.project_id=? LIMIT 1`,
+       WHERE c.workspace_id=? AND c.seq>? AND t.project_id=?
+         AND (? IS NULL OR t.worktree_id=?) LIMIT 1`,
           ctx.workspace,
           since,
           input.project_id,
+          asNull(input.worktree_id),
+          asNull(input.worktree_id),
         )
         .toArray().length
     )
@@ -1074,6 +1206,7 @@ export function inboxOpen(ctx: Scope, input: InboxOpen) {
 
   const catalog = threadList(ctx, {
     project_id: input.project_id,
+    worktree_id: input.worktree_id,
     limit: input.limit ?? 100,
   });
   const viewer = { actor_id: ctx.actor, role: ctx.role };
@@ -1086,7 +1219,14 @@ export function inboxOpen(ctx: Scope, input: InboxOpen) {
     viewer,
     ...(since === undefined || memberChanged(ctx, since)
       ? {}
-      : { changed_paths: changedPaths(ctx, input.project_id, since) }),
+      : {
+          changed_paths: changedPaths(
+            ctx,
+            input.project_id,
+            since,
+            input.worktree_id,
+          ),
+        }),
   };
   if (!input.history) return result;
 
@@ -1677,7 +1817,7 @@ export function evidence(ctx: Scope, ids: readonly string[]) {
 
 export function threadLocations(
   ctx: Scope,
-  input: Page & { project_id: string; path?: string },
+  input: Page & { project_id: string; worktree_id?: string; path?: string },
 ) {
   row(ctx, "projects", input.project_id);
   const size = limit(input, 8),
@@ -1700,10 +1840,13 @@ export function threadLocations(
        JOIN v2_anchors a ON (a.workspace_id,a.id)=(ta.workspace_id,ta.anchor_id)
        JOIN v2_artifact_versions v ON (v.workspace_id,v.id)=(a.workspace_id,a.version_id)
        WHERE (t.workspace_id,t.project_id)=(?,?) AND ta.seq>? AND t.draft_state<>'discarded'
+       AND (? IS NULL OR t.worktree_id=?)
        AND v.path IS NOT NULL AND (? IS NULL OR v.path=?) ORDER BY ta.seq LIMIT ?`,
       ctx.workspace,
       input.project_id,
       previous,
+      asNull(input.worktree_id),
+      asNull(input.worktree_id),
       asNull(input.path),
       asNull(input.path),
       size + 1,
@@ -2092,6 +2235,7 @@ export function sendBatch(
   ctx: Scope,
   input: Omit<SendInput, "thread_id"> & {
     project_id: string;
+    worktree_id?: string;
     thread_ids?: readonly string[];
     after_id?: string;
     published_only?: boolean;
@@ -2109,6 +2253,7 @@ export function sendBatch(
         .exec<Thread>(
           `SELECT t.* FROM v2_threads t WHERE (t.workspace_id,t.project_id)=(?,?) AND t.id>?
      AND t.resolved=0 AND t.draft_state<>'discarded'
+     AND (? IS NULL OR t.worktree_id=?)
      AND (t.draft_state<>'pending' OR (t.actor_id=? AND NOT ?))
      AND EXISTS(SELECT 1 FROM v2_messages m WHERE (m.workspace_id,m.thread_id,m.actor_id)=(t.workspace_id,t.id,?)
        AND NOT EXISTS(SELECT 1 FROM v2_requests w WHERE (w.workspace_id,w.result_message_id)=(m.workspace_id,m.id)))
@@ -2116,6 +2261,8 @@ export function sendBatch(
           ctx.workspace,
           input.project_id,
           input.after_id ?? "",
+          asNull(input.worktree_id),
+          asNull(input.worktree_id),
           ctx.actor,
           input.published_only ? 1 : 0,
           ctx.actor,
@@ -2137,6 +2284,8 @@ export function sendBatch(
     const skipped = { thread_id, request_id: null, status: "skipped" };
     if (
       !thread ||
+      (input.worktree_id !== undefined &&
+        thread.worktree_id !== input.worktree_id) ||
       thread.resolved ||
       thread.draft_state === "discarded" ||
       (input.published_only && thread.draft_state === "pending")
@@ -2181,6 +2330,7 @@ export function claimBatch(
   ctx: Scope,
   input: {
     project_id: string;
+    worktree_id?: string;
     request_ids: readonly string[];
     session_id: string;
     lease_ms?: number;
@@ -2208,6 +2358,7 @@ export function claimBatch(
         `SELECT r.* FROM v2_requests r JOIN v2_threads t
       ON (t.workspace_id,t.id)=(r.workspace_id,r.thread_id)
       WHERE (r.workspace_id,r.id,t.project_id,r.actor_id,r.state,r.mode)=(?,?,?,?,'open',?)
+      AND (? IS NULL OR t.worktree_id=?)
       AND (r.recipient_session_id=? OR (r.recipient_session_id IS NULL AND NOT ?))
       AND (? IS NULL OR r.route_seq=?)
       AND NOT EXISTS(SELECT 1 FROM v2_attempts a WHERE (a.workspace_id,a.request_id)=(r.workspace_id,r.id) AND a.status='active')`,
@@ -2216,6 +2367,8 @@ export function claimBatch(
         input.project_id,
         ctx.actor,
         input.mode,
+        asNull(input.worktree_id),
+        asNull(input.worktree_id),
         input.session_id,
         input.exact_session ? 1 : 0,
         asNull(input.expected_route),
@@ -2323,7 +2476,11 @@ export function requestList(ctx: Scope, input: Page & { thread_id: string }) {
 
 export function pendingRequests(
   ctx: Scope,
-  input: Page & { project_id: string; thread_id?: string },
+  input: Page & {
+    project_id: string;
+    worktree_id?: string;
+    thread_id?: string;
+  },
 ) {
   row(ctx, "projects", input.project_id);
   const size = limit(input, 25),
@@ -2333,7 +2490,7 @@ export function pendingRequests(
       `SELECT r.* FROM v2_requests r
      JOIN v2_threads t ON (t.workspace_id,t.id)=(r.workspace_id,r.thread_id)
      WHERE (r.workspace_id,t.project_id,r.actor_id)=(?,?,?) AND r.state='open' AND r.created_seq>?
-     AND (? IS NULL OR r.thread_id=?)
+     AND (? IS NULL OR r.thread_id=?) AND (? IS NULL OR t.worktree_id=?)
      AND NOT EXISTS(SELECT 1 FROM v2_attempts a WHERE (a.workspace_id,a.request_id)=(r.workspace_id,r.id) AND a.status='active')
      ORDER BY r.created_seq LIMIT ?`,
       ctx.workspace,
@@ -2342,6 +2499,8 @@ export function pendingRequests(
       previous,
       asNull(input.thread_id),
       asNull(input.thread_id),
+      asNull(input.worktree_id),
+      asNull(input.worktree_id),
       size + 1,
     )
     .toArray();

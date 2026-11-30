@@ -23,14 +23,14 @@ type claimBatchReceipt struct {
 // Executor still owns the paused call and grants at most one resume result.
 type claimContinuation struct {
 	Workspace, ProjectID, Identity, Checkout, SessionID, Mode string
-	PiSession                                                 string
+	PiSession, WorktreeID                                     string
 	Agent                                                     inbox.Agent
 	RequestIDs                                                []string
 }
 
 func (h *workspaceHost) claimContinuation(mode string, ids []string) claimContinuation {
 	return claimContinuation{
-		Workspace: h.api.Workspace, ProjectID: h.api.ProjectID, Identity: h.api.Identity,
+		Workspace: h.api.Workspace, ProjectID: h.api.ProjectID, WorktreeID: h.api.WorktreeID, Identity: h.api.Identity,
 		Checkout: h.project, Mode: mode, Agent: h.selected,
 		SessionID: h.sessionID, PiSession: h.piSession, RequestIDs: ids,
 	}
@@ -72,6 +72,9 @@ func (s claimContinuation) resumeCommand(directory, id string) string {
 	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }
 	command := "commentry --directory " + quote(directory) + " agent --project " + quote(s.Checkout) +
 		" inbox-v2 --workspace " + quote(s.Workspace) + " --project-id " + quote(s.ProjectID)
+	if s.WorktreeID != "" {
+		command += " --worktree-id " + quote(s.WorktreeID)
+	}
 	if s.Identity != "" {
 		command += " --identity " + quote(s.Identity)
 	}
@@ -134,10 +137,10 @@ func (h *workspaceHost) readContinuation(ctx context.Context) (claimContinuation
 	if err := json.Unmarshal(raw, &state); err != nil {
 		return state, "", err
 	}
-	if state.Workspace != h.api.Workspace || state.ProjectID != h.api.ProjectID || state.Identity != h.api.Identity || state.Checkout != h.project || state.Agent != h.selected {
+	if state.Workspace != h.api.Workspace || state.ProjectID != h.api.ProjectID || state.WorktreeID != h.api.WorktreeID || state.Identity != h.api.Identity || state.Checkout != h.project || state.Agent != h.selected {
 		return state, "", errors.New("saved claim target or workspace changed; inspect delivery before recovering")
 	}
-	if _, err = sessionState(ctx, h.selected); err != nil {
+	if _, err = sessionState(ctx, h.selected, h.api.WorktreeID != ""); err != nil {
 		return state, "", err
 	}
 	if nativePi(h.selected) != (state.PiSession != "") {

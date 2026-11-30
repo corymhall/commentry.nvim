@@ -1,4 +1,3 @@
-local Store = require("commentry.inbox.store")
 local Util = require("commentry.util")
 local V2 = require("commentry.inbox.v2")
 local M = {}
@@ -24,14 +23,11 @@ function M.prepare(view, thread, history)
   M.remember(view)
   local reply = drafts[thread.id]
   if not reply then
-    local prompt = thread.inbox and "Reply / :write save"
-      or thread.pending and "Pending review / ge edit / gd discard / s send"
-      or "Reply / :write save / s send"
+    local prompt = thread.pending and "Pending review / ge edit / gd discard / s send" or "Reply / :write save / s send"
     local prefix = vim.list_extend(vim.deepcopy(history), { prompt, "" })
     reply = {
       id = thread.id,
       project = thread.project,
-      inbox = thread.inbox,
       incoming = thread.incoming,
       prefix = prefix,
       lines = vim.deepcopy(prefix),
@@ -102,27 +98,20 @@ function M.save(view)
   end
   local body = table.concat(lines, "\n")
   if body ~= "" then
-    local event, err
-    if view.v2 then
-      if reply.body ~= body then
-        reply.body, reply.key = body, V2.key()
-      end
-      event, err = V2.call(view.v2.scope, "messages.post", { thread_id = reply.id, key = reply.key, body = body })
-    else
-      event, err = Store.update(reply.id, { kind = "reply", body = body })
+    if reply.body ~= body then
+      reply.body, reply.key = body, V2.key()
     end
+    local event, err = V2.call(view.v2.scope, "messages.post", { thread_id = reply.id, key = reply.key, body = body })
     if not event then
       Util.error(err or "Reply could not be saved")
       return false
     end
-    Util.info(reply.inbox and "Reply saved to shared inbox." or "Reply saved. Press s to send.")
+    Util.info("Reply saved. Press s to send.")
   end
   drafts[reply.id] = nil
   if view.reply == reply and vim.api.nvim_buf_is_valid(view.thread_buf) then
     vim.bo[view.thread_buf].modified = false
-    if view.v2 then
-      vim.bo[view.thread_buf].modifiable = false
-    end
+    vim.bo[view.thread_buf].modifiable = false
     view.reply = nil
   end
   return true

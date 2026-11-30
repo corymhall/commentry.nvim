@@ -3,7 +3,7 @@ local Util = require("commentry.util")
 local V2 = require("commentry.inbox.v2")
 local M = {}
 local ns = vim.api.nvim_create_namespace("commentry.inbox.locations")
-local legacy_threads, current = {}, nil
+local current
 local projects = {}
 local initialized = false
 local visited = {}
@@ -49,7 +49,7 @@ local function display(buf)
   end
   project = project or known_project(path)
   local cache = projects[project]
-  local rows = legacy_threads
+  local rows = {}
   if cache and vim.deep_equal(V2.lookup(project), cache.scope) then
     local entry = cache.paths[path]
     rows = entry and entry.items or {}
@@ -133,7 +133,6 @@ function M.open_at_cursor()
       require("commentry.inbox").open(nil, {
         project = thread.project,
         thread = thread.id,
-        legacy = not thread.workspace,
       })
     end
   end)
@@ -266,12 +265,6 @@ function M.select(id)
     current = id
     redraw()
   end
-end
-
-function M.set(items, selected)
-  setup()
-  legacy_threads, current = items, selected
-  redraw()
 end
 
 function M.jump(thread, win)

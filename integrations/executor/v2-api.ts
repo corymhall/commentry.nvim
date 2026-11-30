@@ -125,11 +125,18 @@ const writeInput = <F extends Fields>(fields: F) =>
 const page = { after: optionalNumber, limit: optionalNumber };
 const itemPage = { after_id: optionalText, limit: optionalNumber };
 const ref = object({ id: text, cursor: number() });
+const savedThread = object({
+  id: text,
+  cursor: number(),
+  project_id: optionalText,
+  worktree_id: optionalText,
+});
 const cursor = object({ cursor: number() });
 const thread = object({
   id: text,
   title: text,
   project_id: nullableText,
+  worktree_id: nullableText,
   actor_id: text,
   resolved: boolean(),
   last_change: number(),
@@ -321,9 +328,19 @@ const attemptShape = {
   additionalProperties: false,
 };
 const attempt = jsonSchema({ anyOf: [{ type: "null" }, attemptShape] });
+const checkoutFields = { repository_key: text, worktree_key: text };
+const runtimeTargetKey = { project_id: text, checkout_key: text };
+const runtimeTarget = object({
+  id: text,
+  harness: text,
+  name: optionalText,
+  rex_session: text,
+  rex_block: text,
+});
 const threadFields = {
   title: text,
   project_id: optionalText,
+  checkout: object({ ...checkoutFields, name: text }).optional(),
   origin: object({ thread_id: text, anchor_id: optionalText }).optional(),
   message: object(messageFields).optional(),
   anchors: array(text).optional(),
@@ -498,11 +515,39 @@ export const v2 = router<Query, Mutation>({
   projects: catalog("projects"),
   repositories: catalog("repositories"),
   collections: catalog("collections"),
+  checkouts: router({
+    lookup: readTool(
+      "Resolve a Git repository and worktree without creating either record.",
+      readInput(checkoutFields),
+      object({ project_id: nullableText, worktree_id: nullableText }),
+      store.checkoutLookup,
+    ),
+  }),
+  runtime_targets: router({
+    get: readTool(
+      "Read the caller's selected runtime for one checkout.",
+      readInput(runtimeTargetKey),
+      object({ target: runtimeTarget.optional() }),
+      store.runtimeTarget,
+    ),
+    replace: writeTool(
+      "runtime_targets.replace",
+      "Compare and replace or detach the selected local runtime without changing any requests.",
+      writeInput({
+        ...runtimeTargetKey,
+        expected: optionalText,
+        target: runtimeTarget.optional(),
+      }),
+      cursor,
+      store.replaceRuntimeTarget,
+    ),
+  }),
   inbox: router({
     open: readTool(
       "Read the first project catalog page and viewer, optionally with a snapshot-pinned conversation. Reuse snapshot as after to skip a quiet refresh; omit after when a lease deadline requires rechecking.",
       readInput({
         project_id: text,
+        worktree_id: optionalText,
         ...page,
         paths_after: optionalNumber,
         thread_id: optionalText,
@@ -569,7 +614,7 @@ export const v2 = router<Query, Mutation>({
             }),
           ),
         }),
-        output: ref,
+        output: savedThread,
       },
       async (ctx: Mutation, args) => {
         store.requireThat(
@@ -587,27 +632,39 @@ export const v2 = router<Query, Mutation>({
             );
           }),
         );
-        return write(ctx, "threads.capture", args, ref, (scope, input) => {
-          const anchors = input.evidence.map(({ artifact, start, end }, at) => {
-            const version = store.artifactVersion(scope, artifact, hashes[at]!);
-            return store.anchorCreate(scope, {
-              version_id: version.id,
-              start,
-              end,
-            }).id;
-          });
-          return store.threadCreate(scope, {
-            ...input,
-            anchors: [...(input.anchors ?? []), ...anchors],
-          });
-        });
+        return write(
+          ctx,
+          "threads.capture",
+          args,
+          savedThread,
+          (scope, input) => {
+            const anchors = input.evidence.map(
+              ({ artifact, start, end }, at) => {
+                const version = store.artifactVersion(
+                  scope,
+                  artifact,
+                  hashes[at]!,
+                );
+                return store.anchorCreate(scope, {
+                  version_id: version.id,
+                  start,
+                  end,
+                }).id;
+              },
+            );
+            return store.threadCreate(scope, {
+              ...input,
+              anchors: [...(input.anchors ?? []), ...anchors],
+            });
+          },
+        );
       },
     ),
     create: writeTool(
       "threads.create",
       "Create a standalone or extracted thread with optional first message and evidence. Pending saves an editable draft until its first agent request.",
       writeInput({ ...threadFields, pending: boolean().optional() }),
-      ref,
+      savedThread,
       store.threadCreate,
     ),
     edit_draft: writeTool(
@@ -645,6 +702,7 @@ export const v2 = router<Query, Mutation>({
       readInput({
         ...itemPage,
         project_id: optionalText,
+        worktree_id: optionalText,
         collection_id: optionalText,
       }),
       threadPage,
@@ -705,7 +763,12 @@ export const v2 = router<Query, Mutation>({
     ),
     locations: readTool(
       "Page file-backed evidence for a project, optionally limited to one relative path.",
-      readInput({ ...page, project_id: text, path: optionalText }),
+      readInput({
+        ...page,
+        project_id: text,
+        worktree_id: optionalText,
+        path: optionalText,
+      }),
       object({
         items: array(
           object({
@@ -906,6 +969,7 @@ export const v2 = router<Query, Mutation>({
       "Save up to 25 latest comments at once, from an explicit thread selection or by project cursor. Returns item outcomes, not delivery confirmation.",
       writeInput({
         project_id: text,
+        worktree_id: optionalText,
         thread_ids: array(text).optional(),
         after_id: optionalText,
         published_only: boolean().optional(),
@@ -931,6 +995,7 @@ export const v2 = router<Query, Mutation>({
       "Claim up to 25 owned ordinary requests for one project, dispatch mode and local session. Never takes over an active attempt; recover uncertain deliveries explicitly.",
       writeInput({
         project_id: text,
+        worktree_id: optionalText,
         request_ids: array(text),
         session_id: text,
         mode: choice("queue", "steer"),
@@ -983,7 +1048,12 @@ export const v2 = router<Query, Mutation>({
     ),
     pending: readTool(
       "List the caller's unclaimed requests for a project. Expired or uncertain deliveries require explicit recovery.",
-      readInput({ ...page, project_id: text, thread_id: optionalText }),
+      readInput({
+        ...page,
+        project_id: text,
+        worktree_id: optionalText,
+        thread_id: optionalText,
+      }),
       object({
         items: array(object(requestFields)),
         cursor: number(),

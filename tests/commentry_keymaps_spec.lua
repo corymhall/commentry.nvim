@@ -41,7 +41,7 @@ describe("Commentry global keymaps", function()
       cn = "new-thread",
       ci = "inbox",
       cu = "inbox unread",
-      ca = "inbox all",
+      ca = "inbox project",
       cp = "capture-text +",
       cd = "open",
     }

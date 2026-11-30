@@ -1,5 +1,7 @@
+local Evidence = require("commentry.inbox.v2_evidence")
 local Source = require("commentry.inbox.source")
 local Store = require("commentry.inbox.store")
+local V2 = require("commentry.inbox.v2")
 
 describe("Diffview inbox capture", function()
   local root, directory, lib, buffers, origin
@@ -67,6 +69,7 @@ describe("Diffview inbox capture", function()
         vim.api.nvim_buf_delete(buf, { force = true })
       end
     end
+    V2.unbind(root)
     vim.env.COMMENTRY_INBOX_DIR = directory
     vim.fn.delete(root, "rf")
   end)
@@ -83,28 +86,38 @@ describe("Diffview inbox capture", function()
     local composer = vim.api.nvim_get_current_buf()
     vim.api.nvim_buf_set_lines(composer, 0, -1, false, { "Why remove this?" })
     key(composer, "n", "<C-S>")()
-    local threads = assert(Store.list(root))
+    local scope = assert(V2.lookup(root))
+    local threads =
+      assert(V2.call(scope, "threads.list", { project_id = scope.project_id, worktree_id = scope.worktree_id })).items
     assert.are.same(1, #threads)
     local first = threads[1]
-    assert.are.same("old.lua", first.source.path)
-    assert.are.same("old code", first.source.lines[2])
-    assert.are.same("diffview:a", first.source.origin)
-    assert.are.same(git({ "rev-parse", "HEAD" }), first.source.git.revision)
-    assert.are.same("Why remove this?", first.messages[1].body)
+    local function evidence(id)
+      local anchor = assert(V2.call(scope, "threads.anchors", { thread_id = id })).items[1].anchor_id
+      local item = assert(V2.call(scope, "anchors.evidence", { anchor_ids = { anchor } }))[1]
+      return Evidence.source(item), anchor
+    end
+    local source = evidence(first.id)
+    assert.are.same("old.lua", source.path)
+    assert.are.same("old code", source.lines[2])
+    assert.are.same("diffview:a", source.origin)
+    assert.are.same(git({ "rev-parse", "HEAD" }), source.git.revision)
+    assert.are.same("Why remove this?", assert(V2.call(scope, "messages.list", { thread_id = first.id })).items[1].body)
     -- The same inbox operation can capture a staged range on the other side.
     vim.api.nvim_win_set_buf(0, buffers[2])
     local capture = assert(Source.capture(buffers[2], 2, 3))
     capture.body = "Review this range"
     local second = assert(Store.create(capture))
-    local saved = assert(Store.get(second))
-    assert.are.same("new.lua", saved.source.path)
-    assert.are.same(":0", saved.source.git.revision)
-    assert.are.same(git({ "rev-parse", ":0:new.lua" }), saved.source.git.blob)
-    assert.are.same(3, saved.source.last)
+    local saved, anchor = evidence(second)
+    assert.are.same("new.lua", saved.path)
+    assert.are.same(":0", saved.git.revision)
+    assert.are.same(git({ "rev-parse", ":0:new.lua" }), saved.git.blob)
+    assert.are.same(3, saved.last)
     Diffview.refresh()
     local ns = vim.api.nvim_create_namespace("commentry.inbox.locations")
-    assert.is_true(#vim.api.nvim_buf_get_extmarks(buffers[1], ns, 0, -1, {}) > 0)
-    assert.is_true(#vim.api.nvim_buf_get_extmarks(buffers[2], ns, 0, -1, {}) > 0)
+    assert.is_true(vim.wait(8000, function()
+      return #vim.api.nvim_buf_get_extmarks(buffers[1], ns, 0, -1, {}) > 0
+        and #vim.api.nvim_buf_get_extmarks(buffers[2], ns, 0, -1, {}) > 0
+    end))
     local function preview(buf)
       for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, { details = true })) do
         if mark[4].virt_lines then
@@ -129,25 +142,36 @@ describe("Diffview inbox capture", function()
     assert.are.same("╭", signs[2])
     assert.are.same("╰", signs[3])
     -- Two topics on one line keep separate cards, even with duplicate locations.
-    assert(Store.update(second, { kind = "attach", author = "Agent", label = "Same selection", source = saved.source }))
+    assert(V2.call(scope, "threads.attach", { thread_id = second, anchor_id = anchor, key = "same-anchor" }))
     capture.body = "Another independent question"
     assert(Store.create(capture))
     Diffview.refresh()
+    assert.is_true(vim.wait(8000, function()
+      return (preview(buffers[2]) or ""):find("Another independent question", 1, true) ~= nil
+    end))
     local cards = preview(buffers[2])
-    assert.is_truthy(cards:find("Another independent question", 1, true))
     local _, occurrences = cards:gsub("Review this range", "")
     assert.are.same(1, occurrences)
     -- Sending freezes the pending comment before replies can be added.
     assert.is_true(first.pending)
-    assert(Store.enqueue(first.id))
-    -- Resolution and replies operate on these exact inbox threads.
-    assert(Store.update(first.id, { kind = "reply", author = "Agent", body = "The replacement handles retries." }))
+    assert(V2.call(scope, "requests.send", { thread_id = first.id, key = "send" }))
+    assert(
+      V2.call(
+        scope,
+        "messages.post",
+        { thread_id = first.id, key = "reply", body = "The replacement handles retries." }
+      )
+    )
     Diffview.refresh()
-    assert.is_truthy(preview(buffers[1]):find("The replacement handles retries.", 1, true))
-    assert(Store.update(first.id, { kind = "resolve", resolved = true }))
-    assert.is_true(assert(Store.get(first.id)).resolved)
+    assert.is_true(vim.wait(8000, function()
+      return (preview(buffers[1]) or ""):find("The replacement handles retries.", 1, true) ~= nil
+    end))
+    assert(V2.call(scope, "threads.resolve", { thread_id = first.id, key = "resolve", resolved = true }))
+    assert.is_true(assert(V2.call(scope, "threads.get", { thread_id = first.id })).thread.resolved)
     Diffview.refresh()
-    assert.are.same(0, #vim.api.nvim_buf_get_extmarks(buffers[1], ns, 0, -1, {}))
+    assert.is_true(vim.wait(8000, function()
+      return #vim.api.nvim_buf_get_extmarks(buffers[1], ns, 0, -1, {}) == 0
+    end))
   end)
 
   it("rejects absent diff sides and never treats a scratch name as a source path", function()
@@ -157,6 +181,6 @@ describe("Diffview inbox capture", function()
     assert.is_nil(Diffview.capture(buffers[1], 1, 1))
     local result = Source.capture(buffers[1], 1, 1)
     assert.is_nil(result)
-    assert.are.same(0, #assert(Store.list(root)))
+    assert.is_nil(assert(V2.automatic(root, false)).project_id)
   end)
 end)

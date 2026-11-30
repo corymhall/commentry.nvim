@@ -21,7 +21,7 @@ local function run()
     PI_CODING_AGENT_DIR = root .. "/pi",
     COMMENTRY_TEST_EXECUTOR = "1",
     COMMENTRY_EXECUTABLE = repo .. "/bin/commentry",
-    COMMENTRY_INBOX_DIR = root .. "/legacy",
+    COMMENTRY_INBOX_DIR = root .. "/runtime",
     COMMENTRY_V2_FIXTURE_DB = root .. "/workspace.sqlite",
     COMMENTRY_V2_FIXTURE_MCP_LOG = mcp_log,
     COMMENTRY_V2_FIXTURE_MCP_TRACE = trace,

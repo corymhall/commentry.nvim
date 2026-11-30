@@ -8,7 +8,7 @@ local actions = {
   { "n", "new_thread", "new-thread", "New project thread" },
   { "n", "inbox", "inbox", "Project inbox" },
   { "n", "unread", "inbox unread", "Unread project inbox" },
-  { "n", "all_projects", "inbox all", "Inbox across all projects" },
+  { "n", "all_projects", "inbox project", "Inbox across worktrees in this project" },
   { "n", "clipboard", "capture-text +", "Comment on clipboard text" },
   { "n", "open_diff", "open", "Open Diffview" },
 }
