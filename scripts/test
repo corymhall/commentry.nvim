@@ -1,11 +1,17 @@
 #!/usr/bin/env bash
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-if [[ ! -x "$ROOT/bin/commentry" || ! -x "$ROOT/bin/test-executor/executor" ]]; then
+if [[ ! -x "$ROOT/bin/commentry" ]]; then
   printf 'Build the offline test tools with mise run test_lua.\n' >&2
   exit 1
 fi
-export PATH="$ROOT/bin/test-executor:$ROOT/bin:$PATH"
+fixture="$ROOT/tests/fixtures/executor"
+export PATH="$ROOT/tests/fixtures:$ROOT/bin:$PATH"
+if [[ ! -f "$fixture" || ! -x "$fixture" || $(command -v executor) != "$fixture" ]]; then
+  printf 'Missing isolated Executor fixture: %s\n' "$fixture" >&2
+  exit 1
+fi
 export COMMENTRY_TEST_EXECUTOR=1
+unset COMMENTRY_V2_FIXTURE_DB
 
 nvim -l tests/minit.lua --minitest "$@"

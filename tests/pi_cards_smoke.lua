@@ -6,17 +6,18 @@ root = assert(vim.uv.fs_realpath(root))
 local job
 
 local function run()
-  local bindir = root .. "/bin"
   local main_log = root .. "/main.log"
+  local deliveries = root .. "/deliveries.log"
   local mcp_log = root .. "/mcp.log"
   local trace = root .. "/mcp.trace"
   local claim_gate = root .. "/hold-claim"
+  local approval = root .. "/mcp-approval"
   local settle_file = root .. "/settle.json"
   local settle_prompt = "Finish the isolated thread"
   local settled_reply = "Reply from the settled turn"
-  local executor = bindir .. "/executor"
+  local executor = repo .. "/tests/fixtures/executor"
   local env = {
-    PATH = bindir .. ":" .. vim.env.PATH,
+    PATH = repo .. "/tests/fixtures:" .. vim.env.PATH,
     PI_CODING_AGENT_DIR = root .. "/pi",
     COMMENTRY_TEST_EXECUTOR = "1",
     COMMENTRY_EXECUTABLE = repo .. "/bin/commentry",
@@ -25,27 +26,19 @@ local function run()
     COMMENTRY_V2_FIXTURE_MCP_LOG = mcp_log,
     COMMENTRY_V2_FIXTURE_MCP_TRACE = trace,
     COMMENTRY_V2_FIXTURE_CLAIM_GATE = claim_gate,
+    COMMENTRY_V2_FIXTURE_MCP_APPROVAL = approval,
     XDG_STATE_HOME = root .. "/state",
     NVIM_APPNAME = "nvim",
     REX_SESSION = "",
     REX_BLOCK = "",
   }
-  vim.fn.mkdir(bindir, "p")
-  vim.fn.writefile({
-    "#!/bin/sh",
-    'case "$1:$2" in',
-    "setup:*|mcp:*|call:tools.commentry.v2.*) exec node --disable-warning=ExperimentalWarning --import "
-      .. vim.fn.shellescape(repo .. "/tests/executor_loader.mjs")
-      .. " "
-      .. vim.fn.shellescape(repo .. "/tests/executor_v2_cli.ts")
-      .. ' "$@";;',
-    "*) exec " .. vim.fn.shellescape(repo .. "/bin/test-executor/executor") .. ' "$@";;',
-    "esac",
-  }, executor)
-  assert(vim.fn.setfperm(executor, "rwx------") == 1)
   local function fixture(args, input)
+    local argv = vim.list_extend({ executor }, args)
+    if input then
+      vim.list_extend(argv, { "--input-file", "-" })
+    end
     local outcome = vim
-      .system(vim.list_extend({ executor }, args), {
+      .system(argv, {
         cwd = root,
         env = env,
         stdin = input and vim.json.encode(input),
@@ -58,10 +51,37 @@ local function run()
     return reply.value
   end
   local scope = fixture({ "setup" })
-  local binding = env.XDG_STATE_HOME .. "/nvim/commentry/v2"
-  vim.fn.mkdir(binding, "p")
-  local digest = vim.fn.sha256(vim.json.encode({ root }))
-  vim.fn.writefile({ vim.json.encode(scope) }, binding .. "/binding-" .. digest .. ".json")
+  local bind_script = root .. "/bind.lua"
+  vim.fn.writefile({
+    "vim.opt.rtp:prepend(arg[1])",
+    'assert(require("commentry.inbox.v2").bind(arg[2], vim.json.decode(arg[3])))',
+  }, bind_script)
+  local function bind(selected)
+    local result = vim
+      .system({
+        vim.v.progpath,
+        "--headless",
+        "-u",
+        "NONE",
+        "-i",
+        "NONE",
+        "-l",
+        bind_script,
+        repo,
+        root,
+        vim.json.encode(selected),
+      }, {
+        cwd = root,
+        env = vim.tbl_extend("force", env, {
+          COMMENTRY_V2_FIXTURE_MCP_LOG = "",
+          COMMENTRY_V2_FIXTURE_MCP_TRACE = "",
+        }),
+        text = true,
+      })
+      :wait(10000)
+    assert(result.code == 0, result.stderr)
+  end
+  bind(scope)
   local ids = {}
   for _, row in ipairs({ { "Alpha Card", "Review the alpha plan" }, { "Beta Card", "Review the beta plan" } }) do
     local result = fixture(
@@ -104,6 +124,10 @@ export default function (pi) {
     },
   });
   pi.on("input", (event) => {
+    if (event.source === "extension" && event.text.startsWith("COMMENTRY_BATCH_V2\n")) {
+      appendFileSync(]] .. vim.json.encode(deliveries) .. [[, event.text.split("\n").at(-1) + "\n");
+      return { action: "handled" };
+    }
     if (event.source !== "interactive" || event.text === ]] .. vim.json.encode(settle_prompt) .. [[) return;
     appendFileSync(]] .. vim.json.encode(main_log) .. [[, event.text + "\n");
     return { action: "handled" };
@@ -282,17 +306,8 @@ export default function (pi) {
   vim.fn.writefile({ vim.json.encode(finish) }, settle_file)
   send("f")
   visible("Claimed")
-  local ticks = calls("v2.inbox.open", true)
-  wait("Expected a fresh quiet poll before settling the turn", function()
-    return calls("v2.inbox.open", true) > ticks
-  end)
   send(click(settle_prompt, #settle_prompt) .. "\r")
-  assert(
-    vim.wait(2900, function()
-      return column(settled_reply) ~= nil
-    end, 30),
-    "Settled turn did not refresh the visible reply before the next poll\n" .. table.concat(lines(), "\n")
-  )
+  visible(settled_reply)
   send("/threads close\r")
   wait("Expected /threads close after settling", function()
     return not column("Commentry Cards")
@@ -315,6 +330,23 @@ export default function (pi) {
   end)
   vim.fn.delete(claim_gate)
   visible("submitted to this Pi session")
+  wait("Pi did not receive the actual v2 notification", function()
+    return vim.uv.fs_stat(deliveries) ~= nil
+  end)
+  local log = vim.fn.readfile(deliveries)
+  assert(#log == 1)
+  local delivered = vim.json.decode(log[1]).items
+  assert(#delivered == 1 and delivered[1].thread_id == ids["Beta Card"])
+  local item = delivered[1]
+  local function request()
+    return api("requests.get", { request_id = item.request_id })
+  end
+  assert(request().attempt.received_at == vim.NIL, "Native acceptance is not agent acknowledgement")
+  assert(request().attempt.id == item.attempt_id)
+  api("requests.acknowledge", { key = "smoke-beta-fetch", attempt_id = item.attempt_id })
+  assert(type(request().attempt.received_at) == "number")
+  api("requests.finish", { key = "smoke-beta-finish", attempt_id = item.attempt_id, body = "Beta answer from notice" })
+  assert(request().state == "completed")
   send("/threads cards\r")
   visible("Beta Card")
   send(f8)
@@ -327,9 +359,70 @@ export default function (pi) {
   wait("Expected /threads close after checking session tracking", function()
     return not column("Commentry Cards")
   end)
+  send("/threads inbox\r")
+  visible("Commentry Inbox")
+  local fullscreen_draft = "Fullscreen draft survives approval"
+  send("n" .. fullscreen_draft)
+  visible(fullscreen_draft)
+  vim.fn.writefile({}, approval)
+  visible("Approve fixture read?")
+  assert(not column("Commentry Inbox"), "The Inbox still covers the approval prompt")
+  assert(not vim.uv.fs_stat(approval .. ".accepted"), "Approval was sent before explicit input")
+  send("\027[B\r")
+  wait("Pi did not resume the approved read", function()
+    return vim.uv.fs_stat(approval .. ".accepted") ~= nil
+  end)
+  visible("Commentry Inbox")
+  visible(fullscreen_draft)
+  send(" intact")
+  visible(fullscreen_draft .. " intact")
+  local transports = vim.fn.readfile(mcp_log)
+  assert(#transports == 1, "Pi did not reuse one Executor MCP bridge across views")
+  vim.fn.delete(approval .. ".accepted")
+  vim.fn.writefile({}, approval)
+  visible("Approve fixture read?")
+  assert(vim.uv.kill(assert(tonumber(transports[1])), "sigterm"))
+  visible("Commentry Inbox")
+  visible(fullscreen_draft .. " intact")
+  assert(not vim.uv.fs_stat(approval .. ".accepted"), "An aborted prompt must not send approval")
+  send(esc)
+  wait("Expected Escape to park the fullscreen draft", function()
+    return not column("Enter save")
+  end)
+  send(esc)
+  wait("Expected Escape to close the fullscreen Inbox", function()
+    return not column("Commentry Inbox")
+  end)
+  local other = api("projects.create", { key = "other-pi-binding", name = "Other workspace project" })
+  bind({ workspace = scope.workspace, project_id = other.id })
+  send("/threads inbox\r")
+  visible("Commentry Inbox")
+  send("n")
+  visible("Enter save")
+  assert(not column(fullscreen_draft), "The original draft followed a different binding")
+  send(esc)
+  wait("Expected Escape to close the blank editor", function()
+    return not column("Enter save")
+  end)
+  send(esc)
+  wait("Expected Escape to close the other inbox", function()
+    return not column("Commentry Inbox")
+  end)
+  bind(scope)
+  send("/threads inbox\r")
+  visible("Commentry Inbox")
+  send("n")
+  visible(fullscreen_draft .. " intact")
+  send(esc)
+  wait("Expected Escape to park the restored draft", function()
+    return not column("Enter save")
+  end)
+  send(esc)
+  wait("Expected Escape to close the original inbox", function()
+    return not column("Commentry Inbox")
+  end)
   send("\004")
   assert(vim.fn.jobwait({ job }, 4000)[1] == 0, "Pi did not exit cleanly")
-  assert(#vim.fn.readfile(mcp_log) == 1, "Pi did not reuse one Executor MCP bridge across views")
 end
 
 local ok, failure = xpcall(run, debug.traceback)
@@ -343,5 +436,5 @@ if not ok then
   vim.cmd.cquit()
 end
 print(
-  "PASS: stock Pi preserves focus and drafts, caches history, and shows the settled turn's reply before the next poll."
+  "PASS: stock Pi shows fullscreen approval before resuming, preserves focus and drafts, caches history, and refreshes settled turns."
 )

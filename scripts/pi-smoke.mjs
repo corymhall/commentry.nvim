@@ -17,7 +17,7 @@ import { request } from "node:http";
 import assert from "node:assert/strict";
 
 const binary = resolve("bin/commentry");
-const executor = resolve("bin/test-executor/executor");
+const executor = resolve("tests/fixtures/executor");
 await access(executor, constants.X_OK);
 const root = await realpath(await mkdtemp("/tmp/commentry-pi-smoke-"));
 const directory = join(root, "data");
@@ -29,8 +29,9 @@ const env = {
   COMMENTRY_INBOX_DIR: directory,
   COMMENTRY_PI_TRANSPORT: "native",
   COMMENTRY_TEST_EXECUTOR: "1",
+  COMMENTRY_V2_FIXTURE_DB: "",
   COMMENTRY_EXECUTABLE: binary,
-  PATH: [resolve("bin/test-executor"), root, process.env.PATH].join(":"),
+  PATH: [root, resolve("tests/fixtures"), process.env.PATH].join(":"),
   REX_SESSION: "smoke-session",
   REX_BLOCK: "smoke-pane",
 };
@@ -39,6 +40,19 @@ await writeFile(
   `#!/usr/bin/env node\nconst a={id:process.env.SMOKE_TARGET,session:'smoke-session',block:'smoke-pane',harness:'pi',cwd:${JSON.stringify(root)},state:'idle',name:'Smoke Pi'};const action=process.argv[4];console.log(JSON.stringify(action==='agent_list'?{agents:[a]}:a));\n`,
 );
 await chmod(join(root, "rex"), 0o700);
+const revisionFailure = join(root, "failed-revision");
+await writeFile(
+  join(root, "executor"),
+  `#!/bin/sh
+if [ "$1:$2" = call:tools.commentry.revision ] && [ ! -e ${JSON.stringify(revisionFailure)} ]; then
+  touch ${JSON.stringify(revisionFailure)}
+  echo 'transient fixture revision failure' >&2
+  exit 1
+fi
+exec ${JSON.stringify(executor)} "$@"
+`,
+  { mode: 0o700 },
+);
 const helper = join(root, "answer.ts");
 await writeFile(
   helper,
@@ -145,6 +159,11 @@ try {
       req.on("error", reject);
       req.end();
     });
+  await waitFor(
+    (r) =>
+      r.type === "extension_ui_request" &&
+      r.message === "Commentry: transient fixture revision failure",
+  );
   const before = await status();
   const cli = (args) =>
     JSON.parse(
@@ -227,7 +246,7 @@ try {
   const exit = await new Promise((resolve) => child.once("exit", resolve));
   assert.equal(exit, 0, stderr);
   console.log(
-    "PASS: installed Pi answered the targeted saved request, left other work pending, replaced its session identity, and shut down.",
+    "PASS: installed Pi mounted its receiver despite a transient revision failure, answered targeted saved work, replaced its session identity, and shut down.",
   );
 } finally {
   if (child?.exitCode === null) {

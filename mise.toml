@@ -13,16 +13,13 @@ depends = ["test_lua", "test_go", "test_executor", "test_pi"]
 
 [tasks.test_lua]
 description = "Run mini.test suite"
-depends = ["build_go", "build_test_executor"]
+depends = ["build_go"]
 run = "./scripts/test"
-
-[tasks.build_test_executor]
-description = "Build the isolated Executor CLI fixture"
-run = "go build -o bin/test-executor/executor ./tests/testdata/executor"
 
 [tasks.test_go]
 description = "Run Go tests"
-run = "go test ./..."
+# Go's cache cannot track the Executor app files read by the fixture subprocess.
+run = "go test -count=1 ./..."
 
 [tasks.docs]
 description = "Validate README and vimdoc release docs"
@@ -125,7 +122,7 @@ run = "integrations/executor/node_modules/.bin/tsc --ignoreConfig --noEmit --str
 
 [tasks.smoke_pi]
 description = "Offline native delivery and Cards focus smoke with an installed Pi host"
-depends = ["build_go", "build_test_executor"]
+depends = ["build_go"]
 run = [
   "node scripts/pi-smoke.mjs",
   "nvim --headless -u NONE -i NONE '+luafile tests/pi_cards_smoke.lua' '+qa!'",

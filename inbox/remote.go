@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/corymhall/commentry.nvim/executor"
 )
@@ -14,9 +15,23 @@ func callRemote[T any](ctx context.Context, client *executor.Client, tool string
 	return result, err
 }
 
-// Keep the calls needed by local delivery here. Editors and agents call their
-// inbox tools through Executor directly.
-func (s *Store) remoteExecute(ctx context.Context, r Request) (any, error) {
+// Execute calls Executor for an operation needed by local delivery. Editors
+// and agents call other inbox tools through Executor directly.
+func (s *Store) Execute(ctx context.Context, r Request) (any, error) {
+	if err := validateInbox(r.Inbox); err != nil {
+		return nil, err
+	}
+	if r.Action == "claim" && (r.Project == "" || r.Inbox != "" ||
+		strings.TrimSpace(r.Author) == "" || strings.ContainsAny(r.Author, "\r\n")) {
+		return nil, fmt.Errorf("claim requires a project inbox and worker author")
+	}
+	if r.Project != "" {
+		var err error
+		r.Project, err = Project(ctx, r.Project)
+		if err != nil {
+			return nil, err
+		}
+	}
 	switch r.Action {
 	case "list":
 		input := struct {
@@ -25,7 +40,7 @@ func (s *Store) remoteExecute(ctx context.Context, r Request) (any, error) {
 		return callRemote[[]Thread](ctx, s.remote, "list", input)
 	case "read":
 		return callRemote[Thread](ctx, s.remote, "read", map[string]string{"thread": r.Thread})
-	case modeQueue:
+	case "queue":
 		return callRemote[Queued](ctx, s.remote, "rpc", r)
 	case "claim":
 		var raw json.RawMessage

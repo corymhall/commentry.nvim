@@ -1,12 +1,7 @@
-// Package inbox owns persistent project conversations and queued agent work.
+// Package inbox calls Executor for project conversations and queued agent work.
 package inbox
 
-import (
-	"fmt"
-	"path"
-	"slices"
-	"strings"
-)
+import "fmt"
 
 // Source is the immutable text or file snapshot captured with a thread.
 type Source struct {
@@ -130,60 +125,19 @@ type Thread struct {
 	ManualUnread      bool         `json:"manual_unread"`
 }
 
-// Request is the original inbox API payload.
+// Request holds v1 RPC fields used by local delivery and its tests.
 type Request struct {
-	Inbox   string   `json:"inbox,omitempty"`
-	Session *Session `json:"session,omitempty"`
-	Pending bool     `json:"pending,omitempty"`
-	// ExpectedMessage is the initial message ID observed by an editor. Each
-	// pending edit replaces that ID, rejecting stale edits and discards.
-	ExpectedMessage   string        `json:"expected_message,omitempty"`
-	RequestID         string        `json:"request_id,omitempty"`
-	Items             []PublishItem `json:"items,omitempty"`
-	ComparisonID      string        `json:"comparison_id,omitempty"`
-	PrimaryComparison *string       `json:"primary_comparison,omitempty"`
-	ExpectedReview    string        `json:"expected_review,omitempty"`
-	Action            string        `json:"action"`
-	AttachmentID      string        `json:"attachment_id,omitempty"`
-	Mode              string        `json:"mode,omitempty"`
-	ClaimIDs          []string      `json:"claim_ids,omitempty"`
-	Thread            string        `json:"thread,omitempty"`
-	Project           string        `json:"project,omitempty"`
-	Author            string        `json:"author,omitempty"`
-	Title             string        `json:"title,omitempty"`
-	Body              string        `json:"body,omitempty"`
-	Text              *string       `json:"text,omitempty"`
-	Source            *Source       `json:"source,omitempty"`
-	Filter            string        `json:"filter,omitempty"`
-	Summary           bool          `json:"summary,omitempty"`
-	Resolved          *bool         `json:"resolved,omitempty"`
-	Read              *bool         `json:"read,omitempty"`
-	Seen              string        `json:"seen,omitempty"`
-	Before            *string       `json:"before,omitempty"`
-	After             *string       `json:"after,omitempty"`
-	Label             string        `json:"label,omitempty"`
-	Message           string        `json:"message,omitempty"`
-	ClaimID           string        `json:"claim_id,omitempty"`
-	QueueID           string        `json:"queue_id,omitempty"`
-	PendingOnly       bool          `json:"pending_only,omitempty"`
-	Cursor            int64         `json:"cursor,omitempty"`
-}
-
-// Change identifies a committed mutation for incremental inbox consumers.
-type Change struct {
-	Inbox    string `json:"inbox,omitempty"`
-	Sequence int64  `json:"sequence"`
-	Thread   string `json:"thread"`
-	Project  string `json:"project"`
-	Kind     string `json:"kind"`
-	At       string `json:"at"`
-}
-
-// Changes is a bounded page with a resumable cursor.
-type Changes struct {
-	Changes  []Change `json:"changes"`
-	Cursor   int64    `json:"cursor"`
-	Revision int64    `json:"revision"`
+	Action   string   `json:"action"`
+	Inbox    string   `json:"inbox,omitempty"`
+	Mode     string   `json:"mode,omitempty"`
+	Thread   string   `json:"thread,omitempty"`
+	Project  string   `json:"project,omitempty"`
+	Author   string   `json:"author,omitempty"`
+	Body     string   `json:"body,omitempty"`
+	Text     *string  `json:"text,omitempty"`
+	ClaimID  string   `json:"claim_id,omitempty"`
+	ClaimIDs []string `json:"claim_ids,omitempty"`
+	QueueID  string   `json:"queue_id,omitempty"`
 }
 
 func validateInbox(name string) error {
@@ -198,46 +152,6 @@ func validateInbox(name string) error {
 			continue
 		}
 		return fmt.Errorf("inbox must be a lowercase name using letters, digits, underscores or hyphens")
-	}
-	return nil
-}
-
-func nonempty(s string) bool { return strings.TrimSpace(s) != "" }
-func label(s string) bool    { return nonempty(s) && !strings.ContainsAny(s, "\r\n") }
-
-func validateSource(s Source) error {
-	if s.Lines == nil {
-		return fmt.Errorf("source.lines must be an array")
-	}
-	for _, line := range s.Lines {
-		if strings.Contains(line, "\n") {
-			return fmt.Errorf("source lines cannot contain newlines")
-		}
-	}
-	if s.Kind == "text" {
-		return nil
-	}
-	if s.Kind != "file" || !nonempty(s.Path) || path.IsAbs(s.Path) || strings.ContainsAny(s.Path, "\\:\r\n") {
-		return fmt.Errorf("invalid relative source path")
-	}
-	if slices.Contains(strings.Split(s.Path, "/"), "..") {
-		return fmt.Errorf("source path cannot escape project")
-	}
-	origin := max(1, s.ExcerptFirst)
-	if s.ExcerptFirst < 0 || s.First < origin || s.Last < s.First || s.Last-origin >= len(s.Lines) {
-		return fmt.Errorf("invalid source range: lines must cover first..last; for an excerpt set excerpt_first to the file line of lines[0]")
-	}
-	return validateMetadata(s)
-}
-
-func validateMetadata(s Source) error {
-	if strings.ContainsAny(s.Filetype, "\r\n") {
-		return fmt.Errorf("invalid filetype")
-	}
-	for _, value := range s.Git {
-		if strings.ContainsAny(value, "\r\n") {
-			return fmt.Errorf("invalid git metadata")
-		}
 	}
 	return nil
 }

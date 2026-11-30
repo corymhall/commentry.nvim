@@ -19,13 +19,21 @@ export class ThreadCache {
 
   versions(): Record<string, number> {
     return Object.fromEntries(
-      Array.from(this.histories, ([id, history]) => [id, history.cursor]),
+      Array.from(this.histories, ([id, history]) => [
+        id,
+        history.content ?? history.cursor,
+      ]),
     );
   }
 
   remember(history: ThreadHistory) {
     const previous = this.histories.get(history.id);
-    if (previous && previous.cursor >= history.cursor) return;
+    if (
+      previous &&
+      (previous.content ?? previous.cursor) >=
+        (history.content ?? history.cursor)
+    )
+      return;
     this.histories.delete(history.id);
     this.histories.set(history.id, history);
     if (this.histories.size > historyLimit)
@@ -41,6 +49,11 @@ export class ThreadCache {
       if (typeof remaining === "number" && remaining >= 0)
         this.deadline = Math.min(this.deadline, received + remaining);
     }
+  }
+
+  advance(cursor: number | undefined) {
+    if (this.current && cursor !== undefined && cursor > this.current.cursor)
+      this.current = { ...this.current, cursor };
   }
 
   after(force: boolean, now = performance.now()) {

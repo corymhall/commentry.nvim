@@ -61,7 +61,12 @@ describe("v2 conversation inbox", function()
           result = {
             catalog = { items = { summary(snapshot) }, snapshot = snapshot },
             thread = summary(snapshot),
-            history = { items = { { id = "a", actor_id = "other", body = "First page" } }, has_more = true, cursor = 5 },
+            history = {
+              items = { { id = "a", actor_id = "other", body = "First page" } },
+              has_more = true,
+              cursor = 5,
+              snapshot = snapshot,
+            },
             viewer = { actor_id = "self" },
             members = { items = { { id = "other", name = "Other client", kind = "person" } } },
           }

@@ -68,11 +68,12 @@ class ThreadsView {
   private historyError = "";
   private focusedHere = false;
   private disposed = false;
+  private prompting = false;
   private refreshTask?: Promise<void>;
   private queuedRefresh?: boolean;
   private selectionRead?: {
     id: string;
-    cursor: number;
+    content: number;
     abort: AbortController;
   };
   private readonly reads = new AbortController();
@@ -118,6 +119,7 @@ class ThreadsView {
     if (layout === "cards") {
       this.mountRail();
       this.removeCardsInput = dep.ctx.ui.onTerminalInput((data) => {
+        if (this.prompting) return;
         // A click and the first keystroke can arrive in the same input chunk.
         this.keepMainFocus();
         if (!matchesKey(data, "f8")) return;
@@ -227,7 +229,7 @@ class ThreadsView {
     const started = performance.now();
     const cached = cache.versions();
     if (this.selectionRead)
-      cached[this.selectionRead.id] = this.selectionRead.cursor;
+      cached[this.selectionRead.id] = this.selectionRead.content;
     try {
       const result = await this.dep.workspace.view(
         {
@@ -244,7 +246,9 @@ class ThreadsView {
         this.reads.signal,
       );
       if (this.disposed) return;
-      if (!("unchanged" in result)) {
+      if ("unchanged" in result) {
+        cache.advance(result.cursor);
+      } else {
         cache.update(result.catalog, started);
         if (result.history) cache.remember(result.history);
         this.ensureSelection();
@@ -262,12 +266,14 @@ class ThreadsView {
   private async loadSelected() {
     const thread =
       this.showHistory && !this.disposed ? this.selected : undefined;
-    const cursor = thread?.last_change;
-    const needsRead = !!thread && this.history?.cursor !== cursor;
+    const content = thread?.content_change ?? thread?.last_change;
+    const history = this.history;
+    const needsRead =
+      !!thread && (history?.content ?? history?.cursor) !== content;
     if (
       needsRead &&
       this.selectionRead?.id === thread.id &&
-      this.selectionRead.cursor === cursor
+      this.selectionRead.content === content
     )
       return;
     this.selectionRead?.abort.abort();
@@ -276,7 +282,7 @@ class ThreadsView {
     if (!needsRead) return;
     const read = {
       id: thread.id,
-      cursor: thread.last_change,
+      content: thread.content_change ?? thread.last_change,
       abort: new AbortController(),
     };
     this.selectionRead = read;
@@ -286,7 +292,12 @@ class ThreadsView {
         read.abort.signal,
       );
       if (!read.abort.signal.aborted && !this.disposed)
-        this.dep.cache.remember({ id: read.id, cursor: read.cursor, messages });
+        this.dep.cache.remember({
+          id: read.id,
+          cursor: thread.last_change,
+          content: read.content,
+          messages,
+        });
     } catch (error) {
       if (!read.abort.signal.aborted && !this.disposed)
         this.historyError = oneLine(errorText(error));
@@ -487,10 +498,11 @@ class ThreadsView {
           : "No unclaimed work routed to this session";
       });
     else if (data === "m" && selected && this.history?.id === selected.id) {
-      const viewed = { ...selected, last_change: this.history.cursor };
       void this.mutate(async () => {
-        await this.dep.workspace.seen(viewed);
-        return "Marked read";
+        // Explicit whole-thread acknowledgement includes attached evidence
+        // that Pi does not display. Use only the catalog revision we saw.
+        await this.dep.workspace.seen(selected);
+        return "Marked whole thread read";
       });
     } else if (data === "x" && selected)
       void this.mutate(async () => {
@@ -682,6 +694,7 @@ class ThreadsView {
   }
 
   private keepMainFocus() {
+    if (this.prompting) return;
     const detail = this.detail;
     if (
       !detail?.returnFocus ||
@@ -788,7 +801,10 @@ class ThreadsView {
     const top = [this.theme.fg("accent", ` ${heading}`)];
     let messages: string[] = [];
     if (thread && edit !== NEW && this.history?.id === thread.id) {
-      if (this.history.cursor < thread.last_change)
+      if (
+        (this.history.content ?? this.history.cursor) <
+        (thread.content_change ?? thread.last_change)
+      )
         top.push(this.theme.fg("muted", " Refreshing conversation…"));
       if (
         this.timeline?.history !== this.history ||
@@ -828,8 +844,11 @@ class ThreadsView {
               ? " r Reply · n New · s Send"
               : " r Reply · n New · s Send · S Send All Ready",
           ...(width < 55
-            ? [" S Send All Ready · t Steer", " d Deliver · m Read · x Resolve"]
-            : [" t Steer · d Deliver saved · m Read · x Resolve"]),
+            ? [
+                " S Send All Ready · t Steer",
+                " d Deliver · m Read whole thread · x Resolve",
+              ]
+            : [" t Steer · d Deliver · m Read whole thread · x Resolve"]),
           this.layout === "cards"
             ? " ↑↓ Thread · z Zoom · p Scope · Esc Back"
             : " ↑↓ Thread · p Scope · PgUp/PgDn Scroll · Esc Close",
@@ -916,6 +935,22 @@ class ThreadsView {
     );
   }
 
+  suspend(overlay: OverlayHandle) {
+    this.prompting = true;
+    const detail = this.detail?.handle;
+    const handles = [overlay, ...this.rail.map((card) => card.handle)];
+    if (detail) handles.push(detail);
+    const visible = handles.filter((handle) => !handle.isHidden());
+    const focused = visible.find((handle) => handle.isFocused());
+    for (const handle of visible) handle.setHidden(true);
+    return () => {
+      if (this.disposed) return;
+      for (const handle of visible) handle.setHidden(false);
+      focused?.focus();
+      this.prompting = false;
+    };
+  }
+
   dispose = () => {
     if (this.disposed) return;
     this.disposed = true;
@@ -936,13 +971,18 @@ export async function showThreads(
   dep: Dependencies,
   layout: Layout,
   lifetime: AbortSignal,
+  registerSuspension: (suspend: () => () => void) => void,
 ) {
   if (lifetime.aborted) return;
+  let view: ThreadsView;
   await dep.ctx.ui.custom<void>(
-    (tui, theme, _keys, done) =>
-      new ThreadsView(tui, theme, layout, dep, done, lifetime),
+    (tui, theme, _keys, done) => {
+      view = new ThreadsView(tui, theme, layout, dep, done, lifetime);
+      return view;
+    },
     {
       overlay: true,
+      onHandle: (handle) => registerSuspension(() => view.suspend(handle)),
       overlayOptions:
         layout === "inbox"
           ? { width: "100%", anchor: "top-left" }

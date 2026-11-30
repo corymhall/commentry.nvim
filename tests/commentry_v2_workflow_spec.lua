@@ -6,7 +6,7 @@ local V2 = require("commentry.inbox.v2")
 local repository = vim.uv.cwd()
 
 describe("bound project inbox workflow", function()
-  local checkout, env, cwd, chooser, file, db
+  local checkout, env, cwd, chooser, file, db, details, call, diffview_lib, locations
 
   local function git(...)
     local argv = vim.list_extend({ "git", "-C", checkout }, { ... })
@@ -48,28 +48,18 @@ describe("bound project inbox workflow", function()
   end
 
   before_each(function()
-    local old_executor = vim.fn.exepath("executor")
     checkout, cwd, chooser = vim.fn.tempname(), vim.uv.cwd(), vim.ui.select
+    details, call, locations, diffview_lib = V2.details, V2.call, V2.locations, package.loaded["diffview.lib"]
     vim.fn.mkdir(checkout, "p")
     checkout = assert(vim.uv.fs_realpath(checkout))
     db = checkout .. "/workspace.sqlite"
     env = {}
     local bin = checkout .. "/bin"
     vim.fn.mkdir(bin, "p")
-    local node = vim.fn.shellescape(vim.fn.exepath("node"))
-      .. " --disable-warning=ExperimentalWarning --import "
-      .. vim.fn.shellescape(repository .. "/tests/executor_loader.mjs")
-      .. " "
-      .. vim.fn.shellescape(repository .. "/tests/executor_v2_cli.ts")
-    vim.fn.writefile({
-      "#!/bin/sh",
-      'case "$1:$2" in',
-      [[whoami:*) if [ "$COMMENTRY_V2_FIXTURE_BROWSER" = 1 ]; then printf '%s\n' '{"mode":"browser"}'; else printf '%s\n' '{"mode":"automatic"}'; fi;;]],
-      "setup:*|mcp:*|resume:*|call:tools.commentry.v2.*) exec " .. node .. ' "$@";;',
-      "*) exec " .. vim.fn.shellescape(old_executor) .. ' "$@";;',
-      "esac",
-    }, bin .. "/executor")
-    vim.fn.writefile({ "#!/bin/sh", "exec " .. node .. ' rex "$@"' }, bin .. "/rex")
+    -- Give each case its own executable path so it opens a fresh MCP connection.
+    local shim = vim.fn.shellescape(repository .. "/tests/fixtures/executor")
+    vim.fn.writefile({ "#!/bin/sh", "exec " .. shim .. ' "$@"' }, bin .. "/executor")
+    vim.fn.writefile({ "#!/bin/sh", "exec " .. shim .. ' rex "$@"' }, bin .. "/rex")
     vim.fn.setfperm(bin .. "/executor", "rwx------")
     vim.fn.setfperm(bin .. "/rex", "rwx------")
     for k, value in pairs({
@@ -79,6 +69,8 @@ describe("bound project inbox workflow", function()
       COMMENTRY_V2_FIXTURE_DB = db,
       COMMENTRY_V2_FIXTURE_MCP_LOG = db .. ".mcp",
       COMMENTRY_V2_FIXTURE_MCP_TRACE = db .. ".trace",
+      COMMENTRY_V2_FIXTURE_CLI_TRACE = db .. ".cli",
+      COMMENTRY_V2_FIXTURE_LOSE_CLAIM_REPLY = "",
       COMMENTRY_V2_FIXTURE_BROWSER = "0",
       COMMENTRY_V2_FIXTURE_CHECKOUT = checkout,
     }) do
@@ -102,6 +94,7 @@ describe("bound project inbox workflow", function()
     end
     file = nil
     vim.ui.select = chooser
+    V2.details, V2.call, V2.locations, package.loaded["diffview.lib"] = details, call, locations, diffview_lib
     vim.cmd.cd(vim.fn.fnameescape(cwd))
     for k, value in pairs(env) do
       vim.env[k] = value ~= vim.NIL and value or nil
@@ -129,7 +122,9 @@ describe("bound project inbox workflow", function()
     save("Inspect this capture")
     assert.are.same(file, vim.api.nvim_get_current_buf())
     local ns = vim.api.nvim_get_namespaces()["commentry.inbox.locations"]
-    assert.is_true(#vim.api.nvim_buf_get_extmarks(file, ns, 0, -1, {}) > 0)
+    assert.is_true(vim.wait(8000, function()
+      return #vim.api.nvim_buf_get_extmarks(file, ns, 0, -1, {}) > 0
+    end))
     vim.cmd("Commentry inbox")
     displayed("Pending review")
     local list = vim.fn.bufnr("commentry://inbox")
@@ -209,9 +204,359 @@ describe("bound project inbox workflow", function()
     )
     assert.is_true(assert(Store.get(legacy)).pending)
     assert.are.same(0, #assert(Store.get(legacy)).queue)
-    vim.cmd("Commentry inbox unbind")
-    vim.cmd("Commentry inbox")
-    displayed("Old draft stays put")
+    for _, entry in ipairs({
+      { route = "all", text = "Only in the original project inbox" },
+      { route = "named review-check", inbox = "review-check", text = "Only in the named inbox" },
+    }) do
+      vim.cmd("Commentry inbox " .. entry.route)
+      mapped(vim.fn.bufnr("commentry://inbox"), "n")
+      save(entry.text)
+      displayed(entry.text)
+      assert.is_true(vim.iter(assert(Store.list(checkout, { inbox = entry.inbox }))):any(function(row)
+        return row.messages[1].body == entry.text
+      end))
+      assert.are.same(scope, V2.lookup(checkout))
+    end
+    vim.cmd("Commentry inbox " .. id)
+    displayed("Reproduced.")
+    local saved = assert(V2.call(scope, "requests.get", { request_id = item.request_id }))
+    assert.are.same("completed", saved.state)
+    assert.are.same(request.id, saved.id)
+  end)
+
+  it("pins unbound code and bound register captures, preserving rejected drafts and captured bytes", function()
+    vim.cmd("Commentry inbox bind")
+    local scope = assert(V2.lookup(checkout))
+    assert(V2.unbind(checkout))
+    vim.fn.writefile({ "original code" }, checkout .. "/example.lua")
+    vim.cmd.edit("example.lua")
+    file = vim.api.nvim_get_current_buf()
+    vim.cmd("Commentry comment")
+    local composer = vim.api.nvim_get_current_buf()
+    assert(V2.bind(checkout, scope))
+    save("Review the original file")
+    assert.are.same(composer, vim.api.nvim_get_current_buf())
+    assert.are.same({ "Review the original file" }, vim.api.nvim_buf_get_lines(composer, 0, -1, false))
+    assert.are.same(0, #assert(V2.call(scope, "threads.list", { project_id = scope.project_id })).items)
+    vim.api.nvim_buf_set_lines(file, 0, -1, false, { "changed code" })
+    assert(V2.unbind(checkout))
+    mapped(composer, "<CR>")
+    local legacy = assert(Store.list(checkout))
+    assert.are.same(1, #legacy)
+    assert.are.same({ "original code" }, legacy[1].source.lines)
+
+    assert(V2.bind(checkout, scope))
+    local register = vim.fn.getreginfo("a")
+    vim.fn.setreg("a", { "original copied text" }, "l")
+    vim.cmd("Commentry capture-text a")
+    composer = vim.api.nvim_get_current_buf()
+    vim.fn.setreg("a", register)
+    assert(V2.unbind(checkout))
+    save("Review the original register")
+    assert.are.same(composer, vim.api.nvim_get_current_buf())
+    assert.are.same({ "Review the original register" }, vim.api.nvim_buf_get_lines(composer, 0, -1, false))
+    assert.are.same(1, #assert(Store.list(checkout)))
+    assert(V2.bind(checkout, scope))
+    mapped(composer, "<CR>")
+    local catalog = assert(V2.call(scope, "threads.list", { project_id = scope.project_id }))
+    assert.are.same(1, #catalog.items)
+    assert.are.same("original copied text\n", Evidence.excerpt(evidence(scope, catalog.items[1].id)[1]))
+  end)
+
+  it("disables source navigation while the selected thread's history is delayed or fails", function()
+    vim.cmd("Commentry inbox bind")
+    local function make_capture(path, body)
+      vim.fn.writefile({ path .. " example" }, checkout .. "/" .. path)
+      vim.cmd.edit(path)
+      local capture = assert(Source.capture(vim.api.nvim_get_current_buf(), 1, 1))
+      capture.body = body
+      return assert(Store.create(capture))
+    end
+    local second = make_capture("second.lua", "Other file")
+    local first = make_capture("first.lua", "Initial file")
+    file = vim.api.nvim_get_current_buf()
+    local other_file = vim.fn.bufnr("second.lua")
+    require("commentry.inbox").open(nil, { project = checkout, thread = first })
+    displayed("Initial file")
+    local source = vim.fn.bufnr("commentry://source")
+    assert.is_true(vim.wait(8000, function()
+      return vim.fn.bufwinid(source) > 0
+    end))
+    local pending
+    V2.details = function(scope, thread, members, prefetched, current, done)
+      if thread.id == second then
+        pending = done
+      else
+        details(scope, thread, members, prefetched, current, done)
+      end
+    end
+    local list = vim.fn.bufnr("commentry://inbox")
+    local list_win = vim.fn.bufwinid(list)
+    for row, line in ipairs(vim.api.nvim_buf_get_lines(list, 0, -1, false)) do
+      if line:find("Other file", 1, true) then
+        vim.api.nvim_set_current_win(list_win)
+        vim.api.nvim_win_set_cursor(list_win, { row, 0 })
+        break
+      end
+    end
+    vim.api.nvim_exec_autocmds("CursorMoved", { buffer = list })
+    displayed("Loading conversation...")
+    assert.are.same(-1, vim.fn.bufwinid(source))
+    mapped(list, "gf")
+    assert.are.same(list_win, vim.api.nvim_get_current_win())
+    assert(pending)(nil, "Delayed read failed")
+    mapped(list, "gf")
+    assert.are.same(list_win, vim.api.nvim_get_current_win())
+    V2.details = details
+    vim.api.nvim_exec_autocmds("CursorMoved", { buffer = list })
+    assert.is_true(
+      vim.wait(8000, function()
+        return vim.fn.bufwinid(source) > 0
+      end),
+      "The second thread's source did not appear"
+    )
+    mapped(list, "gf")
+    assert.are.same(other_file, vim.api.nvim_get_current_buf())
+    vim.api.nvim_set_current_win(list_win)
+    mapped(list, "q")
+    vim.api.nvim_buf_delete(other_file, { force = true })
+  end)
+
+  it("keeps the catalog usable while superseding delayed or failed conversation pages", function()
+    vim.cmd("Commentry inbox bind")
+    local scope = assert(V2.lookup(checkout))
+    local slow = assert(Store.create({ project = checkout, body = "First slow message", title = "Long conversation" }))
+    for index = 1, 25 do
+      assert(
+        V2.call(scope, "messages.post", { thread_id = slow, key = "long-page-" .. index, body = "Later " .. index })
+      )
+    end
+    assert(Store.create({ project = checkout, body = "Short reply", title = "Short conversation" }))
+    local later
+    V2.call = function(selected, route, input, done)
+      if route == "messages.list" and input.thread_id == slow and done then
+        later = done
+        return
+      end
+      return call(selected, route, input, done)
+    end
+    vim.cmd("Commentry inbox " .. slow)
+    assert.is_true(vim.wait(8000, function()
+      return later ~= nil
+    end))
+    local list = vim.fn.bufnr("commentry://inbox")
+    local win = vim.fn.bufwinid(list)
+    local function select_title(title)
+      for row, line in ipairs(vim.api.nvim_buf_get_lines(list, 0, -1, false)) do
+        if line:find(title, 1, true) then
+          vim.api.nvim_set_current_win(win)
+          vim.api.nvim_win_set_cursor(win, { row, 0 })
+          vim.api.nvim_exec_autocmds("CursorMoved", { buffer = list })
+          return
+        end
+      end
+      error("catalog did not list " .. title)
+    end
+    local obsolete = later
+    select_title("Short reply")
+    displayed("Short reply")
+    obsolete(nil, "obsolete failure")
+    displayed("Short reply")
+    later = nil
+    select_title("First slow message")
+    assert.is_true(vim.wait(8000, function()
+      return later ~= nil
+    end))
+    later(nil, "second page failed")
+    displayed("Unable to load conversation")
+    select_title("Short reply")
+    displayed("Short reply")
+  end)
+
+  it("loads only the selected Diffview path and keeps each file's cards across slow switches", function()
+    vim.cmd("Commentry inbox bind")
+    local scope = assert(V2.lookup(checkout))
+    local Locations = require("commentry.inbox.locations")
+    local function make_capture(path, body)
+      vim.fn.writefile({ path .. " content" }, checkout .. "/" .. path)
+      vim.cmd.edit(path)
+      local buf = vim.api.nvim_get_current_buf()
+      local capture = assert(Source.capture(buf, 1, 1))
+      capture.body = body
+      local id = assert(Store.create(capture))
+      local scratch = vim.api.nvim_create_buf(false, true)
+      vim.bo[scratch].buftype = "nowrite"
+      vim.api.nvim_buf_set_lines(scratch, 0, -1, false, capture.source.lines)
+      return {
+        file = { bufnr = scratch, path = path, adapter = { ctx = { toplevel = checkout } } },
+        normal = buf,
+        id = id,
+      }
+    end
+    local unrelated = make_capture("unrelated.lua", "Unrelated project evidence")
+    local first = make_capture("first.lua", "First file card")
+    local second = make_capture("second.lua", "Second file card")
+    file = second.file.bufnr
+    local entry = { layout = { b = first } }
+    package.loaded["diffview.lib"] = {
+      get_current_view = function()
+        return { cur_entry = entry }
+      end,
+    }
+    local callbacks, paths = {}, {}
+    V2.locations = function(scope, project, path, done)
+      paths[#paths + 1] = path
+      local n = #paths
+      locations(scope, project, path, function(rows, err)
+        callbacks[n] = function()
+          done(rows, err)
+        end
+      end)
+    end
+    local diffview = require("commentry.diffview")
+    local ns = vim.api.nvim_create_namespace("commentry.inbox.locations")
+    local function select(slot)
+      entry.layout.b = slot
+      vim.api.nvim_win_set_buf(0, slot.file.bufnr)
+      diffview.refresh()
+    end
+    local function has_card(buf, text)
+      local marks = vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, { details = true })
+      return vim.inspect(marks):find(text, 1, true) ~= nil
+    end
+    select(first)
+    select(second)
+    assert.are.same({ "first.lua", "second.lua" }, paths)
+    assert.is_true(vim.wait(8000, function()
+      return callbacks[1] ~= nil and callbacks[2] ~= nil
+    end))
+    callbacks[2]()
+    assert.is_true(has_card(second.file.bufnr, "Second file card"))
+    assert.is_true(has_card(second.normal, "Second file card"), "A scoped read should redraw the loaded normal buffer")
+    vim.api.nvim_buf_clear_namespace(second.normal, ns, 0, -1)
+    vim.api.nvim_win_set_buf(0, second.normal)
+    assert.is_true(has_card(second.normal, "Second file card"), "BufEnter should use the cached path")
+    vim.api.nvim_exec_autocmds("TextChanged", { buffer = second.normal })
+    assert.are.same(2, #paths, "Editing a buffer should not query Executor")
+    local candidate
+    Locations.choose_at_cursor(function(thread)
+      candidate = thread.id
+    end)
+    assert.are.same(second.id, candidate)
+    assert(V2.unbind(checkout))
+    vim.api.nvim_exec_autocmds("BufEnter", { buffer = second.normal })
+    assert.is_false(has_card(second.normal, "Second file card"), "A path cache must not survive a binding change")
+    assert(V2.bind(checkout, scope))
+    vim.api.nvim_exec_autocmds("BufEnter", { buffer = second.normal })
+    callbacks[1]()
+    assert.is_true(has_card(second.normal, "Second file card"))
+    select(first)
+    assert.is_true(
+      has_card(first.file.bufnr, "First file card"),
+      "The first file's cached cards should render before its read"
+    )
+    assert.is_true(vim.wait(8000, function()
+      return callbacks[3] ~= nil
+    end))
+    local queried = {}
+    for _, line in ipairs(vim.fn.readfile(db .. ".trace")) do
+      local packet = vim.json.decode(line)
+      if packet.tool == "v2.threads.locations" then
+        queried[#queried + 1] = assert(packet.input.path, "Unfiltered location read")
+      end
+    end
+    table.sort(queried)
+    assert.are.same({ "first.lua", "first.lua", "second.lua" }, queried)
+
+    local resolved = assert(V2.call(scope, "threads.resolve", {
+      thread_id = first.id,
+      resolved = true,
+      key = "resolve-first",
+    }))
+    Locations.refresh_project(checkout, scope, resolved.cursor)
+    assert.are.same({ "first.lua", "second.lua", "first.lua", "first.lua" }, paths)
+    assert.is_true(vim.wait(8000, function()
+      return callbacks[4] ~= nil
+    end))
+    callbacks[4]()
+    callbacks[3]() -- Older unresolved result must not override the current path.
+    assert.is_false(has_card(first.file.bufnr, "First file card"))
+    assert.is_false(has_card(first.normal, "First file card"))
+    assert.is_true(has_card(second.normal, "Second file card"))
+
+    vim.api.nvim_win_set_buf(0, unrelated.normal)
+    assert.are.same("unrelated.lua", paths[5], "Entering an uncached file should request just that path")
+    assert.is_true(vim.wait(8000, function()
+      return callbacks[5] ~= nil
+    end))
+    callbacks[5]()
+    assert.is_true(has_card(unrelated.normal, "Unrelated project evidence"))
+
+    assert(V2.unbind(checkout))
+    vim.api.nvim_win_set_buf(0, second.normal)
+    assert.is_false(
+      has_card(second.normal, "Second file card"),
+      "An old workspace must not leak into an unbound buffer"
+    )
+    for _, slot in ipairs({ first, second, unrelated }) do
+      vim.api.nvim_buf_delete(slot.normal, { force = true })
+      if slot.file.bufnr ~= file then
+        vim.api.nvim_buf_delete(slot.file.bufnr, { force = true })
+      end
+    end
+  end)
+
+  it("reloads the other file when an inline draft edit affects two cached paths", function()
+    vim.cmd("Commentry inbox bind")
+    local scope = assert(V2.lookup(checkout))
+    local function artifact(path, line)
+      vim.fn.writefile({ line }, checkout .. "/" .. path)
+      return {
+        name = path,
+        media_type = "text/plain; excerpt=1",
+        encoding = "text",
+        data = line .. "\n",
+        path = path,
+        first_line = 1,
+      }
+    end
+    assert(V2.call(scope, "threads.capture", {
+      key = "two-draft-paths",
+      project_id = scope.project_id,
+      title = "Draft",
+      pending = true,
+      message = { body = "Old draft preview" },
+      evidence = {
+        { artifact = artifact("first.lua", "return 1"), start = 0, ["end"] = 9 },
+        { artifact = artifact("second.lua", "return 2"), start = 0, ["end"] = 9 },
+      },
+    }))
+    local locations = require("commentry.inbox.locations")
+    local function preview(buf, expected)
+      local namespace = vim.api.nvim_get_namespaces()["commentry.inbox.locations"]
+      assert.is_true(
+        vim.wait(8000, function()
+          local marks = vim.api.nvim_buf_get_extmarks(buf, namespace, 0, -1, { details = true })
+          return vim.inspect(marks):find(expected, 1, true) ~= nil
+        end),
+        "No code card shows " .. expected
+      )
+    end
+    vim.cmd.edit("second.lua")
+    local second = vim.api.nvim_get_current_buf()
+    locations.refresh_path(checkout, scope, "second.lua")
+    preview(second, "Old draft preview")
+    vim.cmd.edit("first.lua")
+    file = vim.api.nvim_get_current_buf()
+    locations.refresh_path(checkout, scope, "first.lua")
+    preview(file, "Old draft preview")
+    vim.api.nvim_win_set_cursor(0, { 1, 0 })
+    require("commentry.inbox").edit()
+    save("Updated draft preview")
+    preview(file, "Updated draft preview")
+    vim.api.nvim_set_current_buf(second)
+    preview(second, "Updated draft preview")
+    vim.api.nvim_buf_delete(second, { force = true })
   end)
 
   it("shows expiry without a feed event and retries only the saved request on t", function()
@@ -263,9 +608,26 @@ describe("bound project inbox workflow", function()
   it("saves and claims multiple threads through one warm host connection", function()
     vim.cmd("Commentry inbox bind")
     local scope = assert(V2.lookup(checkout))
-    assert(Store.create({ project = checkout, body = "Batch one", pending = true }))
-    assert(Store.create({ project = checkout, body = "Batch two", pending = true }))
+    local existing = assert(Store.create({ project = checkout, body = "Eligible saved queue" }))
+    local fresh = assert(Store.create({ project = checkout, body = "Eligible draft", pending = true }))
+    local resolved = assert(Store.create({ project = checkout, body = "Resolved saved queue" }))
+    local steering = assert(Store.create({ project = checkout, body = "Saved steer" }))
+    local existing_request = assert(V2.call(scope, "requests.send", { thread_id = existing, key = "existing" }))
+    local resolved_request = assert(V2.call(scope, "requests.send", { thread_id = resolved, key = "resolved" }))
+    assert(V2.call(scope, "threads.resolve", { thread_id = resolved, resolved = true, key = "resolve" }))
     assert(Store.command({ "agent", "--project", checkout, "attach", "fixture/session/123", "--select-only" }))
+    local session = assert(V2.call(scope, "sessions.register", {
+      key = "batch-session",
+      host = assert(vim.uv.os_gethostname()),
+      runtime = "codex",
+      external_id = "fixture/session/123",
+    }))
+    local steer_request = assert(V2.call(scope, "requests.send", {
+      thread_id = steering,
+      key = "steer",
+      mode = "steer",
+      recipient_session_id = session.id,
+    }))
     local bridges = #vim.fn.readfile(db .. ".mcp")
     local args = {
       "agent",
@@ -289,10 +651,85 @@ describe("bound project inbox workflow", function()
     end
     assert.are.same(1, routes["v2.requests.send_batch"])
     assert.are.same(1, routes["v2.requests.claim_batch"])
-    assert.is_nil(routes["v2.requests.send"])
+    assert.is_nil(routes["v2.requests.pending"], "staging knows which existing requests are dispatchable")
     assert.is_nil(routes["v2.requests.claim"])
     local notification = vim.fn.readfile(db .. ".delivery")
-    assert.are.same(2, #vim.json.decode(notification[#notification]).items)
+    local sent = vim.json.decode(notification[#notification]).items
+    local delivered = {}
+    for _, item in ipairs(sent) do
+      delivered[item.thread_id] = item.request_id
+    end
+    assert.are.same(2, #sent)
+    assert.are.same(existing_request.id, delivered[existing])
+    assert.is_string(delivered[fresh])
+    for _, request in ipairs({ resolved_request, steer_request }) do
+      local saved = assert(V2.call(scope, "requests.get", { request_id = request.id }))
+      assert.are.same(vim.NIL, saved.attempt)
+    end
+  end)
+
+  it("does not count a claimed request as queued when Send All has no selected agent", function()
+    vim.cmd("Commentry inbox bind")
+    local scope = assert(V2.lookup(checkout))
+    local thread = assert(Store.create({ project = checkout, body = "Already claimed queue work", pending = true }))
+    local req = assert(V2.call(scope, "requests.send", { thread_id = thread, key = "send-existing-claim" }))
+    local claim = assert(V2.call(scope, "requests.claim", {
+      request_id = req.id,
+      key = "claim-outside-rex",
+    }))
+    local receipt = assert(Store.command({
+      "agent",
+      "--project",
+      checkout,
+      "inbox-v2",
+      "--workspace",
+      scope.workspace,
+      "--project-id",
+      scope.project_id,
+      "--action",
+      "send-all",
+    }))
+    assert.are.same({ 0, 0, 1 }, { receipt.sent, receipt.queued, receipt.skipped })
+    local saved = assert(V2.call(scope, "requests.get", { request_id = req.id }))
+    assert.are.same(claim.attempt.id, saved.attempt.id)
+    assert.are.same(claim.attempt.generation, saved.attempt.generation)
+    for _, line in ipairs(vim.fn.readfile(db .. ".trace")) do
+      assert.are_not.same("v2.requests.claim_batch", vim.json.decode(line).tool)
+    end
+    assert.is_nil(vim.uv.fs_stat(db .. ".delivery"))
+  end)
+
+  it("does not redispatch a claim committed before its reply was lost", function()
+    vim.cmd("Commentry inbox bind")
+    local scope = assert(V2.lookup(checkout))
+    local id = assert(Store.create({ project = checkout, body = "Commit before disconnect" }))
+    local request = assert(V2.call(scope, "requests.send", { thread_id = id, key = "lost-claim-request" }))
+    assert(Store.command({ "agent", "--project", checkout, "attach", "fixture/session/123", "--select-only" }))
+    local marker = db .. ".lost"
+    vim.env.COMMENTRY_V2_FIXTURE_LOSE_CLAIM_REPLY = marker
+    local args = {
+      "agent",
+      "--project",
+      checkout,
+      "inbox-v2",
+      "--workspace",
+      scope.workspace,
+      "--project-id",
+      scope.project_id,
+      "--action",
+      "dispatch",
+    }
+    local interrupted = assert(Store.command(args))
+    assert.are.same({ 0, 1 }, { interrupted.sent, interrupted.failed })
+    local claimed = vim.json.decode(vim.fn.readfile(marker)[1]).items[1]
+    assert.are.same(request.id, claimed.request_id)
+    local before = assert(V2.call(scope, "requests.get", { request_id = request.id })).attempt
+    assert.are.same(claimed.attempt_id, before.id)
+    assert.are.same("active", before.status)
+    assert.are.same(vim.NIL, before.received_at)
+    assert.are.same(0, assert(Store.command(args)).sent)
+    assert.are.same(before, assert(V2.call(scope, "requests.get", { request_id = request.id })).attempt)
+    assert.is_nil(vim.uv.fs_stat(db .. ".delivery"))
   end)
 
   it("continues a browser-approved claim on the original host without replay", function()
@@ -324,14 +761,25 @@ describe("bound project inbox workflow", function()
     assert.matches("fixture-approval", pause.errors[1], 1, true)
     assert.is_nil(vim.uv.fs_stat(db .. ".delivery"))
     local resume = assert(pause.errors[1]:match("continue with (.-) after answering in the browser"))
-    local function resume_from_elsewhere()
+    local function resume_from_elsewhere(command)
       local result = vim
-        .system({ "sh", "-c", resume }, { cwd = repository, env = { COMMENTRY_INBOX_DIR = "" }, text = true })
+        .system({ "sh", "-c", command or resume }, { cwd = repository, env = { COMMENTRY_INBOX_DIR = "" }, text = true })
         :wait()
       assert.are.same(0, result.code, result.stderr)
       return vim.json.decode(result.stdout).result
     end
+    local function resumes()
+      return #vim.tbl_filter(function(line)
+        return vim.json.decode(line).command == "resume"
+      end, vim.fn.readfile(db .. ".cli"))
+    end
+    local other = assert(V2.call(scope, "projects.create", { key = "other-resume-project", name = "Other" }))
+    local mismatched, replacements = resume:gsub(vim.pesc(scope.project_id), other.id)
+    assert.are.same(1, replacements)
+    assert.are.same(0, resume_from_elsewhere(mismatched).sent)
+    assert.are.same(0, resumes(), "a different bound project must fail before calling Executor")
     local resumed = assert(resume_from_elsewhere())
+    assert.are.same(1, resumes())
     assert.are.same(1, resumed.sent)
     assert.are.same(1, resumed.skipped)
     local notice = vim.fn.readfile(db .. ".delivery")
@@ -341,7 +789,60 @@ describe("bound project inbox workflow", function()
     assert.are.same(item.attempt_id, request.attempt.id)
     vim.fn.delete(db .. ".delivery")
     assert.are.same(0, assert(resume_from_elsewhere()).sent)
+    assert.are.same(1, resumes(), "a consumed local continuation must not call Executor again")
     assert.is_nil(vim.uv.fs_stat(db .. ".delivery"))
+  end)
+
+  it("requires explicit acceptance to resume a form approval", function()
+    vim.cmd("Commentry inbox bind")
+    local scope = assert(V2.lookup(checkout))
+    assert(Store.create({ project = checkout, body = "Approve this form" }))
+    assert(Store.command({ "agent", "--project", checkout, "attach", "fixture/session/123", "--select-only" }))
+    vim.env.COMMENTRY_V2_FIXTURE_BROWSER = "form"
+    local base =
+      { "agent", "--project", checkout, "inbox-v2", "--workspace", scope.workspace, "--project-id", scope.project_id }
+    local function run(...)
+      return assert(Store.command(vim.list_extend(vim.deepcopy(base), { ... })))
+    end
+    local pause = run("--action", "send-all")
+    assert.matches("add --approve", pause.errors[1], 1, true)
+    assert.are.same(0, run("--action", "resume-claim", "--resume-id", "fixture-approval").sent)
+    assert.is_nil(vim.uv.fs_stat(db .. ".delivery"))
+    assert.are.same(1, run("--action", "resume-claim", "--resume-id", "fixture-approval", "--approve").sent)
+  end)
+
+  it("does not cancel v2 work that is claimed after the pending list was read", function()
+    vim.cmd("Commentry inbox bind")
+    local scope = assert(V2.lookup(checkout))
+    local id = assert(Store.create({ project = checkout, body = "Claim while removing" }))
+    local request = assert(V2.call(scope, "requests.send", { thread_id = id, key = "cancel-race-request" }))
+    local attempt, refused
+    V2.call = function(selected, route, input, done)
+      if route ~= "requests.cancel" then
+        return call(selected, route, input, done)
+      end
+      return call(
+        selected,
+        "requests.claim",
+        { request_id = request.id, key = "cancel-race-claim" },
+        function(claim, err)
+          attempt = assert(claim, err).attempt
+          call(selected, route, input, function(result, failure)
+            refused = not result
+            done(result, failure)
+          end)
+        end
+      )
+    end
+    require("commentry.inbox.agent").cancel_v2({ id = id, workspace = scope }, function()
+      error("Pending cancellation removed a live claim")
+    end)
+    assert.is_true(vim.wait(8000, function()
+      return refused ~= nil
+    end))
+    assert.is_true(refused)
+    local saved = assert(call(scope, "requests.get", { request_id = request.id }))
+    assert.are.same({ "open", attempt.id, "active" }, { saved.state, saved.attempt.id, saved.attempt.status })
   end)
 
   it("rejects queue mode conflicts and stale handoff attempts", function()

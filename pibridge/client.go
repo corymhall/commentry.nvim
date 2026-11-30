@@ -41,29 +41,68 @@ type receipt struct {
 // Errors must never cause an automatic terminal fallback: acceptance may be
 // uncertain even when the HTTP response was lost.
 func Send(ctx context.Context, target, project, directory, text, mode string) error {
+	return send(ctx, target, project, directory, "", text, mode)
+}
+
+// Session probes the logical conversation inside the Rex process.
+func Session(ctx context.Context, target, project, directory string) (string, error) {
+	client, err := receiver(target)
+	if err != nil {
+		return "", err
+	}
+	return session(ctx, client, target, project, directory)
+}
+
+// SendToSession requires the conversation selected before claiming.
+func SendToSession(ctx context.Context, target, project, directory, expected, text, mode string) error {
+	if expected == "" {
+		return fmt.Errorf("no pinned Pi conversation; inspect delivery before recovering")
+	}
+	return send(ctx, target, project, directory, expected, text, mode)
+}
+
+func receiver(target string) (*http.Client, error) {
 	filename := Socket(target)
 	info, err := os.Lstat(filepath.Dir(filename))
 	if err != nil || !info.IsDir() || info.Mode().Perm()&0o077 != 0 {
-		return fmt.Errorf("pi native receiver unavailable; load the Commentry extension or explicitly select terminal delivery")
+		return nil, fmt.Errorf("pi native receiver unavailable; load the Commentry extension or explicitly select terminal delivery")
 	}
 	transport := &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", filename)
 	}}
-	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: transport, Timeout: 5 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
+	return &http.Client{Transport: transport, Timeout: 5 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}, nil
+}
+
+func session(ctx context.Context, client *http.Client, target, project, directory string) (string, error) {
 	status, err := call(ctx, client, http.MethodGet, "/status", nil)
 	if err != nil {
-		return fmt.Errorf("pi receiver unavailable; no terminal fallback: %w", err)
+		return "", fmt.Errorf("pi receiver unavailable; no terminal fallback: %w", err)
 	}
 	if status.Target != target || status.Project != project || status.Directory != directory || status.Session == "" {
-		return fmt.Errorf("pi receiver identity, project or inbox directory changed; inspect and select the agent again")
+		return "", fmt.Errorf("pi receiver identity, project or inbox directory changed; inspect and select the agent again")
 	}
-	payload := map[string]string{"target": target, "session": status.Session, "project": project, "directory": directory, "text": text, "mode": mode}
+	return status.Session, nil
+}
+
+func send(ctx context.Context, target, project, directory, expected, text, mode string) error {
+	client, err := receiver(target)
+	if err != nil {
+		return err
+	}
+	active, err := session(ctx, client, target, project, directory)
+	if err != nil {
+		return err
+	}
+	if expected != "" && active != expected {
+		return fmt.Errorf("the Pi conversation changed; inspect delivery before recovering")
+	}
+	// The receiver checks this ID again when accepting the submission.
+	payload := map[string]string{"target": target, "session": active, "project": project, "directory": directory, "text": text, "mode": mode}
 	submitted, err := call(ctx, client, http.MethodPost, "/deliver", payload)
 	if err != nil {
 		return fmt.Errorf("pi submission failed or acceptance is unknown; inspect before notifying again: %w", err)
 	}
-	if !submitted.Submitted || submitted.Target != target || submitted.Session != status.Session || submitted.Mode != mode {
+	if !submitted.Submitted || submitted.Target != target || submitted.Session != active || submitted.Mode != mode {
 		return fmt.Errorf("pi receipt missing or mismatched; inspect before notifying again")
 	}
 	return nil

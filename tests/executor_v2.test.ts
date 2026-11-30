@@ -359,12 +359,29 @@ test("delivery batches preserve routing, stable receipts and explicit recovery",
     request_ids: saved.items.slice(0, 2).map((x: Input) => x.request_id),
   };
   const claimed = await api("requests.claim_batch", claim);
-  assert.ok(claimed.items.every((x: Input) => x.attempt_id));
-  assert.deepEqual(await api("requests.claim_batch", claim), claimed);
+  assert.deepEqual(
+    claimed.items.map((x: Input) => x.request_id),
+    claim.request_ids,
+  );
   assert.ok(
-    (
-      await api("requests.claim_batch", { ...claim, key: "fresh-claim" })
-    ).items.every((x: Input) => x.attempt_id === null),
+    claimed.items.every((x: Input) => typeof x.attempt_id === "string"),
+  );
+  assert.deepEqual(await api("requests.claim_batch", claim), claimed);
+  const duplicate = await api("requests.claim_batch", {
+    ...claim,
+    key: "fresh-claim",
+  });
+  assert.deepEqual(
+    duplicate.items.map((x: Input) => [x.request_id, x.attempt_id]),
+    claim.request_ids.map((id: string) => [id, null]),
+  );
+  const existing = await api("requests.send_batch", {
+    ...input,
+    key: "stage-active",
+  });
+  assert.deepEqual(
+    existing.items.map((x: Input) => x.dispatchable),
+    [false, false, undefined],
   );
   const request = await api("requests.get", {
     request_id: claim.request_ids[0],
@@ -374,13 +391,108 @@ test("delivery batches preserve routing, stable receipts and explicit recovery",
     ...claim,
     key: "not-a-handoff",
   });
-  assert.ok(retry.items.every((x: Input) => x.attempt_id === null));
+  assert.deepEqual(
+    retry.items.map((x: Input) => [x.request_id, x.attempt_id]),
+    claim.request_ids.map((id: string) => [id, null]),
+  );
   assert.equal(
     (await api("requests.get", { request_id: claim.request_ids[0] })).attempt
       .id,
     request.attempt.id,
   );
   now.mock.restore();
+});
+
+test("ordinary send freezes recent evidence without limiting the thread's history", async (t) => {
+  const { api } = await fixture(t);
+  const { id: thread_id } = await api("threads.create", {
+    title: "Long review",
+    message: { body: "Follow up" },
+  });
+  const version = await api("artifacts.save", {
+    media_type: "text/plain",
+    encoding: "text",
+    name: "Saved capture",
+    data: "Saved capture",
+  });
+  const ids: string[] = [];
+  for (let index = 0; index < 17; index++) {
+    const anchor = await api("anchors.create", { version_id: version.id });
+    await api("threads.attach", { thread_id, anchor_id: anchor.id });
+    ids.push(anchor.id);
+  }
+  const request = await api("requests.send", { thread_id });
+  assert.deepEqual(
+    new Set((await api("requests.get", { request_id: request.id })).anchors),
+    new Set(ids.slice(1)),
+  );
+  assert.deepEqual(
+    (await api("threads.anchors", { thread_id })).items.map(
+      (item: Input) => item.anchor_id,
+    ),
+    ids,
+  );
+});
+
+test("inbox skips other projects and separates content and path changes from status", async (t) => {
+  const { api } = await fixture(t);
+  const { id: project_id } = await api("projects.create", { name: "Current" });
+  const { id: elsewhere } = await api("projects.create", { name: "Elsewhere" });
+  const { id: thread_id } = await api("threads.capture", {
+    title: "Review",
+    project_id,
+    message: { body: "Original" },
+    evidence: [
+      {
+        artifact: {
+          media_type: "text/plain",
+          encoding: "text",
+          data: "sample",
+          name: "current.lua",
+          path: "current.lua",
+        },
+      },
+    ],
+  });
+  const initial = await api("inbox.open", { project_id });
+  const cursor = initial.catalog.snapshot;
+  const content = initial.catalog.items[0].content_change;
+  const unrelated = await api("threads.create", {
+    title: "Other",
+    project_id: elsewhere,
+  });
+  assert.deepEqual(await api("inbox.open", { project_id, after: cursor }), {
+    unchanged: true,
+    cursor: unrelated.cursor,
+  });
+  await api("threads.seen", { thread_id, cursor: content });
+  const status = await api("inbox.open", {
+    project_id,
+    thread_id,
+    after: unrelated.cursor,
+    paths_after: cursor,
+    history: {
+      order: "recent",
+      known_content_versions: { [thread_id]: content },
+    },
+  });
+  assert.equal(status.history, undefined);
+  assert.equal(status.catalog.items[0].content_change, content);
+  assert.ok(status.catalog.items[0].last_change > content);
+  assert.deepEqual(status.changed_paths, []);
+  await api("messages.post", { thread_id, body: "New reply" });
+  const replied = await api("inbox.open", {
+    project_id,
+    thread_id,
+    after: status.catalog.snapshot,
+    paths_after: status.catalog.snapshot,
+    history: {
+      order: "recent",
+      known_content_versions: { [thread_id]: content },
+    },
+  });
+  assert.equal(replied.history.items[0].body, "New reply");
+  assert.deepEqual(replied.changed_paths, ["current.lua"]);
 });
 
 test("typed capture is atomic, accepts large input data and retains original evidence on retry", async (t) => {
@@ -995,7 +1107,7 @@ test("upgrading v2 moves only old empty claim receipts to expiring storage", asy
 });
 
 test("drafts stay editable until send and manual unread is independent of the frozen request", async (t) => {
-  const { api, member, legacy, legacyThread, resumeOwner } = await fixture(t);
+  const { api, member, resumeOwner } = await fixture(t);
   const { api: peer } = await member("Reviewer", "person", "reader");
   const artifact = await api("artifacts.save", {
     name: "example.lua",
@@ -1122,10 +1234,6 @@ test("drafts stay editable until send and manual unread is independent of the fr
     (await api("artifacts.version", { version_id: artifact.id })).capture.git
       .blob,
     "original",
-  );
-  assert.equal(
-    (await legacy("read", { thread: legacyThread })).messages[0].body,
-    "old inbox",
   );
 });
 
@@ -1331,46 +1439,53 @@ test("two agents can work in one discussion and a superseded attempt cannot sett
   );
 });
 
-test("requests pin a long history by position without growing a thread row", async (t) => {
-  const { db, api } = await fixture(t);
+test("late requests page the submitted revisions of a long conversation", async (t) => {
+  const { api } = await fixture(t);
   const { id: thread_id } = await api("threads.create", {
     title: "Long discussion",
   });
-  for (let turn = 0; turn < 21; turn++) {
-    await api("messages.post", {
-      thread_id,
-      body: String(turn).padEnd(4000, "q"),
-    });
-    await api("requests.create", {
-      thread_id,
-      instructions: "Answer the question",
-    });
-    await api("messages.post", {
-      thread_id,
-      body: String(turn).padEnd(4000, "a"),
-    });
-  }
-  const count = (table: string) =>
-    db.sql.exec<{ n: number }>(`SELECT count(*) AS n FROM v2_${table}`).one().n;
-  assert.equal(count("threads"), 1);
-  assert.equal(count("message_revisions"), 42);
-  assert.equal(count("request_history"), 21);
-  assert.equal(
-    db.sql
-      .exec<{ n: number }>(
-        "SELECT sum(length(body)) AS n FROM v2_message_revisions",
-      )
-      .one().n,
-    168000,
+  const expected = Array.from({ length: 41 }, (_, index) =>
+    `Original ${index}`.padEnd(4000, "q"),
   );
-  const list = await api("threads.list");
-  assert.ok(JSON.stringify(list).length < 500);
-  const requests = await api("requests.list", { thread_id, limit: 25 });
-  const old = await api("requests.history", {
-    request_id: requests.items[0].id,
+  let first;
+  for (const body of expected) {
+    const item = await api("messages.post", { thread_id, body });
+    first ??= item;
+  }
+  const request = await api("requests.create", {
     thread_id,
+    instructions: "Answer the question",
   });
-  assert.equal(old.items.length, 1);
+  await api("messages.revise", {
+    message_id: first.id,
+    expected_revision: first.revision_id,
+    body: "Edited later",
+  });
+  await api("messages.post", { thread_id, body: "Posted after the request" });
+  assert.equal(
+    (await api("messages.list", { thread_id, limit: 1 })).items[0].body,
+    "Edited later",
+  );
+  const submitted: string[] = [];
+  let after = 0;
+  for (let page = 0; page < 4; page++) {
+    const result = await api("requests.history", {
+      request_id: request.id,
+      thread_id,
+      after,
+      limit: 11,
+    });
+    submitted.push(
+      ...result.items.map((message: Input) => message.body as string),
+    );
+    assert.equal(result.has_more, page < 3);
+    after = result.cursor;
+  }
+  assert.deepEqual(submitted, expected);
+  assert.ok(
+    JSON.stringify(await api("threads.list")).length < 500,
+    "catalog should not hydrate history",
+  );
 });
 
 test("thread summaries report lease deadlines and retry cannot revoke a live lease", async (t) => {

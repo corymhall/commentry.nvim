@@ -126,13 +126,37 @@ function M.refresh()
   if not context then
     return
   end
-  local threads, err = require("commentry.inbox.store").locations(context.project)
-  if not threads then
-    require("commentry.util").warn(err)
+  local V2 = require("commentry.inbox.v2")
+  local Locations = require("commentry.inbox.locations")
+  local warn = require("commentry.util").warn
+  local project = context.project
+  local scope, err = V2.lookup(project)
+  if err then
+    warn(err)
     return
   end
   require("commentry.inbox.render").highlights()
-  require("commentry.inbox.locations").set(threads)
+  if not scope then
+    local threads, failure = require("commentry.inbox.store").list(project)
+    if threads then
+      Locations.set(threads)
+    else
+      warn(failure)
+    end
+    return
+  end
+
+  local paths = {}
+  for _, slot in pairs(context.view.cur_entry.layout) do
+    local file = type(slot) == "table" and slot.file
+    local side = file and file.bufnr and M.current_file_context(file.bufnr)
+    if side and side.project == project then
+      paths[side.file_path] = true
+    end
+  end
+  for path in pairs(paths) do
+    Locations.refresh_path(project, scope, path)
+  end
 end
 
 local function attach()

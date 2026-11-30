@@ -4,25 +4,23 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/corymhall/commentry.nvim/executor"
 	"github.com/corymhall/commentry.nvim/inbox"
-	"github.com/corymhall/commentry.nvim/internal/executortest"
+	"github.com/corymhall/commentry.nvim/pibridge"
 )
 
-// TestMain supplies CLI fixtures without a running Rex or Executor server.
+// TestMain supplies the Rex subprocess fixture without a running Rex server.
 func TestMain(m *testing.M) {
-	if filepath.Base(os.Args[0]) == "executor" {
-		if err := executortest.Run(os.Args[1:]); err != nil {
-			_, _ = fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-		os.Exit(0)
-	}
 	if filename := os.Getenv("COMMENTRY_TEST_REX_FIXTURE"); filename != "" {
 		if err := fakeRexAction(filename); err != nil {
 			_, _ = fmt.Fprintln(os.Stderr, err)
@@ -86,11 +84,7 @@ func fakeRexInspect(filename string, fixture rexFixture, target string) error {
 
 func replaceFixtureSelection(filename string, fixture rexFixture) error {
 	ctx := context.Background()
-	store, err := inbox.OpenLegacy(ctx, filepath.Join(filepath.Dir(filename), "data"))
-	if err != nil {
-		return err
-	}
-	defer func() { _ = store.Close() }()
+	store := inbox.Open(filepath.Join(filepath.Dir(filename), "data"))
 	selected, err := store.Agent(ctx, fixture.Agent.CWD)
 	if err != nil || selected.ID != fixture.Agent.ID {
 		return err
@@ -150,17 +144,19 @@ func fakeRex(t *testing.T) *fixture {
 	if err = os.Symlink(binary, filepath.Join(root, "rex")); err != nil {
 		t.Fatal(err)
 	}
-	if err = os.Symlink(binary, filepath.Join(root, "executor")); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", root+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("COMMENTRY_TEST_REX_FIXTURE", f.file)
-	t.Setenv("COMMENTRY_TEST_EXECUTOR", "1")
-	f.store, err = inbox.OpenLegacy(t.Context(), f.directory)
+	tools, err := filepath.Abs("../tests/fixtures")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = f.store.Close() })
+	shim, err := os.Stat(filepath.Join(tools, "executor"))
+	if err != nil || shim.Mode()&0o111 == 0 {
+		t.Fatalf("missing executable test fixture in %s: %v", tools, err)
+	}
+	t.Setenv("PATH", strings.Join([]string{root, tools, os.Getenv("PATH")}, string(os.PathListSeparator)))
+	t.Setenv("COMMENTRY_TEST_REX_FIXTURE", f.file)
+	t.Setenv("COMMENTRY_TEST_EXECUTOR", "1")
+	t.Setenv("COMMENTRY_V2_FIXTURE_DB", "")
+	f.store = inbox.Open(f.directory)
 	return f
 }
 
@@ -198,13 +194,29 @@ func (f *fixture) deliveries(t *testing.T) []map[string]string {
 	return result
 }
 
+func (f *fixture) call(ctx context.Context, r inbox.Request, out any) error {
+	client := executor.Client{Directory: f.directory}
+	return client.Call(ctx, "rpc", r, out)
+}
+
 func (f *fixture) execute(t *testing.T, r inbox.Request) any {
 	t.Helper()
-	result, err := f.store.Execute(t.Context(), r)
-	if err != nil {
+	if r.Action == "read" || r.Action == "queue" {
+		result, err := f.store.Execute(t.Context(), r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	var id string
+	var out any
+	if r.Action == "create" {
+		out = &id
+	}
+	if err := f.call(t.Context(), r, out); err != nil {
 		t.Fatal(err)
 	}
-	return result
+	return id
 }
 
 func (f *fixture) queued(t *testing.T) string {
@@ -385,7 +397,7 @@ func TestUncertainDeliveryIsNotReplayed(t *testing.T) {
 	if sent, err := Dispatch(t.Context(), f.directory, f.project, thread, duplicate.ID); err != nil || sent != 1 || len(f.deliveries(t)) != 2 {
 		t.Fatalf("explicit retry did not deliver: %d, %v", sent, err)
 	}
-	if _, err := f.store.Execute(t.Context(), inbox.Request{Action: "finish", Thread: thread, Body: "Superseded answer", ClaimIDs: []string{current.Queue[0].ClaimID}}); err == nil {
+	if err := f.call(t.Context(), inbox.Request{Action: "finish", Thread: thread, Body: "Superseded answer", ClaimIDs: []string{current.Queue[0].ClaimID}}, nil); err == nil {
 		t.Fatal("superseded delivery finished a retried request")
 	}
 }
@@ -408,6 +420,101 @@ func TestLateAnswerAfterUncertainDelivery(t *testing.T) {
 	if len(current.Messages) != 2 || !current.Unread || current.Resolved || current.Queue[0].Status != "complete" {
 		t.Fatalf("late answer was lost or resolved its thread: %+v", current)
 	}
+}
+
+// TestResumeRejectsReplacementPiConversation covers a logical session switch
+// while a claim is waiting for approval in the same Rex process.
+func TestResumeRejectsReplacementPiConversation(t *testing.T) {
+	f := fakeRex(t)
+	f.native.Agent.Harness = "pi"
+	f.agent.Harness = "pi"
+	f.save(t)
+	ctx := t.Context()
+	if err := f.store.RegisterAgent(ctx, f.agent, ""); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("COMMENTRY_PI_TRANSPORT", "native")
+	t.Setenv("COMMENTRY_V2_FIXTURE_BROWSER", "1")
+	root, err := os.MkdirTemp("/tmp", "commentry-pi-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	t.Setenv("COMMENTRY_PI_RUNTIME_DIR", root)
+	trace := filepath.Join(root, "calls")
+	t.Setenv("COMMENTRY_V2_FIXTURE_CLI_TRACE", trace)
+	switched, sent := workspacePiReceiver(t, f)
+
+	client := executor.Client{Directory: f.directory}
+	call := func(tool string, input map[string]any, out any) {
+		t.Helper()
+		if err := client.Call(ctx, "v2."+tool, input, out); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var scope struct {
+		Workspace string `json:"workspace"`
+	}
+	call("workspaces.create", map[string]any{"name": "Test", "actor_name": "Owner", "key": "test-pi-workspace"}, &scope)
+	var project struct {
+		ID string `json:"id"`
+	}
+	call("projects.create", map[string]any{"workspace": scope.Workspace, "name": "Project", "key": "test-pi-project"}, &project)
+	call("threads.create", map[string]any{
+		"workspace": scope.Workspace, "project_id": project.ID, "key": "test-pi-thread",
+		"title": "Wait for approval", "message": map[string]string{"body": "Review this"},
+	}, nil)
+	options := WorkspaceDelivery{Workspace: scope.Workspace, ProjectID: project.ID, Action: "send-all"}
+	if got, err := DeliverWorkspace(ctx, f.directory, f.project, f.agent, options); err == nil || !strings.Contains(err.Error(), "fixture-approval") || got.Sent != 0 {
+		t.Fatalf("did not pause native claim: %+v, %v", got, err)
+	}
+	switched.Store(true)
+	options.Action, options.ResumeID = "resume-claim", "fixture-approval"
+	if got, err := DeliverWorkspace(ctx, f.directory, f.project, f.agent, options); err == nil || !strings.Contains(err.Error(), "Pi conversation changed") || got.Sent != 0 {
+		t.Fatalf("replacement conversation could consume approval: %+v, %v", got, err)
+	}
+	// #nosec G304 -- Trace is generated in this test's private directory.
+	raw, err := os.ReadFile(trace)
+	if err != nil || strings.Contains(string(raw), `"command":"resume"`) || sent.Load() != 0 {
+		t.Fatalf("stale conversation reached resume or submit: %s, %v", raw, err)
+	}
+	switched.Store(false)
+	if got, err := DeliverWorkspace(ctx, f.directory, f.project, f.agent, options); err != nil || got.Sent != 1 || sent.Load() != 1 {
+		t.Fatalf("original conversation did not receive approved work once: %+v, %v", got, err)
+	}
+}
+
+func workspacePiReceiver(t *testing.T, f *fixture) (*atomic.Bool, *atomic.Int32) {
+	t.Helper()
+	listener, err := net.Listen("unix", pibridge.Socket(f.agent.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var switched atomic.Bool
+	var sent atomic.Int32
+	server := &http.Server{ReadHeaderTimeout: time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		active := "original-pi-conversation"
+		if switched.Load() {
+			active = "replacement-pi-conversation"
+		}
+		if r.URL.Path == "/deliver" {
+			sent.Add(1)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"target": f.agent.ID, "session": active, "project": f.project,
+			"directory": f.directory, "submitted": true, "mode": "queue",
+		})
+	})}
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = server.Serve(listener)
+	}()
+	t.Cleanup(func() {
+		_ = server.Close()
+		<-serveDone
+	})
+	return &switched, &sent
 }
 
 // TestReplacedAgentDoesNotReceiveOldRequests protects stale targets.

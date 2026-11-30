@@ -23,7 +23,7 @@ This file defines the operating contract for humans and AI agents working in thi
 - `scripts/docs`: docs runner wrapper.
 - `main.go`: standalone Go CLI entrypoint.
 - `cmd/`: Cobra command factories. Keep inbox logic independent of Cobra.
-- `inbox/`: Go inbox client and isolated legacy SQLite test store.
+- `inbox/`: Go inbox client for local delivery.
 - `executor/`: Local Go adapter to the official Executor CLI.
 - `integrations/executor/`: TypeScript app, SQL migrations, and agent skill.
 - `integrations/pi/`: Native Pi extension and private local receiver.
@@ -60,11 +60,11 @@ Run commands from repo root.
 - Read `.agents/skills/cobra-viper/SKILL.md` when implementing commands.
 - Build commands with factories and pass command contexts into domain code.
 - Add Viper when configuration requires it. Commands currently use Cobra flags and environment variables.
-- Executor owns the inbox database. Each mutation and change record must share a transaction. `modernc.org/sqlite` serves isolated offline tests.
+- Executor owns the inbox database. Each mutation and change record must share a transaction.
 - The Executor app uses its pinned `apps` version and synchronous `ctx.sql.transaction`. Keep local Git and Rex operations in the client.
-- Run `mise run setup_executor` before formatting or linting on a fresh checkout. Node tests use isolated SQLite and never need the network.
+- Run `mise run setup_executor` before checks on a fresh checkout, including the checks in `build` and `install-commentry`.
 - Keep original captures immutable, incoming versions distinct from read acknowledgements, and queue claims atomic.
-- Lua tests build the Go binary automatically. Tests use isolated data directories and never mutate the user's inbox.
+- Lua tests build the Go binary automatically. The CLI fixture runs the real Executor app on isolated Node SQLite without using the network or the user's inbox.
 - `mise run lint_go` includes the modernize analyzer and the configured formatters.
 - Before changing Go files, inspect planned checks with `mise exec -- hk run check --safe --plan --json`.
 - Scope agent checks to changed Go files. For exact paths, pass a NUL-delimited file list with `--files0-from`.

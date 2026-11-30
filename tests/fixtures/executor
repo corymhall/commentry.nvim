@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+exec node --disable-warning=ExperimentalWarning --import "$root/executor_loader.mjs" "$root/executor_cli.ts" "$@"

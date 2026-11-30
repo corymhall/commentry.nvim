@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -51,9 +50,11 @@ function fixture(failClaim = "") {
           break;
         case "v2.requests.send_batch":
           value = {
-            items: (input.thread_ids as string[]).map((id) => ({
-              request_id: id === "elsewhere" ? null : `request-${id}`,
-            })),
+            items: (input.thread_ids as string[]).map((id) =>
+              id === "rejected"
+                ? { request_id: null, error: "known rejection" }
+                : { request_id: id === "elsewhere" ? null : `request-${id}` },
+            ),
           };
           break;
         case "v2.requests.pending":
@@ -73,7 +74,8 @@ function fixture(failClaim = "") {
             items: ids.map((id) => ({
               thread_id: makeRequest(id).thread_id,
               request_id: id,
-              attempt_id: `attempt-${id}`,
+              attempt_id:
+                id === "request-claimed-elsewhere" ? null : `attempt-${id}`,
             })),
           };
           break;
@@ -171,6 +173,29 @@ test("a failed later chunk does not discard the earlier submitted thread IDs", a
   assert.deepEqual(tracked, first);
 });
 
+test("continues past a rejected item and a skipped claim into a later chunk", async () => {
+  const { workspace } = fixture();
+  const ready = Array.from({ length: 24 }, (_, index) => `ready-${index}`);
+  const tracked: string[] = [];
+  const batches: string[][] = [];
+  await assert.rejects(
+    workspace.send(
+      ["rejected", "claimed-elsewhere", ...ready].map((id) => thread(id)),
+      "queue",
+      (prompt) =>
+        batches.push(
+          JSON.parse(prompt.split("\n").at(-1)!).items.map(
+            (item: { thread_id: string }) => item.thread_id,
+          ),
+        ),
+      (id) => tracked.push(id),
+    ),
+    /24 already submitted.*known rejection/,
+  );
+  assert.deepEqual(batches, [ready.slice(0, 23), ready.slice(23)]);
+  assert.deepEqual(tracked, ready);
+});
+
 test("deliver saved claims only pending work already routed to this session", async () => {
   const { workspace, calls } = fixture();
   assert.equal(await workspace.deliverSaved(thread("local"), () => {}), 1);
@@ -196,7 +221,10 @@ test("opens and refreshes the inbox with the shared tool", async () => {
       assert.equal(input.workspace, scope.workspace);
       assert.equal(input.identity, scope.identity);
       assert.deepEqual(input.fallback, { order: "recent" });
-      assert.deepEqual(input.history, { order: "recent", known_versions: {} });
+      assert.deepEqual(input.history, {
+        order: "recent",
+        known_content_versions: {},
+      });
       cursors.push(input.after);
       if (input.after !== undefined) return { unchanged: true } as T;
       return {
@@ -289,23 +317,14 @@ test("cache keeps newer history and forces a catalog read when a lease expires",
   assert.deepEqual(cache.versions(), { selected: 15 });
 });
 
-test("read the bound Neovim checkout without inventing a workspace", async () => {
+test("an unbound checkout gets binding guidance instead of an inferred workspace", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "commentry-pi-bind-"));
-  try {
-    const env = { XDG_STATE_HOME: root, NVIM_APPNAME: "review-nvim" };
-    const dir = join(root, env.NVIM_APPNAME, "commentry", "v2");
-    const checkout = "/work/tree";
-    const hash = createHash("sha256")
-      .update(JSON.stringify([checkout]))
-      .digest("hex");
-    await mkdir(dir, { recursive: true });
-    await writeFile(join(dir, `binding-${hash}.json`), JSON.stringify(scope));
-    assert.deepEqual(await readBinding(checkout, env), scope);
-    await assert.rejects(
-      () => readBinding("/other/tree", env),
-      /Bind this checkout/,
-    );
-  } finally {
-    await rm(root, { recursive: true });
-  }
+  t.after(() => rm(root, { recursive: true }));
+  await assert.rejects(
+    readBinding("/work/tree", {
+      XDG_STATE_HOME: root,
+      NVIM_APPNAME: "review-nvim",
+    }),
+    /Bind this checkout/,
+  );
 });

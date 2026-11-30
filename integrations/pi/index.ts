@@ -23,7 +23,7 @@ import {
 } from "./executor.ts";
 
 const briefing =
-  "Commentry is the default project inbox. Use commentry for decisions only the user can make and substantial finished-work handoffs, then continue independent work. Read the Commentry skill before publishing review topics. Answer delivered requests in their original thread with finish, not only terminal chat. Fetch requests even when a preview is sufficient. Use durable request_id values for safe retries. Keep captures, human read state and resolution unchanged. Plannotator is opt-in; do not duplicate reports into both inboxes.";
+  "Commentry is the default project inbox. Use commentry for decisions only the user can make and substantial finished-work handoffs, then continue independent work. Read the Commentry skill before publishing review topics. Answer delivered requests in their original thread with finish, not only terminal chat. Fetch requests even when a preview is sufficient. Use the deployed Commentry skill to choose v1 or v2 and the matching durable retry key. Keep captures, human read state and resolution unchanged. Plannotator is opt-in; do not duplicate reports into both inboxes.";
 
 function executable() {
   const installed = join(homedir(), ".local/bin/commentry");
@@ -49,6 +49,7 @@ async function promptExecutor(
   prompt: ExecutorPrompt,
   signal: AbortSignal,
 ): Promise<ExecutorAnswer> {
+  if (signal.aborted) return { action: "cancel" };
   if (prompt.approvalUrl) {
     const resume = await ctx.ui.confirm(
       "Executor browser review",
@@ -58,7 +59,7 @@ async function promptExecutor(
     return { action: resume ? "accept" : "cancel" };
   }
   if (prompt.kind === "approval") {
-    const choice = await ctx.ui.select(prompt.message, ["Approve", "Decline"], {
+    const choice = await ctx.ui.select(prompt.message, ["Decline", "Approve"], {
       signal,
       blockedKind: "permission",
     });
@@ -113,10 +114,12 @@ export default function commentry(pi: ExtensionAPI) {
   let layout: Layout = "inbox";
   let reviewLifetime: AbortController | undefined;
   let threadsExecutor: ExecutorClient | undefined;
+  let suspendReview: (() => () => void) | undefined;
   let threadData:
     { binding: string; workspace: Workspace; cache: ThreadCache } | undefined;
   const reviewEvents = new EventTarget();
-  let review = localThreads([]);
+  let tracked = new Set<string>();
+  const reviews = new Map<string, ReturnType<typeof localThreads>>();
   const threadEntry = "commentry-pi-thread";
   const submitToPi = (text: string, mode: "queue" | "steer") =>
     pi.sendUserMessage(text, {
@@ -161,7 +164,8 @@ export default function commentry(pi: ExtensionAPI) {
     current = ctx;
     location = undefined;
     briefed = false;
-    review = localThreads(
+    reviews.clear();
+    tracked = new Set(
       ctx.sessionManager
         .getEntries()
         .flatMap((entry) =>
@@ -173,37 +177,54 @@ export default function commentry(pi: ExtensionAPI) {
         ),
     );
     if (!ctx.hasUI) return; // A one-shot run cannot receive later notifications.
+    const warn = (error: unknown) =>
+      ctx.ui.notify(
+        `Commentry: ${error instanceof Error ? error.message : String(error)}`,
+        "warning",
+      );
     try {
       const local = await runLocal<Location>(ctx.cwd, [
         "context",
         "--project",
         ctx.cwd,
       ]);
-      await callExecutor(ctx.cwd, "revision", {});
-      // Shutdown can race asynchronous startup. Do not resurrect a receiver.
+      // The native receiver only needs local context. Legacy API availability
+      // must not prevent the host from delivering saved work to this session.
       if (current !== ctx) return;
-      location = local;
-      pi.setActiveTools([...new Set([...pi.getActiveTools(), "commentry"])]);
       const session = process.env.REX_SESSION,
         block = process.env.REX_BLOCK;
       if (session && block) {
-        const opened = await startReceiver(
-          {
-            target: `${session}/${block}/${process.pid}`,
-            session: ctx.sessionManager.getSessionId(),
-            project: location.project,
-            directory: location.directory,
-          },
-          (text, mode) => {
-            submitToPi(text, mode);
-          },
-        );
-        if (current !== ctx) {
-          await opened.close();
-          return;
+        try {
+          const opened = await startReceiver(
+            {
+              target: `${session}/${block}/${process.pid}`,
+              session: ctx.sessionManager.getSessionId(),
+              project: local.project,
+              directory: local.directory,
+            },
+            (text, mode) => {
+              if (current !== ctx)
+                throw new Error(
+                  "The active Pi session changed before submission",
+                );
+              submitToPi(text, mode);
+            },
+          );
+          if (current !== ctx) {
+            await opened.close();
+            return;
+          }
+          receiver = opened;
+          ctx.ui.setStatus("commentry", "Commentry: native");
+        } catch (error) {
+          if (current !== ctx) return;
+          warn(error);
         }
-        receiver = opened;
       }
+      await callExecutor(ctx.cwd, "revision", {});
+      if (current !== ctx) return;
+      location = local;
+      pi.setActiveTools([...new Set([...pi.getActiveTools(), "commentry"])]);
       ctx.ui.setStatus(
         "commentry",
         receiver ? "Commentry: native" : "Commentry: tools only",
@@ -212,12 +233,9 @@ export default function commentry(pi: ExtensionAPI) {
       if (current !== ctx) return;
       ctx.ui.setStatus(
         "commentry",
-        location ? "Commentry: tools only" : "Commentry: disconnected",
+        receiver ? "Commentry: native" : "Commentry: disconnected",
       );
-      ctx.ui.notify(
-        `Commentry: ${error instanceof Error ? error.message : String(error)}`,
-        "warning",
-      );
+      warn(error);
     }
   });
   pi.on("before_agent_start", () => {
@@ -239,11 +257,13 @@ export default function commentry(pi: ExtensionAPI) {
     location = undefined;
     reviewLifetime?.abort();
     reviewLifetime = undefined;
+    suspendReview = undefined;
     const executor = threadsExecutor;
     threadsExecutor = undefined;
     threadData = undefined;
-    await Promise.all([executor?.close(), receiver?.close()]);
+    const opened = receiver;
     receiver = undefined;
+    await Promise.all([executor?.close(), opened?.close()]);
   });
 
   async function runReview(
@@ -263,7 +283,18 @@ export default function commentry(pi: ExtensionAPI) {
       if (lifetime.signal.aborted) return;
       const executor = (threadsExecutor ??= new ExecutorClient(
         ctx.cwd,
-        (prompt, signal) => promptExecutor(ctx, prompt, signal),
+        async (prompt, signal) => {
+          const viewSignal = reviewLifetime?.signal;
+          const promptSignal = viewSignal
+            ? AbortSignal.any([signal, viewSignal])
+            : signal;
+          const restore = suspendReview?.();
+          try {
+            return await promptExecutor(ctx, prompt, promptSignal);
+          } finally {
+            restore?.();
+          }
+        },
         executable(),
       ));
       const binding = JSON.stringify([
@@ -277,6 +308,11 @@ export default function commentry(pi: ExtensionAPI) {
           workspace: new Workspace(scope, session, executor.call),
           cache: new ThreadCache(),
         };
+      const review = reviews.get(binding) ?? {
+        ...localThreads(tracked),
+        tracked,
+      };
+      reviews.set(binding, review);
       await showThreads(
         {
           workspace: threadData.workspace,
@@ -302,6 +338,9 @@ export default function commentry(pi: ExtensionAPI) {
         },
         view,
         lifetime.signal,
+        (suspend) => {
+          if (reviewLifetime === lifetime) suspendReview = suspend;
+        },
       );
     } catch (error) {
       if (!lifetime.signal.aborted)
@@ -310,7 +349,10 @@ export default function commentry(pi: ExtensionAPI) {
           "error",
         );
     } finally {
-      if (reviewLifetime === lifetime) reviewLifetime = undefined;
+      if (reviewLifetime === lifetime) {
+        suspendReview = undefined;
+        reviewLifetime = undefined;
+      }
     }
   }
 
@@ -323,6 +365,7 @@ export default function commentry(pi: ExtensionAPI) {
       if (requested === "close") {
         reviewLifetime?.abort();
         reviewLifetime = undefined;
+        suspendReview = undefined;
         return;
       }
       if (requested && requested !== "inbox" && requested !== "cards") {
@@ -333,6 +376,7 @@ export default function commentry(pi: ExtensionAPI) {
         requested === "inbox" || requested === "cards" ? requested : layout;
       if (reviewLifetime && layout === view) return;
       reviewLifetime?.abort();
+      suspendReview = undefined;
       layout = view;
       reviewLifetime = new AbortController();
       // Pi waits for slash commands before processing the next Main submission.

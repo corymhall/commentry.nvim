@@ -76,29 +76,45 @@ function readTool<I extends Access, O>(
   );
 }
 
+type WriteOptions<O> = {
+  allowReader?: boolean;
+  emptyClaim?: (result: O) => boolean;
+};
+
+async function write<I extends Write, O>(
+  ctx: Mutation,
+  name: string,
+  args: I,
+  output: Schema<O>,
+  run: (scope: store.Scope, input: I) => unknown,
+  options?: WriteOptions<O>,
+) {
+  return store.write(
+    ctx.sql,
+    await identities(ctx),
+    name,
+    args,
+    (scope, command) => {
+      store.requireThat(
+        options?.allowReader || scope.role !== "reader",
+        "workspace write role required",
+      );
+      return output.parse(run(scope, command));
+    },
+    options?.emptyClaim,
+  );
+}
+
 function writeTool<I extends Write, O>(
   name: string,
   description: string,
   input: Schema<I>,
   output: Schema<O>,
   run: (ctx: store.Scope, input: I) => unknown,
-  options?: { allowReader?: boolean; emptyClaim?: (result: O) => boolean },
+  options?: WriteOptions<O>,
 ) {
-  return mutation({ description, input, output }, async (ctx: Mutation, args) =>
-    store.write(
-      ctx.sql,
-      await identities(ctx),
-      name,
-      args,
-      (scope, command) => {
-        store.requireThat(
-          options?.allowReader || scope.role !== "reader",
-          "workspace write role required",
-        );
-        return output.parse(run(scope, command));
-      },
-      options?.emptyClaim,
-    ),
+  return mutation({ description, input, output }, (ctx: Mutation, args) =>
+    write(ctx, name, args, output, run, options),
   );
 }
 
@@ -117,6 +133,7 @@ const thread = object({
   actor_id: text,
   resolved: boolean(),
   last_change: number(),
+  content_change: optionalNumber,
   unread: boolean(),
   pending: boolean(),
   unsent: boolean(),
@@ -213,6 +230,8 @@ const artifactInput = {
   ...provenance,
   capture,
 };
+const artifactSaved = object({ id: text, artifact_id: text, cursor: number() });
+
 const artifactMetadata = {
   id: text,
   cursor: number(),
@@ -485,6 +504,7 @@ export const v2 = router<Query, Mutation>({
       readInput({
         project_id: text,
         ...page,
+        paths_after: optionalNumber,
         thread_id: optionalText,
         fallback: object({
           order: choice("catalog", "recent"),
@@ -496,10 +516,13 @@ export const v2 = router<Query, Mutation>({
         history: object({
           ...inboxHistoryFields,
           known_versions: record(number()).optional(),
+          known_content_versions: record(number()).optional(),
         }).optional(),
       }),
       object({
         unchanged: boolean().optional(),
+        cursor: optionalNumber,
+        changed_paths: array(text).optional(),
         catalog: threadPage.optional(),
         viewer: viewer.optional(),
         thread: thread.optional(),
@@ -564,36 +587,20 @@ export const v2 = router<Query, Mutation>({
             );
           }),
         );
-        return store.write(
-          ctx.sql,
-          await identities(ctx),
-          "threads.capture",
-          args,
-          (scope, input) => {
-            store.requireThat(
-              scope.role !== "reader",
-              "workspace write role required",
-            );
-            const anchors = input.evidence.map(
-              ({ artifact, start, end }, at) => {
-                const version = store.artifactVersion(
-                  scope,
-                  artifact,
-                  hashes[at]!,
-                );
-                return store.anchorCreate(scope, {
-                  version_id: version.id,
-                  start,
-                  end,
-                }).id;
-              },
-            );
-            return store.threadCreate(scope, {
-              ...input,
-              anchors: [...(input.anchors ?? []), ...anchors],
-            });
-          },
-        );
+        return write(ctx, "threads.capture", args, ref, (scope, input) => {
+          const anchors = input.evidence.map(({ artifact, start, end }, at) => {
+            const version = store.artifactVersion(scope, artifact, hashes[at]!);
+            return store.anchorCreate(scope, {
+              version_id: version.id,
+              start,
+              end,
+            }).id;
+          });
+          return store.threadCreate(scope, {
+            ...input,
+            anchors: [...(input.anchors ?? []), ...anchors],
+          });
+        });
       },
     ),
     create: writeTool(
@@ -790,7 +797,7 @@ export const v2 = router<Query, Mutation>({
         description:
           "Store an immutable version of an artifact. An omitted artifact ID creates an artifact. Use text or base64 content.",
         input: writeInput(artifactInput),
-        output: object({ id: text, artifact_id: text, cursor: number() }),
+        output: artifactSaved,
       },
       async (ctx: Mutation, args) => {
         store.requireThat(
@@ -800,18 +807,12 @@ export const v2 = router<Query, Mutation>({
         const hash = await store.digest(
           JSON.stringify([args.encoding, args.data]),
         );
-        return store.write(
-          ctx.sql,
-          await identities(ctx),
+        return write(
+          ctx,
           "artifacts.save",
           args,
-          (scope, input) => {
-            store.requireThat(
-              scope.role !== "reader",
-              "workspace write role required",
-            );
-            return store.artifactVersion(scope, input, hash);
-          },
+          artifactSaved,
+          (scope, input) => store.artifactVersion(scope, input, hash),
         );
       },
     ),
@@ -917,6 +918,7 @@ export const v2 = router<Query, Mutation>({
             request_id: nullableText,
             status: choice("saved", "existing", "skipped", "failed"),
             error: optionalText,
+            dispatchable: boolean().optional(),
           }),
         ),
         next: nullableText,

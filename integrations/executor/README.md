@@ -123,11 +123,11 @@ source and deploy the normal bundle after recovery.
 | --- | --- |
 | Identity | `identities`, `workspaces.create/list`, `members.me/add/remove/list/recover` |
 | Organization | `projects.create/list`, `repositories.create/list`, `collections.create/list` |
-| Discussion | `threads.create/publish/get/list/resolve/link/links/collect/attach/anchors/locations/seen/unread/edit_draft/discard_draft` |
+| Discussion | `threads.create/capture/publish/get/list/resolve/link/links/collect/attach/anchors/locations/seen/unread/edit_draft/discard_draft` |
 | Messages | `messages.post/revise/get/revision/list/recent` |
 | Evidence | `artifacts.save/version/versions`, `anchors.create/get/evidence`, `comparisons.create/list` |
 | Sessions | `sessions.register/bind/list` |
-| Work | `requests.create/send/get/list/pending/history/claim/acknowledge/renew/release/finish/cancel/assign/attempts` |
+| Work | `requests.create/send/send_batch/get/list/pending/history/claim/claim_batch/acknowledge/renew/release/finish/cancel/assign/attempts` |
 | Sync | `changes` |
 | Inbox views | `inbox.open/conversation/evidence` |
 
@@ -180,6 +180,11 @@ include several threads. Each window uses exclusive `after` and inclusive
 `through` message positions. By default the request pins the requesting
 thread through the current workspace cursor. Pass evidence anchors explicitly.
 `requests.history` always uses the revisions present at submission.
+Normal `send` and `send_batch` save up to the 16 most recently attached or
+compared anchors. Older evidence remains attached to the thread. Project
+batch staging pages candidates rather than resolved threads. The
+`dispatchable` outcome is a hint from the staging transaction; claim eligibility
+is checked again before submission.
 
 A claim returns an attempt ID, generation, and lease deadline. Call
 `requests.acknowledge` to record receipt. Use `renew` or `release` while the
@@ -189,9 +194,10 @@ attempt in one transaction. Expired and superseded attempts cannot finish.
 `expected_attempt` before changing the route. It revokes that active attempt
 and preserves the submitted context. Use `expired_only: true` to reject a
 retry when that attempt is still live. The request keeps its mode if omitted.
-Session registrations and bindings carry the runtime's opaque session ID.
-An external client drives invocation
-and uses the request ID to correlate work with its runtime submission.
+Session registrations and bindings carry routing metadata, not credentials
+or a remote control endpoint. `sessions.list` shows explicit bindings only.
+An external host drives invocation. Native Pi delivery uses the logical
+conversation ID even if the same Rex process changes conversations.
 
 `inbox.open` reads a project's first catalog page and the authenticated viewer
 in one call. Request history to include the first page of a selected thread;

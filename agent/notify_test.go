@@ -43,7 +43,7 @@ func TestNotifyKeepsClaimAndHandoffInvalidatesOldClaim(t *testing.T) {
 	if len(current.Queue) != 1 || current.Queue[0].ClaimID == q.ClaimID || current.Queue[0].Message != q.Message {
 		t.Fatal("handoff did not preserve request")
 	}
-	if _, err := f.store.Execute(t.Context(), inbox.Request{Action: "finish", Thread: thread, ClaimIDs: []string{q.ClaimID}, Author: "codex", Body: "stale answer"}); err == nil {
+	if err := f.call(t.Context(), inbox.Request{Action: "finish", Thread: thread, ClaimIDs: []string{q.ClaimID}, Author: "codex", Body: "stale answer"}, nil); err == nil {
 		t.Fatal("old claim finished after handoff")
 	}
 }

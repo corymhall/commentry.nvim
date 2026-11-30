@@ -12,6 +12,7 @@ export type Thread = {
   id: string;
   title: string;
   last_change: number;
+  content_change?: number;
   pending: boolean;
   resolved: boolean;
   unsent: boolean;
@@ -26,7 +27,12 @@ export type Message = {
   body: string;
   at: number;
 };
-export type ThreadHistory = { id: string; cursor: number; messages: Message[] };
+export type ThreadHistory = {
+  id: string;
+  cursor: number;
+  content?: number;
+  messages: Message[];
+};
 export type ThreadCatalog = { items: Thread[]; cursor: number; viewer: string };
 type ThreadPage = { items: Thread[]; next: string | null; snapshot: number };
 export type ViewRequest = {
@@ -37,9 +43,10 @@ export type ViewRequest = {
   cached: Record<string, number>;
 };
 export type ViewRead =
-  { unchanged: true } | { catalog: ThreadCatalog; history?: ThreadHistory };
+  | { unchanged: true; cursor?: number }
+  | { catalog: ThreadCatalog; history?: ThreadHistory };
 type InboxOpen =
-  | { unchanged: true }
+  | { unchanged: true; cursor?: number }
   | {
       catalog: ThreadPage;
       viewer: { actor_id: string };
@@ -221,7 +228,7 @@ export class Workspace {
             : { within: request.defaultSelection }),
         },
         history: request.includeHistory
-          ? { order: "recent", known_versions: request.cached }
+          ? { order: "recent", known_content_versions: request.cached }
           : undefined,
       },
       signal,
@@ -239,6 +246,9 @@ export class Workspace {
           ? {
               id: thread.id,
               cursor: history.snapshot,
+              ...(thread.content_change === undefined
+                ? {}
+                : { content: thread.content_change }),
               messages: history.items.reverse(),
             }
           : undefined,
@@ -296,10 +306,15 @@ export class Workspace {
     if (!eligible.length) return 0;
     const session = await this.sessionID();
     let count = 0;
+    const failures: string[] = [];
     for (let offset = 0; offset < eligible.length; offset += 25) {
       try {
         const { items } = await this.write<{
-          items: { request_id: string | null; error?: string }[];
+          items: {
+            request_id: string | null;
+            dispatchable?: boolean;
+            error?: string;
+          }[];
         }>("requests.send_batch", {
           project_id: this.scope.project_id,
           thread_ids: eligible.slice(offset, offset + 25).map(({ id }) => id),
@@ -308,20 +323,25 @@ export class Workspace {
           published_only: true,
         });
         count += await this.dispatch(
-          items.flatMap(({ request_id }) => (request_id ? [request_id] : [])),
+          items.flatMap(({ request_id, dispatchable }) =>
+            request_id && dispatchable !== false ? [request_id] : [],
+          ),
           session,
           mode,
           submit,
           onSubmitted,
         );
-        const failures = items.flatMap(({ error }) => (error ? [error] : []));
-        if (failures.length) throw new Error(failures.join("; "));
+        failures.push(...items.flatMap(({ error }) => (error ? [error] : [])));
       } catch (error) {
         throw new Error(
-          `${count ? `${count} already submitted. ` : ""}${String(error)}`,
+          `${count ? `${count} already submitted. ` : ""}${[...failures, String(error)].join("; ")}`,
         );
       }
     }
+    if (failures.length)
+      throw new Error(
+        `${count ? `${count} already submitted. ` : ""}${failures.join("; ")}`,
+      );
     return count;
   }
 

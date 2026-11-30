@@ -18,6 +18,7 @@ type Thread = {
   draft_state: string;
 };
 type ThreadSummary = Omit<Thread, "draft_state"> & {
+  content_change: number;
   pending: number;
   unread: number;
   unsent: number;
@@ -887,7 +888,14 @@ const threadDelivery = `LEFT JOIN v2_requests work
     ORDER BY a.id IS NULL,w.actor_id<>request_viewer.actor,a.expires_at,w.created_seq LIMIT 1))
   LEFT JOIN v2_attempts attempt ON (attempt.workspace_id,attempt.request_id)=(work.workspace_id,work.id)
     AND attempt.status='active'`;
+const messageAndAnchorChanges =
+  "'thread.created','message.posted','message.revised','thread.attached'";
+const contentChanges = `${messageAndAnchorChanges},'comparison.created'`;
+const cardChanges = `${messageAndAnchorChanges},'thread.resolved','thread.reopened','thread.discarded','request.created'`;
 const threadProjection = `t.id,t.title,t.project_id,t.actor_id,t.resolved,t.last_change,
+  coalesce((SELECT c.seq FROM v2_changes c
+    WHERE (c.workspace_id,c.thread_id)=(t.workspace_id,t.id) AND c.kind IN (${contentChanges})
+    ORDER BY c.seq DESC LIMIT 1),0) AS content_change,
   t.draft_state='pending' AS pending,
   (exists(SELECT 1 FROM v2_unread_overrides u
     WHERE (u.workspace_id,u.thread_id,u.actor_id)=(t.workspace_id,t.id,viewer.actor))
@@ -986,6 +994,7 @@ export function threadList(
 type InboxHistory = {
   order: string;
   known_versions?: Record<string, number>;
+  known_content_versions?: Record<string, number>;
   include_members?: boolean;
   include_evidence?: boolean;
 };
@@ -993,6 +1002,7 @@ type InboxHistory = {
 type InboxOpen = {
   project_id: string;
   after?: number;
+  paths_after?: number;
   limit?: number;
   thread_id?: string;
   fallback?: {
@@ -1005,10 +1015,61 @@ type InboxOpen = {
   history?: InboxHistory;
 };
 
+function memberChanged(ctx: Scope, since: number) {
+  return (
+    ctx.sql
+      .exec(
+        `SELECT 1 FROM v2_changes WHERE workspace_id=? AND seq>? AND kind LIKE 'member.%' LIMIT 1`,
+        ctx.workspace,
+        since,
+      )
+      .toArray().length !== 0
+  );
+}
+
+function changedPaths(ctx: Scope, project: string, since: number) {
+  return ctx.sql
+    .exec<{ path: string }>(
+      `WITH changed_threads AS (
+      SELECT DISTINCT c.thread_id FROM v2_changes c
+      JOIN v2_threads t ON (t.workspace_id,t.id)=(c.workspace_id,c.thread_id)
+      WHERE c.workspace_id=? AND c.seq>? AND t.project_id=? AND c.kind IN (${cardChanges})
+    )
+    SELECT DISTINCT v.path FROM changed_threads c
+    JOIN v2_thread_anchors ta ON ta.workspace_id=? AND ta.thread_id=c.thread_id
+    JOIN v2_anchors a ON (a.workspace_id,a.id)=(ta.workspace_id,ta.anchor_id)
+    JOIN v2_artifact_versions v ON (v.workspace_id,v.id)=(a.workspace_id,a.version_id)
+    WHERE v.path IS NOT NULL ORDER BY v.path`,
+      ctx.workspace,
+      since,
+      project,
+      ctx.workspace,
+    )
+    .toArray()
+    .map(({ path }) => path);
+}
+
 export function inboxOpen(ctx: Scope, input: InboxOpen) {
-  if (input.after !== undefined && after(input) === head(ctx)) {
-    row(ctx, "projects", input.project_id);
-    return { unchanged: true };
+  row(ctx, "projects", input.project_id);
+  const current = head(ctx);
+  if (input.after !== undefined) {
+    const since = after(input);
+    if (since === current) return { unchanged: true };
+    if (
+      since < current &&
+      !memberChanged(ctx, since) &&
+      !ctx.sql
+        .exec(
+          `SELECT 1 FROM v2_changes c JOIN v2_threads t
+       ON (t.workspace_id,t.id)=(c.workspace_id,c.thread_id)
+       WHERE c.workspace_id=? AND c.seq>? AND t.project_id=? LIMIT 1`,
+          ctx.workspace,
+          since,
+          input.project_id,
+        )
+        .toArray().length
+    )
+      return { unchanged: true, cursor: current };
   }
 
   const catalog = threadList(ctx, {
@@ -1016,7 +1077,18 @@ export function inboxOpen(ctx: Scope, input: InboxOpen) {
     limit: input.limit ?? 100,
   });
   const viewer = { actor_id: ctx.actor, role: ctx.role };
-  if (!input.history) return { catalog, viewer };
+  const since =
+    input.paths_after === undefined
+      ? undefined
+      : integer(input.paths_after, 0, current, "paths_after");
+  const result = {
+    catalog,
+    viewer,
+    ...(since === undefined || memberChanged(ctx, since)
+      ? {}
+      : { changed_paths: changedPaths(ctx, input.project_id, since) }),
+  };
+  if (!input.history) return result;
 
   let selected = catalog.items.find(({ id }) => id === input.thread_id);
   // With more pages the frontend can pick from the full catalog after paging.
@@ -1041,11 +1113,13 @@ export function inboxOpen(ctx: Scope, input: InboxOpen) {
 
   if (
     !selected ||
+    input.history.known_content_versions?.[selected.id] ===
+      selected.content_change ||
     input.history.known_versions?.[selected.id] === selected.last_change
   )
-    return { catalog, viewer };
+    return result;
   return {
-    catalog,
+    ...result,
     thread: selected,
     ...inboxConversation(ctx, {
       project_id: input.project_id,
@@ -1946,8 +2020,8 @@ export function sendThread(ctx: Scope, input: SendInput) {
 function saveLatest(
   ctx: Scope,
   input: SendInput,
+  thread = visibleThread(ctx, input.thread_id),
 ): { id: string | null; skipped: boolean; error?: string } {
-  const thread = visibleThread(ctx, input.thread_id);
   const message = ctx.sql
     .exec<{ id: string }>(
       `SELECT m.id FROM v2_messages m WHERE (m.workspace_id,m.thread_id,m.actor_id)=(?,?,?)
@@ -1984,9 +2058,11 @@ function saveLatest(
     };
   const evidence = ctx.sql
     .exec<{ anchor_id: string }>(
-      `SELECT anchor_id FROM v2_thread_anchors WHERE (workspace_id,thread_id)=(?,?)
-     UNION SELECT before_id FROM v2_comparisons WHERE (workspace_id,thread_id)=(?,?)
-     UNION SELECT after_id FROM v2_comparisons WHERE (workspace_id,thread_id)=(?,?)`,
+      `SELECT anchor_id FROM (
+       SELECT anchor_id,seq FROM v2_thread_anchors WHERE (workspace_id,thread_id)=(?,?)
+       UNION ALL SELECT before_id,seq FROM v2_comparisons WHERE (workspace_id,thread_id)=(?,?)
+       UNION ALL SELECT after_id,seq FROM v2_comparisons WHERE (workspace_id,thread_id)=(?,?)
+     ) GROUP BY anchor_id ORDER BY MAX(seq) DESC, anchor_id LIMIT 16`,
       ctx.workspace,
       input.thread_id,
       ctx.workspace,
@@ -1995,12 +2071,6 @@ function saveLatest(
       input.thread_id,
     )
     .toArray();
-  if (evidence.length > 16)
-    return {
-      id: null,
-      skipped: true,
-      error: "expected at most 16 distinct anchors",
-    };
   const { id } = requestCreate(ctx, {
     ...input,
     instructions: latest.body,
@@ -2033,25 +2103,37 @@ export function sendBatch(
     !input.thread_ids || !input.after_id,
     "use thread_ids or after_id, not both",
   );
-  const page = input.thread_ids
+  const candidates = input.thread_ids
     ? undefined
-    : threadList(ctx, {
-        project_id: input.project_id,
-        after_id: input.after_id,
-        limit: 25,
-      });
-  const ids = page
-    ? page.items.map(({ id }) => id)
-    : batchIDs(input.thread_ids!);
-  const items = ids.map((thread_id) => {
-    const thread = ctx.sql
-      .exec<Thread>(
-        "SELECT * FROM v2_threads WHERE (workspace_id,id,project_id)=(?,?,?)",
-        ctx.workspace,
-        thread_id,
-        input.project_id,
-      )
-      .toArray()[0];
+    : ctx.sql
+        .exec<Thread>(
+          `SELECT t.* FROM v2_threads t WHERE (t.workspace_id,t.project_id)=(?,?) AND t.id>?
+     AND t.resolved=0 AND t.draft_state<>'discarded'
+     AND (t.draft_state<>'pending' OR (t.actor_id=? AND NOT ?))
+     AND EXISTS(SELECT 1 FROM v2_messages m WHERE (m.workspace_id,m.thread_id,m.actor_id)=(t.workspace_id,t.id,?)
+       AND NOT EXISTS(SELECT 1 FROM v2_requests w WHERE (w.workspace_id,w.result_message_id)=(m.workspace_id,m.id)))
+     ORDER BY t.id LIMIT 26`,
+          ctx.workspace,
+          input.project_id,
+          input.after_id ?? "",
+          ctx.actor,
+          input.published_only ? 1 : 0,
+          ctx.actor,
+        )
+        .toArray();
+  const rows = candidates?.slice(0, 25);
+  const ids = rows ? rows.map(({ id }) => id) : batchIDs(input.thread_ids!);
+  const items = ids.map((thread_id, index) => {
+    const thread =
+      rows?.[index] ??
+      ctx.sql
+        .exec<Thread>(
+          "SELECT * FROM v2_threads WHERE (workspace_id,id,project_id)=(?,?,?)",
+          ctx.workspace,
+          thread_id,
+          input.project_id,
+        )
+        .toArray()[0];
     const skipped = { thread_id, request_id: null, status: "skipped" };
     if (
       !thread ||
@@ -2060,7 +2142,7 @@ export function sendBatch(
       (input.published_only && thread.draft_state === "pending")
     )
       return skipped;
-    const saved = saveLatest(ctx, { ...input, thread_id });
+    const saved = saveLatest(ctx, { ...input, thread_id }, thread);
     if (saved.error)
       return { ...skipped, status: "failed", error: saved.error };
     if (!saved.id) return skipped;
@@ -2073,13 +2155,26 @@ export function sendBatch(
       request.recipient_actor_id !== asNull(input.recipient_actor_id)
     )
       return skipped;
+    const active =
+      ctx.sql
+        .exec(
+          `SELECT 1 FROM v2_attempts WHERE (workspace_id,request_id)=(?,?) AND status='active'`,
+          ctx.workspace,
+          request.id,
+        )
+        .toArray().length !== 0;
     return {
       thread_id,
       request_id: saved.id,
       status: saved.skipped ? "existing" : "saved",
+      dispatchable: !active,
     };
   });
-  return { items, next: page?.next ?? null, cursor: head(ctx) };
+  return {
+    items,
+    next: candidates?.length === 26 ? candidates[24]!.id : null,
+    cursor: head(ctx),
+  };
 }
 
 export function claimBatch(

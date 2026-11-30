@@ -2,8 +2,14 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-export PATH="$ROOT/bin/test-executor:$ROOT/bin:$PATH"
+fixture="$ROOT/tests/fixtures/executor"
+export PATH="$ROOT/tests/fixtures:$ROOT/bin:$PATH"
+if [[ ! -f "$fixture" || ! -x "$fixture" || $(command -v executor) != "$fixture" ]]; then
+  printf 'Missing isolated Executor fixture: %s\n' "$fixture" >&2
+  exit 1
+fi
 export COMMENTRY_TEST_EXECUTOR=1
+unset COMMENTRY_V2_FIXTURE_DB
 CACHE_ROOT="$ROOT/tmp/ui-cache"
 NVIM_CACHE="$CACHE_ROOT/nvim"
 OUT_DIR="$ROOT/tmp/ui-capture-rpc"
@@ -447,7 +453,7 @@ if [[ $COLUMNS_OVERRIDE -eq 0 || $LINES_OVERRIDE -eq 0 ]]; then
   fi
 fi
 
-mise run --cd "$ROOT" build_go ::: build_test_executor
+mise run --cd "$ROOT" build_go
 
 if [[ $ALL_PRESETS -eq 1 ]]; then
   mkdir -p "$OUT_DIR"

@@ -104,8 +104,9 @@ your normal Neovim configuration to use your theme and configured integrations.
 
 Press `gy` in any inbox panel to copy a reference to the selected thread to
 the system clipboard. Paste it into another agent session to ask it to read
-the thread. The reference contains the project path and thread ID, not the
-conversation contents. It does not send or mark the thread read.
+the thread. A bound inbox copies the workspace, project and thread IDs.
+The original inbox copies the project path and thread ID. Neither includes
+conversation contents, sends work, or marks the thread read.
 
 Press `/` in the list or `g/` in any inbox panel to find a conversation by
 search. Search previews never mark threads read. `Tab` and `Shift-Tab` cycle
@@ -118,6 +119,11 @@ activity. Key hints live in panel statuslines and `?` rather than crowded titles
 Popups use NUI for consistent borders, padding and resize handling.
 
 ### From copied text to code
+
+For bound projects, use the workspace (v2) tools: publish with
+`v2.threads.publish`, attach saved anchors with `v2.threads.attach`, and
+record comparisons with `v2.comparisons.create`. Use a durable `key` for
+workspace writes. The examples below apply to the original inbox (v1).
 
 Capture questions, answers or notes from your agent conversation as inbox
 items. Agents can answer the same thread and use Executor's `attach` tool to
@@ -251,7 +257,11 @@ The import preserves IDs, history and captures and aborts on conflicts.
 Running clients report errors when Executor is unavailable.
 
 In codemode, discover tools in the installed app namespace, normally
-`commentry`. Use `publish`, `publications.read`, `list`, `read`, `create`, `reply`, `finish`, `attach`, `comparison`,
+`commentry`. The following recipes are for the original inbox (v1). For
+`COMMENTRY_BATCH_V2` and workspace references, load the Commentry skill
+and see the [workspace API](integrations/executor/README.md#conversation-api-v2).
+
+Use `publish`, `publications.read`, `list`, `read`, `create`, `reply`, `finish`, `attach`, `comparison`,
 `revise`, `archiveComparison`, `readState`, `resolve`, `changes`, and `revision`.
 A delivered request supplies
 its thread and claim IDs. `finish` saves the answer and completes those claims
@@ -271,6 +281,10 @@ Project identities are canonical checkout paths supplied by the local client;
 matching other machines' checkout paths is not automatic.
 
 ### Delivery receipts and recovery
+
+In a bound inbox, an agent fetches and acknowledges the active attempt before
+acting, and uses `v2.requests.finish` with that attempt and a durable `key`.
+The receipts and CLI examples below describe v1.
 
 Submission to the harness is not proof the agent read a request. Claimed work
 shows **Submitted / Not acknowledged** until the agent calls Executor's
@@ -392,7 +406,7 @@ directly. Use `/threads close` in Main to hide the card stack.
 
 - `n` starts a thread (title on the first line, comment below); `r` replies.
   `Shift+Enter` adds a line, `Enter` saves to Executor, and `Esc` keeps a
-  private draft in this Pi session. Draft text is not submitted or sent by
+  private draft for this workspace binding in this Pi session. Draft text is not submitted or sent by
   **Send All Ready**. Edit a draft saved from Neovim in Neovim before
   replying to it in Pi.
 - `s` sends the current ready thread, `S` sends all ready threads in the
@@ -402,9 +416,10 @@ directly. Use `/threads close` in Main to hide the card stack.
   `d` delivers saved, unclaimed work already routed to this session.
 - `p` switches between the whole v2 project and threads opened for work from
   this Pi session (saved or submitted here). A session with no tracked threads
-  starts in the project view. `m` marks the displayed revision read and `x`
-  resolves or reopens a thread independently of delivery. Pi shows the 25
-  most recent messages; open the Neovim inbox for older history.
+  starts in the project view. `m` explicitly marks the whole thread read,
+  including saved evidence at the shown thread version. `x` resolves or reopens
+  a thread independently of delivery. Pi shows the 25 most recent messages;
+  use Neovim for older history and saved evidence.
 
 Pi delivery now requires the native extension by default. For an intentional
 terminal-only fallback, set `COMMENTRY_PI_TRANSPORT=rex` in the environment of
@@ -610,8 +625,9 @@ available through `i`. Surrounding code expands from four to sixteen lines
 with `e`. Highlight groups use the `CommentryInbox` prefix and inherit the
 active colorscheme.
 
-File captures preserve the entire buffer, including unsaved changes, the exact
-selected range, and available Git HEAD, branch, and original blob identity.
+In the original inbox (v1), file captures preserve the entire buffer, including
+unsaved changes. Bound workspace captures save the selected range and nearby
+displayed text. Both keep available Git provenance.
 The source pane compares the surrounding region with the current buffer or
 file. Changes above the selected region are accounted for. When the selected
 code changes, the thread remains in the list with an `Outdated` label and an
@@ -655,10 +671,11 @@ Use the saved request ID from the first call in the local dispatch. New clients
 can use the [conversation API v2](integrations/executor/README.md#conversation-api-v2)
 for shared state.
 
-Install the local runtime CLI with `mise run install-commentry`. The checked
-build compares the executable on PATH with the current build. `commentry context`
-resolves the canonical local project and runtime data directory. `--directory`
-and `COMMENTRY_INBOX_DIR` select local runtime data such as the Pi receiver context.
+To install the local runtime CLI from source, set up the development tools
+below, then run `mise run install-commentry`. The checked build compares the
+executable on PATH with the current build. `commentry context` resolves the
+canonical local project and runtime data directory. `--directory` and
+`COMMENTRY_INBOX_DIR` select local runtime data such as the Pi receiver context.
 
 ## Install
 
@@ -827,11 +844,12 @@ project discovery, Rex integration and native agent delivery.
 Go tooling is adapted from `~/personal/evaler`,
 including Go 1.26.5, golangci-lint v2, its lint and formatter rules, hk 1.55,
 and the Cobra/Viper skill in `.agents/skills/cobra-viper`.
-The offline test fixture uses the legacy store and its pure Go `modernc.org/sqlite` driver.
 The Executor app pins its `apps` framework version and uses synchronous SQL
-transactions. Viper is not needed yet.
-Lua tests build the client and an isolated Executor CLI fixture. `mise run build_go` compiles it without
-running checks.
+transactions. Viper is not needed yet. The Lua, Go and Pi runtime tests call
+the real app through an offline Executor CLI fixture with isolated SQLite.
+Set up the pinned tools before running the tests, including the ones run by
+`mise run build` and `mise run install-commentry`. Use `mise run build_go` to
+compile the CLI without checks.
 
 Use `mise run format_go`, `mise run lint_go`, and `mise run test_go` for Go-only
 work. `mise run lint:fix` applies Go lint fixes through hk. Install the optional

@@ -82,17 +82,6 @@ function M.get_thread(candidate)
   return M.get(candidate.id)
 end
 
-function M.locations(project)
-  local scope, err = V2.lookup(project)
-  if err then
-    return nil, err
-  end
-  if scope then
-    return V2.locations(scope, project)
-  end
-  return M.list(project)
-end
-
 function M.create(input, opts)
   input = input or {}
   local project = Source.project(input.project ~= "" and input.project or nil)

@@ -23,12 +23,17 @@ type claimBatchReceipt struct {
 // Executor still owns the paused call and grants at most one resume result.
 type claimContinuation struct {
 	Workspace, ProjectID, Identity, Checkout, SessionID, Mode string
+	PiSession                                                 string
 	Agent                                                     inbox.Agent
 	RequestIDs                                                []string
 }
 
 func (h *workspaceHost) claimContinuation(mode string, ids []string) claimContinuation {
-	return claimContinuation{h.api.Workspace, h.api.ProjectID, h.api.Identity, h.project, h.sessionID, mode, h.selected, ids}
+	return claimContinuation{
+		Workspace: h.api.Workspace, ProjectID: h.api.ProjectID, Identity: h.api.Identity,
+		Checkout: h.project, Mode: mode, Agent: h.selected,
+		SessionID: h.sessionID, PiSession: h.piSession, RequestIDs: ids,
+	}
 }
 
 func (h *workspaceHost) continuationPath(id string) (string, error) {
@@ -132,8 +137,23 @@ func (h *workspaceHost) readContinuation(ctx context.Context) (claimContinuation
 	if state.Workspace != h.api.Workspace || state.ProjectID != h.api.ProjectID || state.Identity != h.api.Identity || state.Checkout != h.project || state.Agent != h.selected {
 		return state, "", errors.New("saved claim target or workspace changed; inspect delivery before recovering")
 	}
-	_, err = sessionState(ctx, h.selected)
-	return state, path, err
+	if _, err = sessionState(ctx, h.selected); err != nil {
+		return state, "", err
+	}
+	if nativePi(h.selected) != (state.PiSession != "") {
+		return state, "", errors.New("saved claim has no matching Pi transport and conversation; inspect delivery before recovering")
+	}
+	if state.PiSession != "" {
+		active, err := h.probePi(ctx)
+		if err != nil {
+			return state, "", err
+		}
+		if active != state.PiSession {
+			return state, "", errors.New("the Pi conversation changed; inspect delivery before recovering")
+		}
+		h.piSession = state.PiSession
+	}
+	return state, path, nil
 }
 
 func (s claimContinuation) validateReceipt(claims claimBatchReceipt) error {

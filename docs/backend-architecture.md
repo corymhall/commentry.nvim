@@ -67,8 +67,14 @@ Both Pi and Neovim use `v2.inbox.open` from the
 [conversation API v2](../integrations/executor/README.md#conversation-api-v2).
 Executor assembles the first catalog page, viewer, and optional selected
 history in one read. Clients own the selection, cache, and refresh timing.
-A bound Neovim inbox includes evidence and author names when needed,
-continues large responses by cursor, and acknowledges only displayed history.
+Irrelevant workspace activity can advance a client's cursor without refetching
+its catalog. A separate content revision lets clients reuse messages and
+evidence across read and delivery updates.
+Neovim applies the catalog independently of selected history. A new selection
+stops paging obsolete history. It acknowledges only displayed history and
+evidence. Normal files and Diffview share one card cache. Incremental reads
+refresh affected visible paths; other affected paths load when entered. Text
+changes reposition cached cards without querying Executor.
 Neovim encodes code selections as anchors into immutable excerpts. It can record a verified
 Git blob and commit for wider context, and saves intersecting Diffview hunks
 as a second evidence anchor. Clients resolve Git pointers locally; Executor
@@ -79,13 +85,20 @@ Pi and the Go host use `v2.requests.send_batch` and `v2.requests.claim_batch`
 for Send All. Each mutation commits a bounded chunk with one retry receipt.
 The app owns routing and leases; the host verifies and submits to the local
 runtime. Ordinary batches never replace an active attempt, even after expiry.
+Staging pages candidates and reports whether existing requests are already
+claimed. Pi continues after known item rejections and stops on uncertain calls
+or native submission.
 The Go host reuses the shared MCP client for automatic sign-in; when prompts
 may be needed or the mode is unknown it uses the official CLI so its normal
 approval/resume path remains available. This choice happens before the first
 app request, never as an automatic retry. If a claim pauses, the host saves a
 local continuation. Run the printed `agent inbox-v2 --action resume-claim`
 command on the same host. It includes the original checkout, data directory,
-and workspace binding; the selected runtime must still match. Complete
+and workspace binding; the selected runtime must still match. For native Pi,
+the host probes the logical conversation before it claims and pins that ID
+through approval and submission. If the process changes conversations, stop
+and inspect the saved work before an explicit handoff. Old native
+continuations without a logical session ID cannot be resumed safely. Complete
 browser approval first, or explicitly supply
 `--approve` for a non-browser approval. Do not run `executor resume` separately
 for a paused claim: it cannot submit the resulting receipt to the local agent.
@@ -109,7 +122,9 @@ The session view is a local filter over the shared project inbox, based on
 thread references saved in the Pi session. Pi saves and claims v2 requests addressed
 explicitly to the current session, then hands one batch of notices to Pi's
 native input queue. It does not change the project's selected Rex agent.
-The Pi UI keeps drafts and layout local; only explicit saves write messages.
+The Pi UI keeps drafts local to the workspace binding and layout local to the
+Pi session. Only explicit saves write messages. The explicit mark-read key
+acknowledges the whole thread version, including evidence Pi does not render.
 An ambiguous native submission retains its claim; the UI does not paste or
 replay the notification.
 

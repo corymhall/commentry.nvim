@@ -52,9 +52,12 @@ function M.call(scope, route, input, done)
   return Executor.call("v2." .. route, input, nil, done)
 end
 
-local function collect(scope, route, input, first_page, done)
+local function collect(scope, route, input, first_page, done, current)
   local items = {}
   local function append(page, err)
+    if current and not current() then
+      return
+    end
     if not page then
       done(nil, err)
       return
@@ -73,13 +76,16 @@ local function collect(scope, route, input, first_page, done)
   append(first_page)
 end
 
-local function collect_evidence(scope, thread, first, done)
+local function collect_evidence(scope, thread, first, done, current)
   if not first or not first.has_more then
     done(first)
     return
   end
   local detail, seen = { anchors = {}, comparisons = {}, evidence = {} }, {}
   local function append(page, err)
+    if not current() then
+      return
+    end
     if not page then
       done(nil, err)
       return
@@ -102,94 +108,30 @@ local function collect_evidence(scope, thread, first, done)
   append(first)
 end
 
-function M.fetch(scope, request, members, done)
+function M.catalog(scope, request, members, done)
   local input = {
     project_id = scope.project_id,
-    history = { order = "oldest", include_evidence = true, include_members = next(members) == nil },
+    after = request.after,
+    paths_after = request.paths_after,
+    thread_id = request.requested,
+    history = {
+      order = "oldest",
+      include_evidence = true,
+      include_members = next(members) == nil,
+      known_content_versions = request.cached,
+    },
   }
-  local route = "inbox.open"
-  if request.thread then
-    route = "inbox.conversation"
-    input.thread_id, input.snapshot = request.thread.id, request.thread.last_change
-  else
-    input.after, input.thread_id = request.after, request.requested
-    input.history.known_versions = request.cached
-    if request.default_open then
-      input.fallback = {
-        order = "catalog",
-        open_only = true,
-        preferred_id = request.selected,
-        pinned_id = request.pinned,
-      }
-    end
+  if request.default_open then
+    input.fallback = {
+      order = "catalog",
+      open_only = true,
+      preferred_id = request.selected,
+      pinned_id = request.pinned,
+    }
   end
-  M.call(scope, route, input, function(result, err)
+  M.call(scope, "inbox.open", input, function(result, err)
     if not result or result.unchanged then
       done(result, err)
-      return
-    end
-    result.thread = result.thread or request.thread
-    local function history()
-      if not result.history then
-        done(result)
-        return
-      end
-      local thread = result.thread
-      collect(
-        scope,
-        "messages.list",
-        {
-          thread_id = thread.id,
-          snapshot = thread.last_change,
-          limit = 25,
-        },
-        result.history,
-        function(messages, message_error)
-          if not messages then
-            done(nil, message_error)
-            return
-          end
-          result.messages = messages
-          local function finish(actors)
-            result.members = actors
-            collect_evidence(scope, thread, result.detail, function(detail, evidence_error)
-              if evidence_error then
-                done(nil, evidence_error)
-                return
-              end
-              result.detail = detail
-              done(result)
-            end)
-          end
-          local function load_members(page, member_error)
-            if not page then
-              done(nil, member_error)
-              return
-            end
-            collect(scope, "members.list", { limit = 100 }, page, function(actors, actor_error)
-              if not actors then
-                done(nil, actor_error)
-                return
-              end
-              finish(actors)
-            end)
-          end
-          if result.members then
-            load_members(result.members)
-            return
-          end
-          for _, item in ipairs(messages) do
-            if not members[item.actor_id] then
-              M.call(scope, "members.list", { limit = 100 }, load_members)
-              return
-            end
-          end
-          finish()
-        end
-      )
-    end
-    if not result.catalog then
-      history()
       return
     end
     collect(
@@ -197,17 +139,91 @@ function M.fetch(scope, request, members, done)
       "threads.list",
       { project_id = scope.project_id, limit = 100 },
       result.catalog,
-      function(threads, list_error)
+      function(threads, failure)
         if not threads then
-          done(nil, list_error)
+          done(nil, failure)
           return
         end
-        result.threads = threads
-        result.cursor = result.catalog.snapshot
-        history()
+        result.threads, result.cursor = threads, result.catalog.snapshot
+        done(result)
       end
     )
   end)
+end
+
+function M.details(scope, thread, members, prefetched, current, done)
+  local function hydrate(result, err)
+    if not current() then
+      return
+    end
+    if not result then
+      done(nil, err)
+      return
+    end
+    result.thread = thread
+    collect(
+      scope,
+      "messages.list",
+      { thread_id = thread.id, snapshot = result.history.snapshot, limit = 25 },
+      result.history,
+      function(messages, message_error)
+        if not messages then
+          done(nil, message_error)
+          return
+        end
+        result.messages = messages
+        local function finish(actors)
+          result.members = actors
+          collect_evidence(scope, thread, result.detail, function(detail, evidence_error)
+            if evidence_error then
+              done(nil, evidence_error)
+              return
+            end
+            result.detail = detail
+            done(result)
+          end, current)
+        end
+        local function load_members(page, member_error)
+          if not current() then
+            return
+          end
+          if not page then
+            done(nil, member_error)
+            return
+          end
+          collect(scope, "members.list", { limit = 100 }, page, function(actors, failure)
+            if not actors then
+              done(nil, failure)
+              return
+            end
+            finish(actors)
+          end, current)
+        end
+        if result.members then
+          load_members(result.members)
+          return
+        end
+        for _, item in ipairs(messages) do
+          if not members[item.actor_id] then
+            M.call(scope, "members.list", { limit = 100 }, load_members)
+            return
+          end
+        end
+        finish()
+      end,
+      current
+    )
+  end
+  if prefetched then
+    hydrate(prefetched)
+  else
+    M.call(scope, "inbox.conversation", {
+      project_id = scope.project_id,
+      thread_id = thread.id,
+      snapshot = thread.last_change,
+      history = { order = "oldest", include_evidence = true, include_members = next(members) == nil },
+    }, hydrate)
+  end
 end
 
 local function one_line(value)
@@ -223,6 +239,7 @@ function M.summary(thread, checkout, scope)
     resolved = thread.resolved,
     unread = thread.unread,
     incoming = thread.last_change,
+    content = thread.content_change or thread.last_change,
     pending = thread.pending,
     unsent = thread.unsent,
     delivery = type(thread.delivery) == "string" and thread.delivery or nil,
@@ -342,31 +359,17 @@ local function location_rows(scope, checkout, items)
   return rows
 end
 
-function M.locations(scope, checkout, done)
-  local input = { project_id = scope.project_id, limit = 8 }
-  if done then
-    M.call(scope, "threads.locations", input, function(page, err)
-      if not page then
-        done(nil, err)
-        return
-      end
-      collect(scope, "threads.locations", input, page, function(items, failure)
-        done(items and location_rows(scope, checkout, items), failure)
-      end)
-    end)
-    return
-  end
-
-  local items = {}
-  repeat
-    local page, err = M.call(scope, "threads.locations", input)
+function M.locations(scope, checkout, path, done)
+  local input = { project_id = scope.project_id, limit = 8, path = path }
+  M.call(scope, "threads.locations", input, function(page, err)
     if not page then
-      return nil, err
+      done(nil, err)
+      return
     end
-    vim.list_extend(items, page.items)
-    input.after = page.has_more and page.cursor or nil
-  until not input.after
-  return location_rows(scope, checkout, items)
+    collect(scope, "threads.locations", input, page, function(items, failure)
+      done(items and location_rows(scope, checkout, items), failure)
+    end)
+  end)
 end
 
 function M.lookup(checkout)
@@ -411,21 +414,21 @@ function M.choose_project(bind, report_error)
     if #projects == 0 then
       return report_error("This Commentry workspace has no projects")
     end
-    local function select(item)
+    local function choose(item)
       if item then
         scope.project_id = item.id
         bind(scope)
       end
     end
     if #projects == 1 then
-      select(projects[1])
+      choose(projects[1])
     else
       vim.ui.select(projects, {
         prompt = "Commentry project",
         format_item = function(item)
           return item.name
         end,
-      }, select)
+      }, choose)
     end
   end
   local workspaces, after = list.items, list.next

@@ -18,12 +18,13 @@ func TestCallResponse(t *testing.T) {
 		{"approval", `{"status":"approval-required","requestId":"approval-1"}`, "approval-1"},
 		{"input", `{"status":"input-required","requestId":"input-1"}`, "input-1"},
 		{"execution failure", `{"status":"completed","execution":{"ok":false,"error":{"message":"execution failed"}}}`, "execution failed"},
+		{"conflicting error", `{"status":"completed","execution":{"ok":true,"value":{"path":"tools.commentry.revision","ok":true,"value":7,"error":"inconsistent result"}}}`, "inconsistent result"},
 		{"operation failure", `{"status":"completed","execution":{"ok":true,"value":{"path":"tools.commentry.revision","ok":false,"error":{"message":"operation failed"}}}}`, "operation failed"},
 		{"mismatched path", `{"status":"completed","execution":{"ok":true,"value":{"path":"tools.other.revision","ok":true,"value":7}}}`, "no successful result"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			var response callResponse
+			var response executorReply
 			if err := json.Unmarshal([]byte(tc.response), &response); err != nil {
 				t.Fatal(err)
 			}

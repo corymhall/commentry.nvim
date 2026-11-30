@@ -3,10 +3,13 @@ import assert from "node:assert/strict";
 import {
   appendFileSync,
   existsSync,
+  mkdirSync,
   readFileSync,
   readdirSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout } from "node:timers/promises";
 import { createAppHandler, hostContext } from "apps/host";
@@ -14,11 +17,19 @@ import app from "../integrations/executor/index.ts";
 import { database } from "./executor_sql.ts";
 
 assert.equal(process.env.COMMENTRY_TEST_EXECUTOR, "1");
-const [command, arg] = process.argv.slice(2);
-const path = process.env.COMMENTRY_V2_FIXTURE_DB;
-assert.ok(path, "v2 fixture requires its own SQLite filename");
+const [command, arg, ...flags] = process.argv.slice(2);
+const directory = process.env.COMMENTRY_INBOX_DIR;
+const path =
+  process.env.COMMENTRY_V2_FIXTURE_DB ||
+  (directory && join(directory, "executor.sqlite3"));
+assert.ok(path, "Executor fixture requires an isolated inbox or database path");
+const approvalMode = process.env.COMMENTRY_V2_FIXTURE_BROWSER;
+const cliTrace = process.env.COMMENTRY_V2_FIXTURE_CLI_TRACE;
+if (cliTrace && (command === "call" || command === "resume"))
+  appendFileSync(cliTrace, JSON.stringify({ command, arg, flags }) + "\n");
 
 async function executor() {
+  mkdirSync(dirname(path), { recursive: true });
   const db = database(path, false);
   const dir = new URL("../integrations/executor/migrations/", import.meta.url);
   const files = readdirSync(dir)
@@ -62,33 +73,26 @@ async function executor() {
     }
     return invoke({ operation: "call", tool, input });
   };
-  function executeCode(source: string) {
-    assert.ok(
-      source.length <= 65536,
-      "Executor program source exceeds its size limit",
-    );
-    function namespace(route: string): unknown {
-      return new Proxy((input: unknown) => call(route, input), {
-        get: (_target, property) => namespace(`${route}.${String(property)}`),
-      });
-    }
-    const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
-    return new AsyncFunction("tools", source)({
-      commentry: { v2: namespace("v2") },
-    });
-  }
   try {
     db.sql.exec("PRAGMA busy_timeout=4000");
     db.sql.exec("PRAGMA foreign_keys=ON");
-    const declaration = await invoke({ operation: "requirements" });
-    user.commentryIdentity.push({
-      provider: declaration.accounts.user.commentryIdentity.definition,
-      id: "acc_00000000000000000000000000000001",
-      method: "executor",
-      fields: {},
-    });
-    if (command === "setup") {
+    if (
+      command === "setup" ||
+      !db.sql
+        .exec("SELECT name FROM sqlite_master WHERE name='v2_workspaces'")
+        .toArray().length
+    )
       await invoke({ operation: "migrate" });
+    if (command !== "call" || arg?.startsWith("tools.commentry.v2.")) {
+      const declaration = await invoke({ operation: "requirements" });
+      user.commentryIdentity.push({
+        provider: declaration.accounts.user.commentryIdentity.definition,
+        id: "acc_00000000000000000000000000000001",
+        method: "executor",
+        fields: {},
+      });
+    }
+    if (command === "setup") {
       const { workspace } = await call("v2.workspaces.create", {
         name: "Fixture workspace",
         actor_name: "Fixture owner",
@@ -102,7 +106,7 @@ async function executor() {
       return { workspace, project_id };
     }
     async function toolCall(path: string, input: unknown) {
-      assert.ok(path.startsWith("tools.commentry.v2."));
+      assert.ok(path.startsWith("tools.commentry."));
       try {
         const value = await call(path.slice("tools.commentry.".length), input);
         return { path, ok: true, value };
@@ -117,6 +121,8 @@ async function executor() {
         input: process.stdin,
         crlfDelay: Infinity,
       });
+      const approval = process.env.COMMENTRY_V2_FIXTURE_MCP_APPROVAL;
+      let paused: { path: string; input: unknown } | undefined;
       let ready = false;
       for await (const line of lines) {
         const { id, method, params } = JSON.parse(line);
@@ -135,12 +141,52 @@ async function executor() {
           let execution;
           try {
             let value;
-            if (params.name === "execute")
-              value = await executeCode(params.arguments.code);
-            else {
+            if (params.name === "resume") {
+              assert.ok(approval && paused);
+              assert.equal(params.arguments.requestId, "fixture-mcp-approval");
+              assert.deepEqual(params.arguments.response, { action: "accept" });
+              writeFileSync(approval + ".accepted", "");
+              value = await toolCall(paused.path, paused.input);
+              paused = undefined;
+            } else {
               assert.equal(params.name, "call");
               const { path, input } = params.arguments.calls;
+              if (
+                approval &&
+                existsSync(approval) &&
+                path === "tools.commentry.v2.inbox.open"
+              ) {
+                assert.equal(paused, undefined);
+                unlinkSync(approval);
+                paused = { path, input };
+                console.log(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id,
+                    result: {
+                      content: [],
+                      structuredContent: {
+                        status: "approval-required",
+                        requestId: "fixture-mcp-approval",
+                        elicitation: { message: "Approve fixture read?" },
+                      },
+                    },
+                  }),
+                );
+                continue;
+              }
               value = await toolCall(path, input);
+              const lost = process.env.COMMENTRY_V2_FIXTURE_LOSE_CLAIM_REPLY;
+              if (
+                lost &&
+                !existsSync(lost) &&
+                path === "tools.commentry.v2.requests.claim_batch" &&
+                value.ok
+              ) {
+                // The real handler already committed. Close before returning its receipt.
+                writeFileSync(lost, JSON.stringify(value.value));
+                process.exit(0);
+              }
             }
             execution = { ok: true, value };
           } catch (error) {
@@ -157,6 +203,10 @@ async function executor() {
     }
     if (command === "resume") {
       assert.equal(arg, "fixture-approval");
+      assert.deepEqual(
+        flags,
+        approvalMode === "form" ? ["--action", "accept"] : [],
+      );
       const pending = JSON.parse(readFileSync(path + ".paused", "utf8"));
       assert.ok(pending);
       writeFileSync(path + ".paused", "null");
@@ -174,21 +224,27 @@ async function executor() {
       }
       return receipt;
     }
-    const source = readFileSync(0, "utf8");
-    if (command === "call") {
-      assert.ok(arg);
-      return await toolCall(arg, JSON.parse(source));
-    }
-    assert.equal(command, "execute");
-    return await executeCode(source);
+    assert.equal(command, "call");
+    assert.equal(process.argv[4], "--input-file");
+    assert.equal(process.argv[5], "-");
+    assert.ok(arg);
+    return await toolCall(arg, JSON.parse(readFileSync(0, "utf8")));
   } finally {
     db.close();
   }
 }
 
 const claimPath = "tools.commentry.v2.requests.claim_batch";
-if (
-  process.env.COMMENTRY_V2_FIXTURE_BROWSER === "1" &&
+if (command === "whoami") {
+  const mode =
+    approvalMode === "1"
+      ? "browser"
+      : approvalMode === "form"
+        ? "prompt"
+        : "automatic";
+  console.log(JSON.stringify({ mode }));
+} else if (
+  (approvalMode === "1" || approvalMode === "form") &&
   command === "call" &&
   arg === claimPath
 ) {
@@ -197,7 +253,9 @@ if (
     JSON.stringify({
       status: "approval-required",
       requestId: "fixture-approval",
-      approvalUrl: "https://executor.invalid/review",
+      ...(approvalMode === "1"
+        ? { approvalUrl: "https://executor.invalid/review" }
+        : {}),
     }),
   );
 } else if (command === "rex") {
@@ -218,7 +276,7 @@ if (
     if (action === "agent_get") console.log(JSON.stringify(agent));
     else {
       assert.equal(action, "agent_queue");
-      writeFileSync(path + ".delivery", text, "utf8");
+      appendFileSync(path + ".delivery", text + "\n", "utf8");
       console.log(JSON.stringify({ target, mode: "queue", submitted: true }));
     }
   }

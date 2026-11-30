@@ -53,7 +53,7 @@ func (c *Client) run(ctx context.Context, path string, input []byte, result any,
 	if ctx.Err() != nil {
 		return fmt.Errorf("inspect the inbox before retrying an interrupted Executor write: %w", ctx.Err())
 	}
-	var response callResponse
+	var response executorReply
 	if err := json.Unmarshal(raw, &response); err != nil {
 		if message := strings.TrimSpace(stderr.String()); message != "" {
 			return fmt.Errorf("call to Executor %s: %s", path, message)
@@ -81,41 +81,19 @@ func (e *PauseError) Error() string {
 	return fmt.Sprintf("continue the Executor %s request (%s) with executor resume", e.Status, e.ID)
 }
 
-type callResponse struct {
-	Status      string          `json:"status"`
-	RequestID   string          `json:"requestId"`
-	ApprovalURL string          `json:"approvalUrl"`
-	Error       json.RawMessage `json:"error"`
-	Execution   struct {
-		OK    bool            `json:"ok"`
-		Error json.RawMessage `json:"error"`
-		Value struct {
-			Path  string          `json:"path"`
-			OK    bool            `json:"ok"`
-			Error json.RawMessage `json:"error"`
-			Value json.RawMessage `json:"value"`
-		} `json:"value"`
-	} `json:"execution"`
-}
-
-func (r callResponse) decode(path string, commandErr error, result any) error {
+func (r executorReply) decode(path string, commandErr error, result any) error {
 	if r.Status == "approval-required" || r.Status == "input-required" {
 		return &PauseError{Status: r.Status, ID: r.RequestID, ApprovalURL: r.ApprovalURL}
 	}
-	outcome := r.Execution.Value
-	for _, failure := range []json.RawMessage{r.Error, r.Execution.Error, outcome.Error} {
-		if len(failure) != 0 && string(failure) != "null" {
-			return fmt.Errorf("call to Executor %s: %s", path, errorMessage(failure))
-		}
+	value, err := r.value(path)
+	if err != nil {
+		return err
 	}
 	if commandErr != nil {
 		return fmt.Errorf("inspect the inbox before retrying a write after %s exited unexpectedly: %w", path, commandErr)
 	}
-	if r.Status != "completed" || !r.Execution.OK || !outcome.OK || outcome.Path != path {
-		return fmt.Errorf("no successful result for %s (status %q). Inspect the inbox before retrying a write", path, r.Status)
-	}
 	if result != nil {
-		if err := json.Unmarshal(outcome.Value, result); err != nil {
+		if err := json.Unmarshal(value, result); err != nil {
 			return fmt.Errorf("inspect the inbox before retrying a write after an invalid %s result: %w", path, err)
 		}
 	}

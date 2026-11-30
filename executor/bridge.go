@@ -122,37 +122,27 @@ type executorReply struct {
 	Error       json.RawMessage `json:"error"`
 	Execution   struct {
 		OK    bool            `json:"ok"`
-		Value json.RawMessage `json:"value"`
 		Error json.RawMessage `json:"error"`
+		Value struct {
+			Path  string          `json:"path"`
+			OK    bool            `json:"ok"`
+			Value json.RawMessage `json:"value"`
+			Error json.RawMessage `json:"error"`
+		} `json:"value"`
 	} `json:"execution"`
 }
 
 func (r executorReply) value(path string) (json.RawMessage, error) {
-	if r.Status != "completed" || !r.Execution.OK || len(r.Execution.Value) == 0 {
-		return nil, resultError("request did not complete in Executor; "+checkBeforeRetry, r.Error, r.Execution.Error)
-	}
-	var outcome struct {
-		Path  string          `json:"path"`
-		OK    bool            `json:"ok"`
-		Value json.RawMessage `json:"value"`
-		Error json.RawMessage `json:"error"`
-	}
-	if err := json.Unmarshal(r.Execution.Value, &outcome); err != nil || outcome.Path != path {
-		return nil, errors.New("invalid Executor result; " + checkBeforeRetry)
-	}
-	if !outcome.OK || len(outcome.Value) == 0 {
-		return nil, resultError("tool failed in Executor; "+checkBeforeRetry, outcome.Error)
-	}
-	return outcome.Value, nil
-}
-
-func resultError(fallback string, failures ...json.RawMessage) error {
-	for _, failure := range failures {
+	outcome := r.Execution.Value
+	for _, failure := range []json.RawMessage{r.Error, r.Execution.Error, outcome.Error} {
 		if len(failure) != 0 && string(failure) != "null" {
-			return errors.New(errorMessage(failure))
+			return nil, fmt.Errorf("call to Executor %s: %s", path, errorMessage(failure))
 		}
 	}
-	return errors.New(fallback)
+	if r.Status != "completed" || !r.Execution.OK || !outcome.OK || outcome.Path != path || len(outcome.Value) == 0 {
+		return nil, fmt.Errorf("no successful result for %s (status %q); %s", path, r.Status, checkBeforeRetry)
+	}
+	return outcome.Value, nil
 }
 
 func requestTool(ctx context.Context, session *mcp.ClientSession, name string, args map[string]any) (executorReply, error) {

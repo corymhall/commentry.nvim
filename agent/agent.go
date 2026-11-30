@@ -217,11 +217,15 @@ func dataDirectory(directory string) (string, error) {
 	return filepath.Abs(directory)
 }
 
+func nativePi(a inbox.Agent) bool {
+	return a.Harness == "pi" && os.Getenv("COMMENTRY_PI_TRANSPORT") != "rex"
+}
+
 func deliver(ctx context.Context, a inbox.Agent, prompt, mode, directory string) error {
 	if mode != "queue" && mode != "steer" {
 		return fmt.Errorf("unknown delivery mode %q", mode)
 	}
-	if a.Harness == "pi" && os.Getenv("COMMENTRY_PI_TRANSPORT") != "rex" {
+	if nativePi(a) {
 		return pibridge.Send(ctx, a.ID, a.Project, directory, prompt, mode)
 	}
 	var receipt struct {

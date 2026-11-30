@@ -12,6 +12,105 @@ import {
   type Queued,
 } from "../integrations/executor/inbox.ts";
 
+test("a reply rolls back when its change record cannot commit", (t) => {
+  const { sql, close } = database();
+  t.after(close);
+  const thread = mutate(sql, {
+    action: "create",
+    project: "/project",
+    body: "Review this",
+  }) as string;
+  const before = read(sql, { action: "read", thread });
+  const revision = read(sql, { action: "revision" });
+  sql.exec(`CREATE TRIGGER reject_change BEFORE INSERT ON changes
+    BEGIN SELECT RAISE(ABORT, 'change rejected'); END;`);
+  assert.throws(
+    () => mutate(sql, { action: "reply", thread, body: "Must roll back" }),
+    /change rejected/,
+  );
+  assert.deepEqual(read(sql, { action: "read", thread }), before);
+  assert.equal(read(sql, { action: "revision" }), revision);
+});
+
+test("project change cursors cross page boundaries without exposing foreign events", (t) => {
+  const { sql, close } = database();
+  t.after(close);
+  const project = "/local";
+  const thread = mutate(sql, { action: "create", project, body: "Local" });
+  mutate(sql, { action: "create", project: "/other", body: "Foreign" });
+  assert.ok(typeof thread === "string");
+  for (let i = 0; i < 102; i++) {
+    mutate(sql, { action: "reply", thread, body: `Reply ${i}` });
+  }
+  mutate(sql, {
+    action: "create",
+    project: "/other",
+    body: "Another foreign event",
+  });
+
+  const page = (project: string, cursor = 0) =>
+    read(sql, { action: "changes", project, cursor }) as {
+      changes: { thread: string; sequence: number }[];
+      cursor: number;
+      revision: number;
+    };
+  const first = page(project);
+  const last = page(project, first.cursor);
+  assert.equal(first.changes.length, 100);
+  assert.equal(last.changes.length, 3);
+  const events = [...first.changes, ...last.changes];
+  assert.ok(events.every((event) => event.thread === thread));
+  assert.equal(new Set(events.map((event) => event.sequence)).size, 103);
+  assert.equal(last.cursor, last.revision);
+  assert.deepEqual(page("/empty"), {
+    changes: [],
+    cursor: last.revision,
+    revision: last.revision,
+  });
+});
+
+test("queue claims honor project scope and submission order; cancellation invalidates the claim", (t) => {
+  const { sql, close } = database();
+  t.after(close);
+  const project = "/local";
+  const create = (project: string) =>
+    mutate(sql, { action: "create", project, body: "Review this" }) as string;
+  const foreign = create("/other");
+  const newer = create(project);
+  const older = create(project);
+  // Make the queue order distinct without sleeping for the wall clock.
+  let clock = Date.now();
+  t.mock.method(Date, "now", () => clock++);
+  for (const thread of [foreign, older, newer]) {
+    mutate(sql, { action: "queue", thread });
+  }
+  const claim = () =>
+    mutate(sql, { action: "claim", project, author: "Worker" }) as {
+      thread: string;
+      claim_id: string;
+      queue_id: string;
+    };
+  const first = claim();
+  assert.equal(first.thread, older);
+  mutate(sql, { action: "cancel", thread: older, queue_id: first.queue_id });
+  assert.equal(claim().thread, newer);
+  assert.deepEqual(claim(), { empty: true });
+  const before = read(sql, { action: "read", thread: older });
+  const revision = read(sql, { action: "revision" });
+  assert.throws(
+    () =>
+      mutate(sql, {
+        action: "finish",
+        thread: older,
+        claim_ids: [first.claim_id],
+        body: "Late reply to cancelled work",
+      }),
+    /claims are no longer active/,
+  );
+  assert.deepEqual(read(sql, { action: "read", thread: older }), before);
+  assert.equal(read(sql, { action: "revision" }), revision);
+});
+
 test("resolving acknowledges current activity but reopening and later replies preserve unread state", () => {
   const { sql, close } = database();
   try {

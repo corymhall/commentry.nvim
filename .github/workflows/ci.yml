@@ -33,6 +33,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libreadline-dev
+      - name: Install Executor development tools
+        run: mise run setup_executor
       - name: Run tests
         run: mise run test
 
@@ -52,5 +54,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v3
+      - name: Install Executor development tools
+        run: mise run setup_executor
       - name: Build and check the Go CLI
         run: mise run build

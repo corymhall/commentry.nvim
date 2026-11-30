@@ -11,6 +11,7 @@ import (
 
 	"github.com/corymhall/commentry.nvim/executor"
 	"github.com/corymhall/commentry.nvim/inbox"
+	"github.com/corymhall/commentry.nvim/pibridge"
 )
 
 // WorkspaceDelivery identifies a v2 project and a local inbox action.
@@ -105,6 +106,7 @@ type workspaceHost struct {
 	project   string
 	selected  inbox.Agent
 	sessionID string
+	piSession string
 	receipt   WorkspaceReceipt
 }
 
@@ -137,12 +139,13 @@ func (h *workspaceHost) run(ctx context.Context) error {
 		return h.recover(ctx)
 	case "resume-claim":
 		return h.resumeClaim(ctx)
-	case "send-all", "dispatch":
-		if h.api.Action == "send-all" {
-			if err := h.api.saveProjectRequests(ctx, &h.receipt); err != nil {
-				return err
-			}
+	case "send-all":
+		works, err := h.api.saveProjectRequests(ctx, &h.receipt)
+		if err != nil {
+			return err
 		}
+		return h.dispatch(ctx, works)
+	case "dispatch":
 		works, err := h.api.pending(ctx)
 		if err != nil {
 			return err
@@ -186,12 +189,20 @@ func (h *workspaceHost) prepare(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	externalID := a.ID
+	if nativePi(a) {
+		h.piSession, err = h.probePi(ctx)
+		if err != nil {
+			return err
+		}
+		externalID = h.piSession
+	}
 	var session struct {
 		ID string `json:"id"`
 	}
-	key := fmt.Sprintf("rex-session-%x", sha256.Sum256([]byte(host+"\x00"+a.Harness+"\x00"+a.ID)))
+	key := fmt.Sprintf("rex-session-%x", sha256.Sum256([]byte(host+"\x00"+a.Harness+"\x00"+externalID)))
 	if err := h.api.write(ctx, "sessions.register", map[string]any{
-		"key": key, "runtime": a.Harness, "host": host, "external_id": a.ID,
+		"key": key, "runtime": a.Harness, "host": host, "external_id": externalID,
 	}, &session); err != nil {
 		return err
 	}
@@ -289,35 +300,48 @@ func (h *workspaceHost) notify(ctx context.Context, req workspaceRequest) error 
 	return nil
 }
 
-func (api workspaceAPI) saveProjectRequests(ctx context.Context, result *WorkspaceReceipt) error {
+type stagedRequest struct {
+	Thread       string `json:"thread_id"`
+	Status       string `json:"status"`
+	Error        string `json:"error"`
+	ID           string `json:"request_id"`
+	Dispatchable *bool  `json:"dispatchable"`
+}
+
+func (r stagedRequest) ready() bool {
+	// Older receipts omit dispatchable; claim_batch still checks races.
+	return r.ID != "" && (r.Dispatchable == nil || *r.Dispatchable)
+}
+
+func (api workspaceAPI) saveProjectRequests(ctx context.Context, result *WorkspaceReceipt) ([]workspaceRequest, error) {
+	var work []workspaceRequest
 	after := ""
 	for {
 		var page struct {
-			Items []struct {
-				Thread string `json:"thread_id"`
-				Status string `json:"status"`
-				Error  string `json:"error"`
-			} `json:"items"`
-			Next string `json:"next"`
+			Items []stagedRequest `json:"items"`
+			Next  string          `json:"next"`
 		}
 		args := map[string]any{"project_id": api.ProjectID, "mode": batchQueueMode}
 		if after != "" {
 			args["after_id"] = after
 		}
 		if err := api.write(ctx, "requests.send_batch", args, &page); err != nil {
-			return err
+			return nil, err
 		}
 		for _, row := range page.Items {
+			if row.ready() {
+				work = append(work, workspaceRequest{ID: row.ID, Thread: row.Thread, Mode: batchQueueMode})
+			}
 			switch row.Status {
 			case "failed":
 				result.Failed++
 				result.Errors = append(result.Errors, row.Thread+": "+row.Error)
-			case "skipped", "existing":
+			case "existing", "skipped":
 				result.Skipped++
 			}
 		}
 		if page.Next == "" {
-			return nil
+			return work, nil
 		}
 		after = page.Next
 	}
@@ -452,6 +476,14 @@ func (h *workspaceHost) submitClaims(ctx context.Context, mode string, claims cl
 	return nil
 }
 
+func (h *workspaceHost) probePi(ctx context.Context) (string, error) {
+	directory, err := dataDirectory(h.api.directory)
+	if err != nil {
+		return "", err
+	}
+	return pibridge.Session(ctx, h.selected.ID, h.selected.Project, directory)
+}
+
 func (h *workspaceHost) submit(ctx context.Context, mode string, items []workspaceNotice) error {
 	dir, a := h.api.directory, h.selected
 	current, err := inbox.Open(dir).Agent(ctx, h.project)
@@ -468,5 +500,9 @@ func (h *workspaceHost) submit(ctx context.Context, mode string, items []workspa
 	if err != nil {
 		return err
 	}
-	return deliver(ctx, a, workspacePrompt(h.api.WorkspaceDelivery, items), mode, directory)
+	prompt := workspacePrompt(h.api.WorkspaceDelivery, items)
+	if nativePi(a) {
+		return pibridge.SendToSession(ctx, a.ID, a.Project, directory, h.piSession, prompt, mode)
+	}
+	return deliver(ctx, a, prompt, mode, directory)
 }

@@ -237,9 +237,9 @@ conversation remain. Below 140 columns, source stacks below the conversation.
 At 140 columns and above they sit side by side. Resizing adapts the layout,
 including proportions when staying on the same side of the breakpoint.
 Thread selection and refresh preserve manually resized panes.
-Press gy in any inbox panel to copy the selected thread's project path and ID
-to the system clipboard. Paste the reference into another agent session to ask
-it to read the thread. Copying does not send or mark the thread read.
+Press gy in any inbox panel to copy the selected thread reference. The bound
+view copies workspace, project and thread IDs; the original view copies a
+project path and thread ID. Copying does not send or mark the thread read.
 / in the list or g/ in any panel finds a conversation. Search previews never
 mark threads read. Tab and Shift-Tab cycle panels in normal mode. gz maximizes
 the current panel; pressing it again restores the layout. Insert-mode editing
@@ -395,7 +395,8 @@ The clients use the selected host. You can set EXECUTOR_HOST in the client
 environment when using multiple hosts.
 
 The local commentry binary resolves worktree context, captures text, opens Rex
-panes and delivers to existing agents. Install it with mise run install-commentry.
+panes and delivers to existing agents. From a source checkout, run mise install
+and mise run setup_executor for the build checks before mise run install-commentry.
 Use commentry context --project . to resolve the canonical project and local
 runtime directory. COMMENTRY_INBOX_DIR and --directory select this runtime
 directory, which includes Pi receiver context. Neovim and Pi need the same
@@ -513,9 +514,9 @@ ready threads in the current view. t steers explicitly. d delivers saved
 unclaimed work already routed to the session. Executor saves and claims work
 before Pi queues it in the current session, even outside Rex. p switches
 between project threads and threads saved or submitted here. m marks the
-displayed revision read and x resolves or reopens it. Edit drafts saved from
-Neovim in Neovim. Pi shows the 25 most recent messages; open the Neovim inbox
-for older history.
+whole thread version read, including saved evidence. x resolves or reopens
+it. Edit drafts saved from Neovim in Neovim. Pi shows the 25 most recent
+messages; use Neovim for older history and saved evidence.
 A custom COMMENTRY_INBOX_DIR must match in Pi and Neovim.
 COMMENTRY_EXECUTABLE selects the extension's CLI; it otherwise prefers
 ~/.local/bin/commentry, then PATH. COMMENTRY_PI_RUNTIME_DIR overrides the
