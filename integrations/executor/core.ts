@@ -1,10 +1,27 @@
 import type { Sql, SqlReader, SqlRow } from "apps";
-import type { CheckoutIn, In } from "./api.js";
+import type { CheckoutInput, ToolInput } from "./api.js";
 
 export const receiptRetentionMs = 30 * 24 * 60 * 60 * 1000;
-const bytes = (s: string) => new TextEncoder().encode(s);
-export const id = () => crypto.randomUUID();
-export type Val = string | number | null;
+
+export type SqlParam = string | number | null;
+
+export type ScopeInput = Pick<
+  ToolInput<"sync">,
+  "scope" | "repo_key" | "worktree_key" | "project_id" | "worktree_id"
+>;
+
+export type ThreadRef = {
+  id: string;
+  project_id: string;
+  worktree_id: string | null;
+};
+
+export type ChangeScope = {
+  project_id?: string | null;
+  worktree_id?: string | null;
+  id?: string | null;
+};
+
 export type ThreadSummary = Record<string, unknown> & {
   id: string;
   project_id: string;
@@ -17,126 +34,185 @@ export type ThreadSummary = Record<string, unknown> & {
   unsent: boolean;
 };
 
-export function ok(v: unknown, msg: string): asserts v {
-  if (!v) throw new Error(msg);
+export type ResolvedScope = {
+  kind: "worktree" | "project" | "all";
+  project: SqlRow | null;
+  worktree: SqlRow | null;
+  empty: boolean;
+  args: string[];
+  where: (tableAlias: string) => string;
+};
+
+function utf8Bytes(value: string) {
+  return new TextEncoder().encode(value);
 }
-export const text = (v: string, max: number, label: string, empty = false) => (
-  ok(
-    (empty || v.trim().length > 0) && bytes(v).length <= max,
+
+export function generateId(): string {
+  return crypto.randomUUID();
+}
+
+export function assertCondition(
+  condition: unknown,
+  message: string,
+): asserts condition {
+  if (!condition) {
+    throw new Error(message);
+  }
+}
+
+export function requireText(
+  value: string,
+  maxBytes: number,
+  label: string,
+  allowEmpty = false,
+): string {
+  const hasContent = allowEmpty || value.trim().length > 0;
+  assertCondition(
+    hasContent && utf8Bytes(value).length <= maxBytes,
     `invalid ${label}`,
-  ),
-  v
-);
-export const int = (n: number, min: number, max: number, field: string) => (
-  ok(Number.isSafeInteger(n) && n >= min && n <= max, `invalid ${field}`),
-  n
-);
-export const runtime = (v?: string) => (
-  ok(
-    v === undefined || /^[a-z][a-z0-9_-]{0,31}$/.test(v),
+  );
+  return value;
+}
+
+export function requireInteger(
+  value: number,
+  min: number,
+  max: number,
+  field: string,
+): number {
+  assertCondition(
+    Number.isSafeInteger(value) && value >= min && value <= max,
+    `invalid ${field}`,
+  );
+  return value;
+}
+
+export function parseAgentRuntime(value?: string): string | null {
+  assertCondition(
+    value === undefined || /^[a-z][a-z0-9_-]{0,31}$/.test(value),
     "invalid agent_runtime",
-  ),
-  v ?? null
-);
-export const sha256 = async (v: string) =>
-  Array.from(
-    new Uint8Array(await crypto.subtle.digest("SHA-256", bytes(v))),
-    (b) => b.toString(16).padStart(2, "0"),
+  );
+  return value ?? null;
+}
+
+export async function sha256Hex(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", utf8Bytes(value));
+  return Array.from(new Uint8Array(digest), (byte) =>
+    byte.toString(16).padStart(2, "0"),
   ).join("");
+}
 
-const sortKeys = (v: unknown): unknown =>
-  Array.isArray(v)
-    ? v.map(sortKeys)
-    : v && typeof v === "object"
-      ? Object.fromEntries(
-          Object.entries(v)
-            .filter(([, x]) => x !== undefined)
-            .sort(([a], [b]) => (a < b ? -1 : 1))
-            .map(([k, x]) => [k, sortKeys(x)]),
-        )
-      : v;
+function sortObjectKeys(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(sortObjectKeys);
+  }
+  if (value && typeof value === "object") {
+    const sortedEntries = Object.entries(value)
+      .filter(([, entryValue]) => entryValue !== undefined)
+      .sort(([leftKey], [rightKey]) => (leftKey < rightKey ? -1 : 1))
+      .map(([entryKey, entryValue]) => [entryKey, sortObjectKeys(entryValue)]);
+    return Object.fromEntries(sortedEntries);
+  }
+  return value;
+}
 
-export const all = <T extends SqlRow = SqlRow>(
+export function queryAll<Row extends SqlRow = SqlRow>(
   sql: SqlReader,
-  q: string,
-  ...a: Val[]
-) => sql.exec<T>(q, ...a).toArray();
-export const first = <T extends SqlRow = SqlRow>(
-  sql: SqlReader,
-  q: string,
-  ...a: Val[]
-) => all<T>(sql, q, ...a)[0];
-export const head = (sql: SqlReader) =>
-  sql.exec<{ seq: number | null }>("SELECT MAX(seq) AS seq FROM changes").one()
-    .seq ?? 0;
+  statement: string,
+  ...params: SqlParam[]
+): Row[] {
+  return sql.exec<Row>(statement, ...params).toArray();
+}
 
-export function log(
+export function queryFirst<Row extends SqlRow = SqlRow>(
+  sql: SqlReader,
+  statement: string,
+  ...params: SqlParam[]
+): Row | undefined {
+  return queryAll<Row>(sql, statement, ...params)[0];
+}
+
+export function currentChangeSeq(sql: SqlReader): number {
+  const row = sql
+    .exec<{ seq: number | null }>("SELECT MAX(seq) AS seq FROM changes")
+    .one();
+  return row.seq ?? 0;
+}
+
+export function appendChange(
   sql: SqlReader,
   kind: string,
-  rec: string,
-  t: {
-    project_id?: string | null;
-    worktree_id?: string | null;
-    id?: string | null;
-  },
-  content = false,
-  at = Date.now(),
-) {
-  const vals: Val[] = [
-    t.project_id ?? null,
-    t.worktree_id ?? null,
-    t.id ?? null,
+  recordId: string,
+  target: ChangeScope,
+  updatesContent = false,
+  timestamp = Date.now(),
+): number {
+  const params: SqlParam[] = [
+    target.project_id ?? null,
+    target.worktree_id ?? null,
+    target.id ?? null,
     kind,
-    rec,
-    at,
+    recordId,
+    timestamp,
   ];
   const { seq } = sql
     .exec<{ seq: number }>(
       "INSERT INTO changes(project_id,worktree_id,thread_id,kind,record_id,at) VALUES (?,?,?,?,?,?) RETURNING seq",
-      ...vals,
+      ...params,
     )
     .one();
-  if (t.id)
+
+  if (target.id) {
     sql.exec(
       "UPDATE threads SET last_seq=?,content_seq=CASE WHEN ?=1 THEN ? ELSE content_seq END WHERE id=?",
       seq,
-      content ? 1 : 0,
+      updatesContent ? 1 : 0,
       seq,
-      t.id,
+      target.id,
     );
+  }
   return seq;
 }
 
-export async function write<I extends { readonly key: string }, R>(
+export async function runIdempotentWrite<
+  Input extends { readonly key: string },
+  Result,
+>(
   sql: Sql,
-  op: string,
-  input: I,
-  apply: (tx: SqlReader, input: I) => R,
-): Promise<R> {
-  text(input.key, 160, "write key");
-  const { key, ...body } = input,
-    hash = await sha256(JSON.stringify([op, sortKeys(body)]));
+  operation: string,
+  input: Input,
+  apply: (tx: SqlReader, input: Input) => Result,
+): Promise<Result> {
+  requireText(input.key, 160, "write key");
+  const { key, ...payload } = input;
+  const inputHash = await sha256Hex(
+    JSON.stringify([operation, sortObjectKeys(payload)]),
+  );
+
   return sql.transaction((tx) => {
     const now = Date.now();
     tx.exec("DELETE FROM receipts WHERE expires_at<=?", now);
-    const prior = first<{
+
+    const priorReceipt = queryFirst<{
       op: string;
       input_hash: string;
       result_json: string;
     }>(tx, "SELECT op,input_hash,result_json FROM receipts WHERE key=?", key);
-    if (prior) {
-      ok(
-        prior.op === op && prior.input_hash === hash,
+
+    if (priorReceipt) {
+      assertCondition(
+        priorReceipt.op === operation && priorReceipt.input_hash === inputHash,
         "write key already used with different input",
       );
-      return { result: JSON.parse(prior.result_json) as R };
+      return { result: JSON.parse(priorReceipt.result_json) as Result };
     }
+
     const result = apply(tx, input);
     tx.exec(
       "INSERT INTO receipts VALUES (?,?,?,?,?)",
       key,
-      op,
-      hash,
+      operation,
+      inputHash,
       JSON.stringify(result),
       now + receiptRetentionMs,
     );
@@ -144,165 +220,212 @@ export async function write<I extends { readonly key: string }, R>(
   }).result;
 }
 
-export function ensureCheckout(sql: SqlReader, c: CheckoutIn) {
-  const repo = text(c.repo_key, 256, "repo_key"),
-    wtKey = text(c.worktree_key, 256, "worktree_key");
-  const name = text(c.name, 256, "checkout name"),
-    wtName = text(c.worktree_name ?? name, 256, "worktree name"),
-    now = Date.now();
-  let pid = first<{ id: string }>(
+export function ensureCheckout(
+  sql: SqlReader,
+  checkout: CheckoutInput,
+): { project_id: string; worktree_id: string } {
+  const repoKey = requireText(checkout.repo_key, 256, "repo_key");
+  const worktreeKey = requireText(checkout.worktree_key, 256, "worktree_key");
+  const projectName = requireText(checkout.name, 256, "checkout name");
+  const worktreeName = requireText(
+    checkout.worktree_name ?? projectName,
+    256,
+    "worktree name",
+  );
+  const now = Date.now();
+
+  let projectId = queryFirst<{ id: string }>(
     sql,
     "SELECT id FROM projects WHERE repo_key=?",
-    repo,
+    repoKey,
   )?.id;
-  if (!pid) {
+
+  if (!projectId) {
+    projectId = generateId();
     sql.exec(
       "INSERT INTO projects VALUES (?,?,?,?)",
-      (pid = id()),
-      repo,
-      name,
+      projectId,
+      repoKey,
+      projectName,
       now,
     );
-    log(sql, "project.created", pid, { project_id: pid }, false, now);
-  }
-  let wid = first<{ id: string }>(
-    sql,
-    "SELECT id FROM worktrees WHERE project_id=? AND worktree_key=?",
-    pid,
-    wtKey,
-  )?.id;
-  if (!wid) {
-    sql.exec(
-      "INSERT INTO worktrees VALUES (?,?,?,?,?)",
-      (wid = id()),
-      pid,
-      wtKey,
-      wtName,
-      now,
-    );
-    log(
+    appendChange(
       sql,
-      "worktree.created",
-      wid,
-      { project_id: pid, worktree_id: wid },
+      "project.created",
+      projectId,
+      { project_id: projectId },
       false,
       now,
     );
   }
-  return { project_id: pid, worktree_id: wid };
+
+  let worktreeId = queryFirst<{ id: string }>(
+    sql,
+    "SELECT id FROM worktrees WHERE project_id=? AND worktree_key=?",
+    projectId,
+    worktreeKey,
+  )?.id;
+
+  if (!worktreeId) {
+    worktreeId = generateId();
+    sql.exec(
+      "INSERT INTO worktrees VALUES (?,?,?,?,?)",
+      worktreeId,
+      projectId,
+      worktreeKey,
+      worktreeName,
+      now,
+    );
+    appendChange(
+      sql,
+      "worktree.created",
+      worktreeId,
+      { project_id: projectId, worktree_id: worktreeId },
+      false,
+      now,
+    );
+  }
+
+  return { project_id: projectId, worktree_id: worktreeId };
 }
 
-export function resolveScope(
-  sql: SqlReader,
-  i: Pick<
-    In<"sync">,
-    "scope" | "repo_key" | "worktree_key" | "project_id" | "worktree_id"
-  >,
-) {
-  const hasW = Boolean(i.worktree_id || i.worktree_key),
-    hasP = Boolean(i.project_id || i.repo_key);
-  const kind = i.scope ?? (hasW ? "worktree" : hasP ? "project" : "all");
-  ok(
-    !(i.project_id && i.repo_key) && !(i.worktree_id && i.worktree_key),
+export function resolveScope(sql: SqlReader, input: ScopeInput): ResolvedScope {
+  const hasWorktreeFilter = Boolean(input.worktree_id || input.worktree_key);
+  const hasProjectFilter = Boolean(input.project_id || input.repo_key);
+  const kind =
+    input.scope ??
+    (hasWorktreeFilter ? "worktree" : hasProjectFilter ? "project" : "all");
+
+  assertCondition(
+    !(input.project_id && input.repo_key) &&
+      !(input.worktree_id && input.worktree_key),
     "conflicting scope identifiers",
   );
+
   if (kind === "all") {
-    ok(!hasP && !hasW, "scope 'all' cannot include filters");
+    assertCondition(
+      !hasProjectFilter && !hasWorktreeFilter,
+      "scope 'all' cannot include filters",
+    );
     return {
       kind,
-      project: null as SqlRow | null,
-      worktree: null as SqlRow | null,
+      project: null,
+      worktree: null,
       empty: false,
-      args: [] as string[],
+      args: [],
       where: () => "",
     };
   }
-  let project: SqlRow | null = null,
-    worktree: SqlRow | null = null;
-  if (i.worktree_id) {
-    ok(kind === "worktree", "invalid scope");
+
+  let project: SqlRow | null = null;
+  let worktree: SqlRow | null = null;
+
+  if (input.worktree_id) {
+    assertCondition(kind === "worktree", "invalid scope");
     worktree =
-      first(sql, "SELECT * FROM worktrees WHERE id=?", i.worktree_id) ?? null;
-    ok(
-      worktree && (!i.project_id || worktree.project_id === i.project_id),
+      queryFirst(
+        sql,
+        "SELECT * FROM worktrees WHERE id=?",
+        input.worktree_id,
+      ) ?? null;
+    assertCondition(
+      worktree &&
+        (!input.project_id || worktree.project_id === input.project_id),
       "unknown worktree",
     );
-    project = first(
+    project = queryFirst(
       sql,
       "SELECT * FROM projects WHERE id=?",
       worktree.project_id as string,
     )!;
   } else {
-    ok(
-      hasP && (kind === "project" ? !hasW : Boolean(i.worktree_key)),
+    assertCondition(
+      hasProjectFilter &&
+        (kind === "project" ? !hasWorktreeFilter : Boolean(input.worktree_key)),
       "invalid scope filters",
     );
     project =
-      first(
+      queryFirst(
         sql,
-        i.project_id
+        input.project_id
           ? "SELECT * FROM projects WHERE id=?"
           : "SELECT * FROM projects WHERE repo_key=?",
-        (i.project_id ?? i.repo_key)!,
+        (input.project_id ?? input.repo_key)!,
       ) ?? null;
-    if (i.project_id) ok(project, "unknown project");
-    if (kind === "worktree" && project)
+
+    if (input.project_id) {
+      assertCondition(project, "unknown project");
+    }
+
+    if (kind === "worktree" && project) {
       worktree =
-        first(
+        queryFirst(
           sql,
           "SELECT * FROM worktrees WHERE project_id=? AND worktree_key=?",
           project.id as string,
-          i.worktree_key!,
+          input.worktree_key!,
         ) ?? null;
+    }
   }
+
   const empty = !project || (kind === "worktree" && !worktree);
-  const args = empty
-    ? []
-    : kind === "project"
-      ? [project!.id as string]
-      : [project!.id as string, worktree!.id as string];
+  let args: string[] = [];
+  if (!empty) {
+    args =
+      kind === "project"
+        ? [project!.id as string]
+        : [project!.id as string, worktree!.id as string];
+  }
+
   return {
     kind,
     project,
     worktree,
     empty,
     args,
-    where: (a: string) =>
+    where: (tableAlias: string) =>
       kind === "project"
-        ? ` AND ${a}.project_id=?`
-        : ` AND ${a}.project_id=? AND ${a}.worktree_id=?`,
+        ? ` AND ${tableAlias}.project_id=?`
+        : ` AND ${tableAlias}.project_id=? AND ${tableAlias}.worktree_id=?`,
   };
 }
 
 export function insertMessage(
   tx: SqlReader,
-  t: { id: string; project_id: string; worktree_id: string | null },
-  kind: "human" | "agent",
-  label: string | null,
+  thread: ThreadRef,
+  authorKind: "human" | "agent",
+  authorLabel: string | null,
   body: string,
-  replyTo: string | null = null,
+  replyToId: string | null = null,
   deliveryId: string | null = null,
-  now = Date.now(),
-) {
-  const mid = id(),
-    seq = log(tx, "message.created", mid, t, true, now);
+  timestamp = Date.now(),
+): SqlRow {
+  const messageId = generateId();
+  const seq = appendChange(
+    tx,
+    "message.created",
+    messageId,
+    thread,
+    true,
+    timestamp,
+  );
   return tx
     .exec(
       "INSERT INTO messages(id,thread_id,seq,author_kind,author_label,body,reply_to_id,delivery_id,created_at) VALUES (?,?,?,?,?,?,?,?,?) RETURNING *",
-      mid,
-      t.id,
+      messageId,
+      thread.id,
       seq,
-      kind,
-      label,
+      authorKind,
+      authorLabel,
       body,
-      replyTo,
+      replyToId,
       deliveryId,
-      now,
+      timestamp,
     )
     .one();
 }
 
-export const threadSelect = `SELECT t.id,t.project_id,t.worktree_id,t.title,t.status,t.author_kind,t.author_label,
+export const THREAD_SELECT_SQL = `SELECT t.id,t.project_id,t.worktree_id,t.title,t.status,t.author_kind,t.author_label,
   t.seen_seq,t.last_seq,t.content_seq,t.origin_thread_id,t.created_at,
   (t.unread_override=1 OR EXISTS(SELECT 1 FROM changes c WHERE c.thread_id=t.id AND c.seq>t.seen_seq AND (
     c.kind='delivery.completed' OR (c.kind='thread.created' AND t.author_kind='agent')
@@ -312,38 +435,65 @@ export const threadSelect = `SELECT t.id,t.project_id,t.worktree_id,t.title,t.st
   d.id AS delivery_id,d.state AS delivery_state,d.generation AS delivery_generation,d.mode AS delivery_mode,d.target_session AS delivery_target_session
   FROM threads t LEFT JOIN deliveries d ON d.thread_id=t.id AND d.state IN ('queued','sent','working')`;
 
-export const mapThread = ({
-  unread,
-  unsent,
-  delivery_id: did,
-  delivery_state: st,
-  delivery_generation: gen,
-  delivery_mode: mode,
-  delivery_target_session: ts,
-  ...base
-}: SqlRow) =>
-  ({
-    ...base,
+export function mapThreadRow(row: SqlRow): ThreadSummary {
+  const {
+    unread,
+    unsent,
+    delivery_id: deliveryId,
+    delivery_state: deliveryState,
+    delivery_generation: deliveryGeneration,
+    delivery_mode: deliveryMode,
+    delivery_target_session: deliveryTargetSession,
+    ...baseFields
+  } = row;
+
+  const delivery = deliveryId
+    ? {
+        id: deliveryId,
+        state: deliveryState,
+        generation: deliveryGeneration,
+        mode: deliveryMode,
+        target_session: deliveryTargetSession,
+      }
+    : null;
+
+  return {
+    ...baseFields,
     unread: unread === 1,
     unsent: unsent === 1,
-    delivery: did
-      ? { id: did, state: st, generation: gen, mode, target_session: ts }
-      : null,
-  }) as unknown as ThreadSummary;
-export const queryThreads = (sql: SqlReader, clause: string, ...a: Val[]) =>
-  all(sql, `${threadSelect} WHERE t.status<>'discarded'${clause}`, ...a).map(
-    mapThread,
-  );
-export const getThread = (sql: SqlReader, tid: string) => {
-  const t = queryThreads(sql, " AND t.id=?", tid)[0];
-  ok(t, "unknown thread");
-  return t;
-};
-export const readMessages = (sql: SqlReader, tid: string, snap?: number) =>
-  all(
+    delivery,
+  } as unknown as ThreadSummary;
+}
+
+export function queryThreads(
+  sql: SqlReader,
+  whereClause: string,
+  ...params: SqlParam[]
+): ThreadSummary[] {
+  return queryAll(
+    sql,
+    `${THREAD_SELECT_SQL} WHERE t.status<>'discarded'${whereClause}`,
+    ...params,
+  ).map(mapThreadRow);
+}
+
+export function requireThread(sql: SqlReader, threadId: string): ThreadSummary {
+  const thread = queryThreads(sql, " AND t.id=?", threadId)[0];
+  assertCondition(thread, "unknown thread");
+  return thread;
+}
+
+export function readThreadMessages(
+  sql: SqlReader,
+  threadId: string,
+  snapshotSeq?: number,
+): SqlRow[] {
+  const cutoffSeq = snapshotSeq ?? null;
+  return queryAll(
     sql,
     "SELECT * FROM messages WHERE thread_id=? AND (? IS NULL OR seq<=?) ORDER BY seq ASC",
-    tid,
-    snap ?? null,
-    snap ?? null,
+    threadId,
+    cutoffSeq,
+    cutoffSeq,
   );
+}

@@ -1,60 +1,107 @@
 import type { SqlReader, SqlRow } from "apps";
-import type { CaptureIn } from "./api.js";
-import { all, id, int, log, ok, sha256, text } from "./core.js";
+import type { CaptureInput } from "./api.js";
+import {
+  appendChange,
+  assertCondition,
+  generateId,
+  queryAll,
+  requireInteger,
+  requireText,
+  sha256Hex,
+  type ThreadRef,
+} from "./core.js";
 
 export type PreparedCapture = Awaited<
   ReturnType<typeof prepareCaptures>
 >[number];
-export const captureCols =
+
+export const CAPTURE_SELECT_COLUMNS =
   "c.id,c.thread_id,c.kind,c.label,c.media_type,c.digest,b.encoding,b.data,c.path,c.first_line,c.start_offset,c.end_offset,c.provenance_json,c.seq,c.created_at";
 
-export async function prepareCaptures(captures: readonly CaptureIn[] = []) {
-  ok(captures.length <= 16, "expected at most 16 captures");
+export async function prepareCaptures(captures: readonly CaptureInput[] = []) {
+  assertCondition(captures.length <= 16, "expected at most 16 captures");
+
   return Promise.all(
-    captures.map(async (c) => {
-      const label = text(c.label, 512, "capture label");
-      const encoding = c.encoding ?? "text";
-      const media_type = text(
-        c.media_type ?? (c.kind === "diff" ? "text/x-diff" : "text/plain"),
+    captures.map(async (capture) => {
+      const label = requireText(capture.label, 512, "capture label");
+      const encoding = capture.encoding ?? "text";
+      const defaultMediaType =
+        capture.kind === "diff" ? "text/x-diff" : "text/plain";
+      const mediaType = requireText(
+        capture.media_type ?? defaultMediaType,
         128,
         "media_type",
       );
-      ok(encoding === "text" || encoding === "base64", "unknown encoding");
-      text(c.data, 262144, "capture data", true);
-      if (encoding === "base64")
-        ok(
-          c.data.length % 4 === 0 && /^[A-Za-z0-9+/]*={0,2}$/.test(c.data),
+
+      assertCondition(
+        encoding === "text" || encoding === "base64",
+        "unknown encoding",
+      );
+      requireText(capture.data, 262144, "capture data", true);
+
+      if (encoding === "base64") {
+        assertCondition(
+          capture.data.length % 4 === 0 &&
+            /^[A-Za-z0-9+/]*={0,2}$/.test(capture.data),
           "invalid base64 data",
         );
-      if (c.path !== undefined)
-        ok(
-          text(c.path, 2048, "capture path") &&
-            !/^[\\/]|[\\:\x00-\x1f]/.test(c.path) &&
-            !c.path.split("/").includes(".."),
+      }
+
+      if (capture.path !== undefined) {
+        const relativePath = requireText(capture.path, 2048, "capture path");
+        assertCondition(
+          !/^[\\/]|[\\:\x00-\x1f]/.test(relativePath) &&
+            !relativePath.split("/").includes(".."),
           "invalid relative capture path",
         );
-      if (c.first_line !== undefined)
-        int(c.first_line, 1, Number.MAX_SAFE_INTEGER, "first_line");
-      ok(
-        (c.start_offset === undefined) === (c.end_offset === undefined),
+      }
+
+      if (capture.first_line !== undefined) {
+        requireInteger(
+          capture.first_line,
+          1,
+          Number.MAX_SAFE_INTEGER,
+          "first_line",
+        );
+      }
+
+      assertCondition(
+        (capture.start_offset === undefined) ===
+          (capture.end_offset === undefined),
         "capture offset range requires both offsets",
       );
-      if (c.start_offset !== undefined) {
-        ok(encoding === "text", "offset range requires text encoding");
-        const len = Array.from(c.data).length;
-        int(c.start_offset, 0, len - 1, "start_offset");
-        int(c.end_offset!, c.start_offset + 1, len, "end_offset");
+
+      if (capture.start_offset !== undefined) {
+        assertCondition(
+          encoding === "text",
+          "offset range requires text encoding",
+        );
+        const codePointLength = Array.from(capture.data).length;
+        requireInteger(
+          capture.start_offset,
+          0,
+          codePointLength - 1,
+          "start_offset",
+        );
+        requireInteger(
+          capture.end_offset!,
+          capture.start_offset + 1,
+          codePointLength,
+          "end_offset",
+        );
       }
-      const provenance_json = c.provenance
-        ? text(JSON.stringify(c.provenance), 4096, "provenance")
+
+      const provenanceJson = capture.provenance
+        ? requireText(JSON.stringify(capture.provenance), 4096, "provenance")
         : null;
+
       return {
-        ...c,
+        ...capture,
         label,
-        media_type,
+        media_type: mediaType,
         encoding,
-        digest: await sha256(`${encoding}\0${c.data}`),
-        provenance_json,
+        digest: await sha256Hex(`${encoding}\0${capture.data}`),
+        provenance_json: provenanceJson,
       };
     }),
   );
@@ -62,49 +109,68 @@ export async function prepareCaptures(captures: readonly CaptureIn[] = []) {
 
 export function insertCaptures(
   tx: SqlReader,
-  t: { id: string; project_id: string; worktree_id: string | null },
-  caps: readonly PreparedCapture[],
-  now: number,
-) {
-  return caps.map((c) => {
+  thread: ThreadRef,
+  captures: readonly PreparedCapture[],
+  timestamp: number,
+): string[] {
+  return captures.map((capture) => {
     tx.exec(
       "INSERT INTO blobs VALUES (?,?,?) ON CONFLICT(digest) DO NOTHING",
-      c.digest,
-      c.encoding,
-      c.data,
+      capture.digest,
+      capture.encoding,
+      capture.data,
     );
-    const cid = id(),
-      seq = log(tx, "capture.created", cid, t, true, now);
+
+    const captureId = generateId();
+    const seq = appendChange(
+      tx,
+      "capture.created",
+      captureId,
+      thread,
+      true,
+      timestamp,
+    );
+
     tx.exec(
       "INSERT INTO captures VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-      cid,
-      t.id,
-      c.kind,
-      c.label,
-      c.media_type,
-      c.digest,
-      c.path ?? null,
-      c.first_line ?? null,
-      c.start_offset ?? null,
-      c.end_offset ?? null,
-      c.provenance_json,
+      captureId,
+      thread.id,
+      capture.kind,
+      capture.label,
+      capture.media_type,
+      capture.digest,
+      capture.path ?? null,
+      capture.first_line ?? null,
+      capture.start_offset ?? null,
+      capture.end_offset ?? null,
+      capture.provenance_json,
       seq,
-      now,
+      timestamp,
     );
-    return cid;
+    return captureId;
   });
 }
 
-export const mapCapture = ({ provenance_json, ...rest }: SqlRow) => ({
-  ...rest,
-  provenance:
-    typeof provenance_json === "string" ? JSON.parse(provenance_json) : null,
-});
-export const readCaptures = (sql: SqlReader, tid: string, snap?: number) =>
-  all(
+export function mapCaptureRow(row: SqlRow): Record<string, unknown> {
+  const { provenance_json: provenanceJson, ...captureFields } = row;
+  return {
+    ...captureFields,
+    provenance:
+      typeof provenanceJson === "string" ? JSON.parse(provenanceJson) : null,
+  };
+}
+
+export function readThreadCaptures(
+  sql: SqlReader,
+  threadId: string,
+  snapshotSeq?: number,
+): Record<string, unknown>[] {
+  const cutoffSeq = snapshotSeq ?? null;
+  return queryAll(
     sql,
-    `SELECT ${captureCols} FROM captures c JOIN blobs b ON b.digest=c.digest WHERE c.thread_id=? AND (? IS NULL OR c.seq<=?) ORDER BY c.seq ASC`,
-    tid,
-    snap ?? null,
-    snap ?? null,
-  ).map(mapCapture);
+    `SELECT ${CAPTURE_SELECT_COLUMNS} FROM captures c JOIN blobs b ON b.digest=c.digest WHERE c.thread_id=? AND (? IS NULL OR c.seq<=?) ORDER BY c.seq ASC`,
+    threadId,
+    cutoffSeq,
+    cutoffSeq,
+  ).map(mapCaptureRow);
+}

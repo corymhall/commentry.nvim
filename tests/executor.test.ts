@@ -132,9 +132,16 @@ test("app exposes single-owner requirements and exact 16 unversioned tools", asy
     const reqs = await h.invoke({ operation: "requirements" });
     assert.deepEqual(reqs.accounts?.user ?? {}, {});
     const catalog = await h.invoke({ operation: "inspect" });
-    const names = (catalog.tools as { name: string }[])
-      .map((t) => t.name)
-      .sort();
+    const tools = catalog.tools as {
+      name: string;
+      outputSchema?: {
+        type?: string;
+        properties?: Record<string, Record<string, unknown>>;
+        required?: string[];
+        additionalProperties?: boolean;
+      };
+    }[];
+    const names = tools.map((t) => t.name).sort();
     assert.deepEqual(names, [
       "deliveries.ack",
       "deliveries.cancel",
@@ -154,6 +161,59 @@ test("app exposes single-owner requirements and exact 16 unversioned tools", asy
       "threads.resolve",
     ]);
     assert.ok(names.every((n) => !n.includes("v2")));
+
+    const byName = new Map(tools.map((tool) => [tool.name, tool]));
+    for (const tool of tools) {
+      assert.ok(
+        tool.outputSchema,
+        `${tool.name} must advertise an explicit outputSchema`,
+      );
+      assert.equal(tool.outputSchema.type, "object", tool.name);
+      assert.equal(tool.outputSchema.additionalProperties, false, tool.name);
+      const propertyEntries = Object.entries(
+        tool.outputSchema.properties ?? {},
+      );
+      assert.ok(propertyEntries.length > 0, `${tool.name} has properties`);
+      assert.ok(
+        Array.isArray(tool.outputSchema.required) &&
+          tool.outputSchema.required.length > 0,
+        `${tool.name} has required output fields`,
+      );
+      for (const [propName, propSchema] of propertyEntries) {
+        assert.ok(
+          Object.keys(propSchema).length > 0,
+          `${tool.name}.outputSchema.properties.${propName} must not be empty`,
+        );
+      }
+    }
+
+    assert.deepEqual(byName.get("inbox.sync")?.outputSchema?.required, [
+      "unchanged",
+      "cursor",
+    ]);
+    assert.deepEqual(byName.get("inbox.thread")?.outputSchema?.required, [
+      "thread",
+      "messages",
+      "captures",
+      "snapshot",
+    ]);
+    assert.deepEqual(byName.get("threads.create")?.outputSchema?.required, [
+      "cursor",
+    ]);
+    assert.deepEqual(byName.get("deliveries.get")?.outputSchema?.required, [
+      "delivery",
+      "thread",
+      "messages",
+      "captures",
+    ]);
+    assert.deepEqual(byName.get("deliveries.finish")?.outputSchema?.required, [
+      "delivery_id",
+      "thread_id",
+      "generation",
+      "state",
+      "message",
+      "cursor",
+    ]);
   } finally {
     h.close();
   }
