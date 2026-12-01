@@ -10,23 +10,24 @@ local function run()
   local deliveries = root .. "/deliveries.log"
   local mcp_log = root .. "/mcp.log"
   local trace = root .. "/mcp.trace"
-  local claim_gate = root .. "/hold-claim"
+  local send_gate = root .. "/hold-send"
   local approval = root .. "/mcp-approval"
   local settle_file = root .. "/settle.json"
   local settle_prompt = "Finish the isolated thread"
   local settled_reply = "Reply from the settled turn"
+  local binary = repo .. "/bin/commentry"
   local executor = repo .. "/tests/fixtures/executor"
   local env = {
     PATH = repo .. "/tests/fixtures:" .. vim.env.PATH,
     PI_CODING_AGENT_DIR = root .. "/pi",
     COMMENTRY_TEST_EXECUTOR = "1",
-    COMMENTRY_EXECUTABLE = repo .. "/bin/commentry",
+    COMMENTRY_EXECUTABLE = binary,
     COMMENTRY_INBOX_DIR = root .. "/runtime",
-    COMMENTRY_V2_FIXTURE_DB = root .. "/workspace.sqlite",
-    COMMENTRY_V2_FIXTURE_MCP_LOG = mcp_log,
-    COMMENTRY_V2_FIXTURE_MCP_TRACE = trace,
-    COMMENTRY_V2_FIXTURE_CLAIM_GATE = claim_gate,
-    COMMENTRY_V2_FIXTURE_MCP_APPROVAL = approval,
+    COMMENTRY_FIXTURE_DB = root .. "/workspace.sqlite",
+    COMMENTRY_FIXTURE_MCP_LOG = mcp_log,
+    COMMENTRY_FIXTURE_MCP_TRACE = trace,
+    COMMENTRY_FIXTURE_SEND_GATE = send_gate,
+    COMMENTRY_FIXTURE_MCP_APPROVAL = approval,
     XDG_STATE_HOME = root .. "/state",
     NVIM_APPNAME = "nvim",
     REX_SESSION = "",
@@ -50,67 +51,45 @@ local function run()
     assert(reply.ok, vim.inspect(reply.error))
     return reply.value
   end
-  local scope = fixture({ "setup" })
-  local bind_script = root .. "/bind.lua"
-  vim.fn.writefile({
-    "vim.opt.rtp:prepend(arg[1])",
-    'assert(require("commentry.inbox.v2").bind(arg[2], vim.json.decode(arg[3])))',
-  }, bind_script)
-  local function bind(selected)
-    local result = vim
-      .system({
-        vim.v.progpath,
-        "--headless",
-        "-u",
-        "NONE",
-        "-i",
-        "NONE",
-        "-l",
-        bind_script,
-        repo,
-        root,
-        vim.json.encode(selected),
-      }, {
+  local function cli(args)
+    local outcome = vim
+      .system(vim.list_extend({ binary }, args), {
         cwd = root,
-        env = vim.tbl_extend("force", env, {
-          COMMENTRY_V2_FIXTURE_MCP_LOG = "",
-          COMMENTRY_V2_FIXTURE_MCP_TRACE = "",
-        }),
+        env = env,
         text = true,
       })
       :wait(10000)
-    assert(result.code == 0, result.stderr)
+    assert(outcome.code == 0, outcome.stderr .. outcome.stdout)
+    local reply = vim.json.decode(outcome.stdout)
+    assert(reply.ok, vim.inspect(reply.error))
+    return reply.result
   end
-  bind(scope)
+  fixture({ "setup" })
+  local scope = cli({ "scope", "--project", root })
+  local function api(route, input)
+    local result = fixture({ "call", "tools.commentry." .. route }, input)
+    assert(result.ok, vim.inspect(result.error))
+    return result.value
+  end
+
   local ids = {}
   for _, row in ipairs({
     { "Alpha Card", "Review the alpha plan" },
     { "Beta Card", "**Review the beta plan**\n\n- Confirm the dependencies." },
   }) do
-    local result = fixture(
-      { "call", "tools.commentry.v2.threads.create" },
-      vim.tbl_extend("error", scope, {
-        key = row[1],
-        title = row[1],
-        message = { body = row[2] },
-      })
-    )
-    assert(result.ok, vim.inspect(result.error))
-    ids[row[1]] = result.value.id
-  end
-  local function api(route, input)
-    local result = fixture(
-      { "call", "tools.commentry.v2." .. route },
-      vim.tbl_extend("error", { workspace = scope.workspace }, input)
-    )
-    assert(result.ok, vim.inspect(result.error))
-    return result.value
+    local created = api("threads.create", {
+      checkout = scope.checkout,
+      key = row[1],
+      title = row[1],
+      body = row[2],
+    })
+    ids[row[1]] = created.thread.id
   end
 
   local helper = root .. "/capture-main.ts"
-  local capture = [[import { appendFileSync, readFileSync } from "node:fs";
+  local capture = [[import { execFileSync } from "node:child_process";
+import { appendFileSync, readFileSync } from "node:fs";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
-import { callExecutor } from ]] .. vim.json.encode(repo .. "/integrations/pi/executor.ts") .. [[;
 export default function (pi) {
   pi.registerProvider("commentry-smoke", {
     api: "commentry-smoke", apiKey: "offline", baseUrl: "http://127.0.0.1:1",
@@ -127,7 +106,7 @@ export default function (pi) {
     },
   });
   pi.on("input", (event) => {
-    if (event.source === "extension" && event.text.startsWith("COMMENTRY_BATCH_V2\n")) {
+    if (event.source === "extension" && event.text.startsWith("COMMENTRY_BATCH\n")) {
       appendFileSync(]] .. vim.json.encode(deliveries) .. [[, event.text.split("\n").at(-1) + "\n");
       return { action: "handled" };
     }
@@ -135,9 +114,11 @@ export default function (pi) {
     appendFileSync(]] .. vim.json.encode(main_log) .. [[, event.text + "\n");
     return { action: "handled" };
   });
-  pi.on("agent_before_settle", async (_event, ctx) => {
-    const input = JSON.parse(readFileSync(]] .. vim.json.encode(settle_file) .. [[, "utf8"));
-    await callExecutor(ctx.cwd, "v2.requests.finish", input);
+  pi.on("agent_before_settle", () => {
+    const input = readFileSync(]] .. vim.json.encode(settle_file) .. [[, "utf8");
+    const raw = execFileSync(]] .. vim.json.encode(executor) .. [[, ["call", "tools.commentry.deliveries.finish", "--input-file", "-"], { encoding: "utf8", input });
+    const reply = JSON.parse(raw);
+    if (!reply.execution?.ok || !reply.execution?.value?.ok) throw new Error(raw);
   });
 }]]
   vim.fn.writefile(vim.split(capture, "\n", { plain = true }), helper)
@@ -269,18 +250,18 @@ export default function (pi) {
   send("Main after Escape\r")
   submitted("Main after Escape")
 
-  local lists, histories = calls("v2.inbox.open", false), calls("v2.messages.recent")
+  local lists, histories = calls("inbox.sync", false), calls("inbox.thread")
   send(click("Beta Card"))
   visible("Review the beta plan")
   visible("Confirm the dependencies.")
   assert(not column("**Review the beta plan**"), "The conversation did not render Markdown")
-  assert(calls("v2.inbox.open", false) == lists, "Opening a known thread reloaded the catalog")
-  assert(calls("v2.messages.recent") == histories + 1, "Uncached navigation did not fetch just its history")
+  assert(calls("inbox.sync", false) == lists, "Opening a known thread reloaded the catalog")
+  assert(calls("inbox.thread") == histories + 1, "Uncached navigation did not fetch just its history")
   visible("Alpha Card")
   send(click("Alpha Card"))
   visible("Review the alpha plan")
   assert(not vim.wait(250, function()
-    return calls("v2.inbox.open", false) ~= lists or calls("v2.messages.recent") ~= histories + 1
+    return calls("inbox.sync", false) ~= lists or calls("inbox.thread") ~= histories + 1
   end, 20), "Returning to a cached thread issued another read")
   send(f8)
   visible("F8 Cards")
@@ -301,17 +282,23 @@ export default function (pi) {
   send("r\r")
   visible("Saved and ready to send")
 
-  local request = api("requests.send", { key = "settle-send", thread_id = ids["Alpha Card"], mode = "queue" })
-  local claim = api("requests.claim", { key = "settle-claim", request_id = request.id, lease_ms = 60000 })
+  local sent = api("deliveries.send", {
+    key = "settle-send",
+    thread_id = ids["Alpha Card"],
+    mode = "queue",
+    target_session = "smoke-session",
+  })
+  local settle_item = sent.items[1]
   local finish = {
-    workspace = scope.workspace,
     key = "settle-finish",
-    attempt_id = claim.attempt.id,
+    delivery_id = settle_item.delivery_id,
+    generation = settle_item.generation,
     body = settled_reply,
+    harness = "pi",
   }
   vim.fn.writefile({ vim.json.encode(finish) }, settle_file)
   send("f")
-  visible("Claimed")
+  visible("Sent")
   send(click(settle_prompt, #settle_prompt) .. "\r")
   visible(settled_reply)
   send("/threads close\r")
@@ -322,21 +309,21 @@ export default function (pi) {
   visible("Beta Card")
   send(click("Beta Card"))
   visible("Review the beta plan")
-  vim.fn.writefile({}, claim_gate)
-  local claims = calls("v2.requests.claim_batch")
+  vim.fn.writefile({}, send_gate)
+  local sends = calls("deliveries.send")
   send("s")
-  wait("The Beta claim did not start", function()
-    return calls("v2.requests.claim_batch") > claims
+  wait("The Beta send did not start", function()
+    return calls("deliveries.send") > sends
   end)
   send(f8)
   visible("F8 Cards")
   send("/threads close\r")
-  wait("The view did not close while the claim was pending", function()
+  wait("The view did not close while the send was pending", function()
     return not column("Commentry Cards")
   end)
-  vim.fn.delete(claim_gate)
+  vim.fn.delete(send_gate)
   visible("submitted to this Pi session")
-  wait("Pi did not receive the actual v2 notification", function()
+  wait("Pi did not receive the COMMENTRY_BATCH notification", function()
     return vim.uv.fs_stat(deliveries) ~= nil
   end)
   local log = vim.fn.readfile(deliveries)
@@ -344,15 +331,25 @@ export default function (pi) {
   local delivered = vim.json.decode(log[1]).items
   assert(#delivered == 1 and delivered[1].thread_id == ids["Beta Card"])
   local item = delivered[1]
-  local function request()
-    return api("requests.get", { request_id = item.request_id })
+  local function delivery()
+    return api("deliveries.get", { delivery_id = item.delivery_id }).delivery
   end
-  assert(request().attempt.received_at == vim.NIL, "Native acceptance is not agent acknowledgement")
-  assert(request().attempt.id == item.attempt_id)
-  api("requests.acknowledge", { key = "smoke-beta-fetch", attempt_id = item.attempt_id })
-  assert(type(request().attempt.received_at) == "number")
-  api("requests.finish", { key = "smoke-beta-finish", attempt_id = item.attempt_id, body = "Beta answer from notice" })
-  assert(request().state == "completed")
+  assert(delivery().state == "sent", "Native acceptance is not agent acknowledgement")
+  assert(delivery().generation == item.generation)
+  api("deliveries.ack", {
+    key = "smoke-beta-ack",
+    delivery_id = item.delivery_id,
+    generation = item.generation,
+  })
+  assert(delivery().state == "working")
+  api("deliveries.finish", {
+    key = "smoke-beta-finish",
+    delivery_id = item.delivery_id,
+    generation = item.generation,
+    body = "Beta answer from notice",
+    harness = "pi",
+  })
+  assert(delivery().state == "completed")
   send("/threads cards\r")
   visible("Beta Card")
   send(f8)
@@ -399,8 +396,13 @@ export default function (pi) {
   wait("Expected Escape to close the fullscreen Inbox", function()
     return not column("Commentry Inbox")
   end)
-  local other = api("projects.create", { key = "other-pi-binding", name = "Other workspace project" })
-  bind({ workspace = scope.workspace, project_id = other.id })
+  local other = api("threads.create", {
+    checkout = { repo_key = "other-repo", worktree_key = "other-wt", name = "Other workspace project" },
+    key = "other-pi-binding",
+    title = "Other",
+    body = "Other project thread",
+  })
+  cli({ "scope", "bind", "--project", root, "--project-id", other.project_id })
   send("/threads inbox\r")
   visible("Commentry Inbox")
   send("n")
@@ -414,7 +416,7 @@ export default function (pi) {
   wait("Expected Escape to close the other inbox", function()
     return not column("Commentry Inbox")
   end)
-  bind(scope)
+  cli({ "scope", "unbind", "--project", root })
   send("/threads inbox\r")
   visible("Commentry Inbox")
   send("n")
@@ -431,6 +433,7 @@ export default function (pi) {
   send("/threads inbox\r")
   visible("Commentry Inbox")
   visible("Enter Open")
+  visible("Beta Card")
   assert(not column("UTC"), "The compact catalog should not display conversation history")
   send("\r")
   visible("Back to list")

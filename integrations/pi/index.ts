@@ -3,120 +3,21 @@ import type {
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { existsSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
-import { startReceiver } from "./receiver.ts";
-import {
-  ExecutorClient,
-  type ExecutorAnswer,
-  type ExecutorPrompt,
-} from "./executor-client.ts";
-import type { Layout } from "./threads.ts";
-import { ThreadCache } from "./thread-cache.ts";
-import { localThreads, Workspace } from "./workspace.ts";
+import { ExecutorClient, promptExecutor } from "./executor-client.ts";
 import {
   callCommentry,
-  callExecutor,
+  checkoutScope,
+  executable,
   operations,
-  runJSON,
-  type CheckoutScope,
+  scopeFilter,
 } from "./executor.ts";
+import { startReceiver } from "./receiver.ts";
+import { ThreadCache } from "./thread-cache.ts";
+import type { Layout } from "./threads.ts";
+import { localThreads, Workspace } from "./workspace.ts";
 
 const briefing =
-  "The Commentry tool is available for this checkout. The deployed Commentry skill documents the v2 API and the protocol for COMMENTRY_BATCH_V2 deliveries.";
-
-function executable() {
-  const installed = join(homedir(), ".local/bin/commentry");
-  return (
-    process.env.COMMENTRY_EXECUTABLE ??
-    (existsSync(installed) ? installed : "commentry")
-  );
-}
-
-async function runLocal<T>(cwd: string, args: string[]) {
-  const { reply, failure } = await runJSON(executable(), args, cwd);
-  const response = reply as { ok?: boolean; result?: T; error?: string } | null;
-  if (failure || !response?.ok) {
-    throw new Error(
-      response?.error || failure || "Local Commentry command failed",
-    );
-  }
-  return response.result as T;
-}
-
-async function checkoutScope(cwd: string, project: string, provision = false) {
-  const scope = await runLocal<CheckoutScope>(cwd, [
-    "scope",
-    "--project",
-    project,
-    ...(provision ? ["--provision"] : []),
-  ]);
-  return {
-    ...scope,
-    worktree_id: scope.worktree_id ?? scope.checkout?.worktree_key,
-  };
-}
-
-async function promptExecutor(
-  ctx: ExtensionContext,
-  prompt: ExecutorPrompt,
-  signal: AbortSignal,
-): Promise<ExecutorAnswer> {
-  if (signal.aborted) return { action: "cancel" };
-  if (prompt.approvalUrl) {
-    const resume = await ctx.ui.confirm(
-      "Executor browser review",
-      `${prompt.message}\n${prompt.approvalUrl}\nContinue after responding in the browser.`,
-      { signal },
-    );
-    return { action: resume ? "accept" : "cancel" };
-  }
-  if (prompt.kind === "approval") {
-    const choice = await ctx.ui.select(prompt.message, ["Decline", "Approve"], {
-      signal,
-      blockedKind: "permission",
-    });
-    return {
-      action:
-        choice === "Approve"
-          ? "accept"
-          : choice === "Decline"
-            ? "decline"
-            : "cancel",
-    };
-  }
-  const fields = prompt.fields.length ? ` (${prompt.fields.join(", ")})` : "";
-  for (;;) {
-    const text = await ctx.ui.input(
-      `${prompt.message}\nEnter a JSON object${fields}:`,
-      "{}",
-      { signal },
-    );
-    if (text === undefined) return { action: "cancel" };
-    try {
-      const content = JSON.parse(text) as ExecutorAnswer["content"];
-      if (
-        content &&
-        typeof content === "object" &&
-        !Array.isArray(content) &&
-        Object.values(content).every(
-          (value) =>
-            ["string", "number", "boolean"].includes(typeof value) ||
-            (Array.isArray(value) &&
-              value.every((item) => typeof item === "string")),
-        )
-      )
-        return { action: "accept", content };
-    } catch {
-      /* The prompt accepts JSON only. */
-    }
-    ctx.ui.notify(
-      "Enter a JSON object with scalar values or lists of strings.",
-      "warning",
-    );
-  }
-}
+  "The Commentry tool is available for this checkout. The deployed Commentry skill documents the Commentry API and the protocol for COMMENTRY_BATCH deliveries.";
 
 type Location = { project: string; directory: string };
 
@@ -127,7 +28,7 @@ export default function commentry(pi: ExtensionAPI) {
   let briefed = false;
   let layout: Layout = "inbox";
   let reviewLifetime: AbortController | undefined;
-  let threadsExecutor: ExecutorClient | undefined;
+  let executorClient: ExecutorClient | undefined;
   let suspendReview: (() => () => void) | undefined;
   let threadData:
     { binding: string; workspace: Workspace; cache: ThreadCache } | undefined;
@@ -135,20 +36,40 @@ export default function commentry(pi: ExtensionAPI) {
   let tracked = new Set<string>();
   const reviews = new Map<string, ReturnType<typeof localThreads>>();
   const threadEntry = "commentry-pi-thread";
+
   const submitToPi = (text: string, mode: "queue" | "steer") =>
     pi.sendUserMessage(text, {
       deliverAs: mode === "queue" ? "followUp" : "steer",
       expandPromptTemplates: false,
     });
 
+  function getExecutor(ctx: ExtensionContext) {
+    return (executorClient ??= new ExecutorClient(
+      ctx.cwd,
+      async (prompt, signal) => {
+        const viewSignal = reviewLifetime?.signal;
+        const promptSignal = viewSignal
+          ? AbortSignal.any([signal, viewSignal])
+          : signal;
+        const restore = suspendReview?.();
+        try {
+          return await promptExecutor(current ?? ctx, prompt, promptSignal);
+        } finally {
+          restore?.();
+        }
+      },
+      executable(),
+    ));
+  }
+
   pi.registerTool({
     name: "commentry",
     label: "Commentry",
     description:
-      "Read and write conversations in the current Commentry worktree. List accepts after_id and limit; read accepts thread_id and paged message history; pass history.snapshot and history.cursor as snapshot and after for the next page. Create uses title/body/key; reply uses thread_id/body/key. Use a durable key for writes. For publication and evidence, read the Commentry skill. For delivered requests always use the supplied workspace and attempt through Executor, including fetch, acknowledgement and finish.",
+      "Read and write conversations in the current Commentry worktree. Actions: list (inbox.sync), read (inbox.thread with thread_id and optional snapshot), create (single title/body or batch items, with durable key), reply (thread_id/body/key), resolve (thread_id/resolved/key), read_state (thread_id/seen_seq or unread/key). For captures, batch publication, and COMMENTRY_BATCH deliveries, read the Commentry skill and call deliveries.get, deliveries.ack, and deliveries.finish through Executor.",
     defaultActive: false,
     parameters: Type.Object({
-      action: Type.Union(operations.map((value) => Type.Literal(value))),
+      action: Type.Union(operations.map((v) => Type.Literal(v))),
       input: Type.Record(Type.String(), Type.Unknown()),
     }),
     async execute(_id, params, signal, _update, ctx) {
@@ -159,14 +80,10 @@ export default function commentry(pi: ExtensionAPI) {
       ) {
         throw new Error("Commentry is not connected for this session");
       }
-      const scope = await checkoutScope(
-        ctx.cwd,
-        location.project,
-        ["create", "publish"].includes(params.action),
-      );
+      const scope = await checkoutScope(ctx.cwd, location.project, signal);
       if (current !== ctx) throw new Error("The active Pi session changed");
       const result = await callCommentry(
-        ctx.cwd,
+        getExecutor(ctx).call,
         scope,
         params.action,
         params.input,
@@ -187,30 +104,29 @@ export default function commentry(pi: ExtensionAPI) {
     tracked = new Set(
       ctx.sessionManager
         .getEntries()
-        .flatMap((entry) =>
-          entry.type === "custom" &&
-          entry.customType === threadEntry &&
-          typeof entry.data === "string"
-            ? [entry.data]
+        .flatMap((e) =>
+          e.type === "custom" &&
+          e.customType === threadEntry &&
+          typeof e.data === "string"
+            ? [e.data]
             : [],
         ),
     );
-    if (!ctx.hasUI) return; // A one-shot run cannot receive later notifications.
-    const warn = (error: unknown) =>
+    const prior = receiver;
+    receiver = undefined;
+    await prior?.close();
+    if (current !== ctx || !ctx.hasUI) return;
+    const warn = (e: unknown) =>
       ctx.ui.notify(
-        `Commentry: ${error instanceof Error ? error.message : String(error)}`,
+        `Commentry: ${e instanceof Error ? e.message : String(e)}`,
         "warning",
       );
     try {
-      const local = await runLocal<Location>(ctx.cwd, [
-        "context",
-        "--project",
-        ctx.cwd,
-      ]);
+      const local = await checkoutScope(ctx.cwd, ctx.cwd);
       // Backend availability must not prevent local delivery to this session.
       if (current !== ctx) return;
-      const session = process.env.REX_SESSION,
-        block = process.env.REX_BLOCK;
+      const session = process.env.REX_SESSION;
+      const block = process.env.REX_BLOCK;
       if (session && block) {
         try {
           const opened = await startReceiver(
@@ -221,10 +137,11 @@ export default function commentry(pi: ExtensionAPI) {
               directory: local.directory,
             },
             (text, mode) => {
-              if (current !== ctx)
+              if (current !== ctx) {
                 throw new Error(
                   "The active Pi session changed before submission",
                 );
+              }
               submitToPi(text, mode);
             },
           );
@@ -239,9 +156,12 @@ export default function commentry(pi: ExtensionAPI) {
           warn(error);
         }
       }
-      await callExecutor(ctx.cwd, "v2.workspaces.list", { limit: 1 });
+      await getExecutor(ctx).call("inbox.sync", {
+        ...scopeFilter(local),
+        limit: 1,
+      });
       if (current !== ctx) return;
-      location = local;
+      location = { project: local.project, directory: local.directory };
       pi.setActiveTools([...new Set([...pi.getActiveTools(), "commentry"])]);
       ctx.ui.setStatus(
         "commentry",
@@ -256,6 +176,7 @@ export default function commentry(pi: ExtensionAPI) {
       warn(error);
     }
   });
+
   pi.on("before_agent_start", () => {
     if (!location || briefed) return;
     briefed = true;
@@ -267,17 +188,19 @@ export default function commentry(pi: ExtensionAPI) {
       },
     };
   });
+
   pi.on("agent_settled", () => {
     reviewEvents.dispatchEvent(new Event("settled"));
   });
+
   pi.on("session_shutdown", async () => {
     current = undefined;
     location = undefined;
     reviewLifetime?.abort();
     reviewLifetime = undefined;
     suspendReview = undefined;
-    const executor = threadsExecutor;
-    threadsExecutor = undefined;
+    const executor = executorClient;
+    executorClient = undefined;
     threadData = undefined;
     const opened = receiver;
     receiver = undefined;
@@ -291,48 +214,28 @@ export default function commentry(pi: ExtensionAPI) {
   ) {
     try {
       const session = ctx.sessionManager.getSessionId();
-      const project =
-        location?.project ??
-        (await runLocal<Location>(ctx.cwd, ["context", "--project", ctx.cwd]))
-          .project;
+      const scope = await checkoutScope(
+        ctx.cwd,
+        location?.project ?? ctx.cwd,
+        lifetime.signal,
+      );
       if (lifetime.signal.aborted) return;
-      const resolved = await checkoutScope(ctx.cwd, project);
-      const { workspace, project_id } = resolved;
-      if (!workspace || !project_id)
-        throw new Error(
-          "No threads saved yet. Create a thread with the commentry tool or Neovim first.",
-        );
-      const scope = { ...resolved, workspace, project_id };
       const { showThreads } = await import("./threads.ts");
       if (lifetime.signal.aborted) return;
-      const executor = (threadsExecutor ??= new ExecutorClient(
-        ctx.cwd,
-        async (prompt, signal) => {
-          const viewSignal = reviewLifetime?.signal;
-          const promptSignal = viewSignal
-            ? AbortSignal.any([signal, viewSignal])
-            : signal;
-          const restore = suspendReview?.();
-          try {
-            return await promptExecutor(ctx, prompt, promptSignal);
-          } finally {
-            restore?.();
-          }
-        },
-        executable(),
-      ));
+      const executor = getExecutor(ctx);
       const binding = JSON.stringify([
-        scope.workspace,
-        scope.project_id,
-        scope.worktree_id,
-        scope.identity,
+        scope.override?.project_id ?? scope.checkout.repo_key,
+        scope.override?.project_id
+          ? (scope.override.worktree_id ?? null)
+          : scope.checkout.worktree_key,
       ]);
-      if (threadData?.binding !== binding)
+      if (threadData?.binding !== binding) {
         threadData = {
           binding,
           workspace: new Workspace(scope, session, executor.call),
           cache: new ThreadCache(),
         };
+      }
       const review = reviews.get(binding) ?? {
         ...localThreads(tracked),
         tracked,
@@ -346,18 +249,21 @@ export default function commentry(pi: ExtensionAPI) {
           ctx,
           local: review,
           track(id) {
-            if (current?.sessionManager.getSessionId() === session)
+            if (current?.sessionManager.getSessionId() === session) {
               pi.appendEntry(threadEntry, id);
+            }
           },
           reportOutsideView(message, failed) {
-            if (current?.sessionManager.getSessionId() === session)
+            if (current?.sessionManager.getSessionId() === session) {
               current.ui.notify(message, failed ? "error" : "info");
+            }
           },
           submit(prompt, mode) {
-            if (current?.sessionManager.getSessionId() !== session)
+            if (current?.sessionManager.getSessionId() !== session) {
               throw new Error(
                 "The active Pi session changed before submission",
               );
+            }
             return submitToPi(prompt, mode);
           },
         },
@@ -368,11 +274,12 @@ export default function commentry(pi: ExtensionAPI) {
         },
       );
     } catch (error) {
-      if (!lifetime.signal.aborted)
+      if (!lifetime.signal.aborted) {
         ctx.ui.notify(
           error instanceof Error ? error.message : String(error),
           "error",
         );
+      }
     } finally {
       if (reviewLifetime === lifetime) {
         suspendReview = undefined;
@@ -386,19 +293,18 @@ export default function commentry(pi: ExtensionAPI) {
       "Show or close Commentry threads: /threads [inbox|cards|close]",
     async handler(args, ctx) {
       if (ctx.mode !== "tui") return;
-      const requested = args.trim();
-      if (requested === "close") {
+      const req = args.trim();
+      if (req === "close") {
         reviewLifetime?.abort();
         reviewLifetime = undefined;
         suspendReview = undefined;
         return;
       }
-      if (requested && requested !== "inbox" && requested !== "cards") {
+      if (req && req !== "inbox" && req !== "cards") {
         ctx.ui.notify("Use /threads [inbox|cards|close]", "warning");
         return;
       }
-      const view =
-        requested === "inbox" || requested === "cards" ? requested : layout;
+      const view = req === "inbox" || req === "cards" ? req : layout;
       if (reviewLifetime && layout === view) return;
       reviewLifetime?.abort();
       suspendReview = undefined;
@@ -406,27 +312,6 @@ export default function commentry(pi: ExtensionAPI) {
       reviewLifetime = new AbortController();
       // Pi waits for slash commands before processing the next Main submission.
       void runReview(ctx, view, reviewLifetime);
-    },
-  });
-  pi.registerCommand("commentry", {
-    description: "Open the current project's Commentry inbox in Neovim",
-    handler: async (_args, ctx) => {
-      try {
-        if (!location)
-          throw new Error(
-            "Connect to Executor with executor login --host ORIGIN, then reload this Pi session",
-          );
-        await runLocal(ctx.cwd, [
-          "--directory",
-          location.directory,
-          "rex",
-          "inbox",
-          "--project",
-          location.project,
-        ]);
-      } catch (error) {
-        ctx.ui.notify(String(error), "error");
-      }
     },
   });
 }

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, stat } from "node:fs/promises";
+import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import { startReceiver, socketPath } from "../integrations/pi/receiver.ts";
 
@@ -43,7 +43,7 @@ test("native receiver validates session identity, uses queue/steer and releases 
     const input = {
       ...identity,
       mode: "queue",
-      text: "COMMENTRY_BATCH_V2\nA user followup",
+      text: "COMMENTRY_BATCH\nA user followup",
     };
     assert.equal(
       (
@@ -127,4 +127,27 @@ test("native receiver reports API rejection without claiming submission", async 
     await receiver.close();
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("native receiver unlinks stale socket files on startup and removes socket on close", async () => {
+  const root = await mkdtemp("/tmp/commentry-pi-stale-");
+  const identity = {
+    target: "rex/pane/789",
+    session: "session-stale",
+    project: "/project",
+    directory: "/data",
+  };
+  const sock = socketPath(identity.target, root);
+  await writeFile(sock, "stale");
+  const receiver = await startReceiver(identity, () => {}, root);
+  try {
+    assert.equal(
+      (await call(receiver.path, "GET", "/status")).body.session,
+      "session-stale",
+    );
+  } finally {
+    await receiver.close();
+  }
+  await assert.rejects(stat(sock), { code: "ENOENT" });
+  await rm(root, { recursive: true, force: true });
 });

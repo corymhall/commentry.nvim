@@ -120,15 +120,15 @@ test("keeps one bridge across overlapping reads and cancels only the aborted rea
   const { client, wire } = await fixture(t);
   const stop = new AbortController();
   const pending = assert.rejects(
-    client.call("v2.threads.list", { hold: true }, stop.signal),
+    client.call("inbox.sync", { hold: true }, stop.signal),
     /View closed/,
   );
-  const live = await client.call<Observed>("v2.members.me", {
+  const live = await client.call<Observed>("inbox.thread", {
     workspace: "scope",
   });
   stop.abort(new Error("View closed"));
   await pending;
-  const later = await client.call<Observed>("v2.threads.list", {
+  const later = await client.call<Observed>("inbox.sync", {
     project_id: "project",
   });
   assert.deepEqual(live.input, { workspace: "scope" });
@@ -145,20 +145,19 @@ test("keeps one bridge across overlapping reads and cancels only the aborted rea
     ),
   );
   await client.close();
-  await assert.rejects(client.call("v2.threads.list", {}), /closed/);
+  await assert.rejects(client.call("inbox.sync", {}), /closed/);
 });
 
 test("reports an interrupted write without replay and reconnects for a later call", async (t) => {
   const { client, wire } = await fixture(t);
   await assert.rejects(
-    client.call("v2.messages.post", { key: "write", drop: true }),
+    client.call("threads.reply", { key: "write", drop: true }),
     /disconnected.*inspect the inbox/,
   );
-  const recovered = await client.call<Observed>("v2.threads.list", {});
+  const recovered = await client.call<Observed>("inbox.sync", {});
   const packets = await wire();
   const writes = packets.filter(
-    (p) =>
-      p.params?.arguments?.calls?.path === "tools.commentry.v2.messages.post",
+    (p) => p.params?.arguments?.calls?.path === "tools.commentry.threads.reply",
   );
   assert.equal(writes.length, 1);
   assert.notEqual(writes[0].pid, recovered.pid);
@@ -181,7 +180,7 @@ test(
       return { action: "cancel" };
     });
     const pending = assert.rejects(
-      client.call("v2.messages.post", {
+      client.call("threads.reply", {
         pause: "browser",
         key: "pending-write",
       }),
@@ -189,12 +188,12 @@ test(
     );
     const signal = await prompt;
     await assert.rejects(
-      client.call("v2.members.me", { drop: true }),
+      client.call("inbox.sync", { drop: true }),
       /disconnected/,
     );
     await pending;
     assert.equal(signal.aborted, true);
-    await client.call("v2.members.me", {});
+    await client.call("inbox.sync", {});
     const calls = (await wire()).filter((p) => p.method === "tools/call");
     assert.deepEqual(
       calls.map((p) => p.params.name),
@@ -217,14 +216,14 @@ test("resumes the saved approval on the original bridge and handles native input
       ? { action: "accept", content: { label: "provided" } }
       : { action: "accept" };
   });
-  assert.deepEqual(await client.call("v2.messages.post", { pause: "model" }), {
+  assert.deepEqual(await client.call("threads.reply", { pause: "model" }), {
     action: "accept",
   });
   assert.equal(
-    await client.call("v2.messages.post", { pause: "browser" }),
+    await client.call("threads.reply", { pause: "browser" }),
     "browser continuation",
   );
-  assert.deepEqual(await client.call("v2.messages.post", { native: true }), {
+  assert.deepEqual(await client.call("threads.reply", { native: true }), {
     action: "accept",
     content: { label: "provided" },
   });

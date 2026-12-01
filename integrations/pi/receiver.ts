@@ -2,7 +2,7 @@
 // keystrokes, or conversation state belong in this receiver.
 import { createServer, type IncomingMessage } from "node:http";
 import { createHash } from "node:crypto";
-import { mkdir, lstat, chmod } from "node:fs/promises";
+import { mkdir, lstat, chmod, unlink } from "node:fs/promises";
 import { join, dirname } from "node:path";
 
 export type Identity = {
@@ -89,9 +89,14 @@ export async function startReceiver(
       });
     }
   });
+  const removeSocket = () =>
+    unlink(path).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+    });
   server.requestTimeout = 5000;
   server.headersTimeout = 5000;
   try {
+    await removeSocket();
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
       server.listen(path, () => {
@@ -102,6 +107,7 @@ export async function startReceiver(
     await chmod(path, 0o600);
   } catch (error) {
     server.close();
+    await removeSocket().catch(() => {});
     throw error;
   }
   return {
@@ -110,9 +116,13 @@ export async function startReceiver(
       if (!alive) return;
       alive = false;
       server.closeAllConnections();
-      await new Promise<void>((resolve, reject) =>
-        server.close((error) => (error ? reject(error) : resolve())),
-      );
+      try {
+        await new Promise<void>((resolve, reject) =>
+          server.close((error) => (error ? reject(error) : resolve())),
+        );
+      } finally {
+        await removeSocket();
+      }
     },
   };
 }

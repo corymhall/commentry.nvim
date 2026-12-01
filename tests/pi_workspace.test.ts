@@ -1,94 +1,90 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import type { ExecutorCall } from "../integrations/pi/executor-client.ts";
+import type { CheckoutScope } from "../integrations/pi/executor.ts";
 import { ThreadCache } from "../integrations/pi/thread-cache.ts";
 import {
   batchNoticeBody,
-  defaultLeaseMs,
   type Thread,
   Workspace,
 } from "../integrations/pi/workspace.ts";
 
-const scope = {
-  workspace: "workspace",
-  project_id: "project",
-  identity: "identity",
+const scope: CheckoutScope = {
+  project: "/repo",
+  directory: "/state",
+  checkout: { repo_key: "repo-key", worktree_key: "wt-key", name: "repo" },
 };
+
 const thread = (id: string, values: Partial<Thread> = {}): Thread => ({
   id,
+  project_id: "proj-1",
+  worktree_id: "wt-1",
   title: id,
-  last_change: 13,
-  resolved: false,
-  pending: false,
+  status: "open",
+  author_kind: "human",
+  author_label: null,
+  seen_seq: 0,
+  last_seq: 13,
+  content_seq: 13,
+  origin_thread_id: null,
+  created_at: 1000,
   unread: false,
   unsent: true,
+  delivery: null,
   ...values,
 });
 
-function fixture(failClaim = "") {
-  const calls: { route: string; input: Record<string, unknown> }[] = [];
-  const workspace = new Workspace(
-    scope,
-    "runtime-1",
-    async <T>(route: string, input: Record<string, unknown>) => {
-      calls.push({ route, input });
-      assert.equal(input.workspace, scope.workspace);
-      assert.equal(input.identity, scope.identity);
-      const makeRequest = (id: string) => ({
-        id,
-        thread_id: id.replace("request-", ""),
-        recipient_session_id: id.endsWith("elsewhere") ? "other" : "session",
-        mode: "queue",
-        state: "open",
-        attempt: null,
-      });
-      let value: unknown;
-      switch (route) {
-        case "v2.sessions.register":
-          value = { id: "session" };
-          break;
-        case "v2.requests.send_batch":
-          value = {
-            items: (input.thread_ids as string[]).map((id) =>
-              id === "rejected"
-                ? { request_id: null, error: "known rejection" }
-                : { request_id: id === "elsewhere" ? null : `request-${id}` },
-            ),
-          };
-          break;
-        case "v2.requests.pending":
-          value = {
-            items: [
-              makeRequest("request-local"),
-              makeRequest("request-elsewhere"),
-            ],
-            cursor: 1,
-            has_more: false,
-          };
-          break;
-        case "v2.requests.claim_batch": {
-          const ids = input.request_ids as string[];
-          if (ids.includes(failClaim)) throw new Error("claim failed");
-          value = {
-            items: ids.map((id) => ({
-              thread_id: makeRequest(id).thread_id,
-              request_id: id,
-              attempt_id:
-                id === "request-claimed-elsewhere" ? null : `attempt-${id}`,
-            })),
-          };
-          break;
-        }
-        default:
-          throw new Error(`unexpected route ${route}`);
-      }
-      return value as T;
-    },
-  );
-  return { calls, workspace };
+function fixture(failThread = "") {
+  const calls: { tool: string; input: Record<string, unknown> }[] = [];
+  const call: ExecutorCall = async <T>(
+    tool: string,
+    input: Record<string, unknown>,
+  ) => {
+    calls.push({ tool, input });
+    assert.equal(input.repo_key, scope.checkout.repo_key);
+    assert.equal(input.worktree_key, scope.checkout.worktree_key);
+    if (tool === "deliveries.send") {
+      const ids = input.thread_ids as string[];
+      if (ids.includes(failThread)) throw new Error("send failed");
+      const items = ids
+        .filter((id) => id !== "skipped")
+        .map((id) => ({
+          thread_id: id,
+          delivery_id: `del-${id}`,
+          generation: 1,
+          state: "sent",
+          mode: input.mode,
+          target_session: input.target_session,
+        }));
+      const skipped_thread_ids = ids.filter((id) => id === "skipped");
+      return { items, skipped_thread_ids, cursor: 50 } as T;
+    }
+    if (tool === "deliveries.deliver_queued") {
+      const tid = input.thread_id as string;
+      return {
+        items:
+          tid === "queued-thread"
+            ? [
+                {
+                  thread_id: tid,
+                  delivery_id: "del-queued",
+                  generation: 2,
+                  state: "sent",
+                  mode: "queue",
+                  target_session: input.target_session,
+                },
+              ]
+            : [],
+        cursor: 51,
+      } as T;
+    }
+    throw new Error(`unexpected tool ${tool}`);
+  };
+  return { calls, workspace: new Workspace(scope, "pi-session-1", call) };
 }
 
-test("send all saves only ready threads and submits one batch to the current Pi session", async () => {
+test("send all saves only ready threads and submits one COMMENTRY_BATCH to the current Pi session", async () => {
   const { workspace, calls } = fixture();
   const signals: { mode: string; prompt: string }[] = [];
   const tracked: string[] = [];
@@ -96,11 +92,10 @@ test("send all saves only ready threads and submits one batch to the current Pi 
     [
       thread("a"),
       thread("b"),
-      thread("draft", { pending: true }),
-      thread("resolved", { resolved: true }),
+      thread("draft", { status: "draft" }),
+      thread("resolved", { status: "resolved" }),
       thread("sent", { unsent: false }),
       thread("a"),
-      thread("elsewhere"),
     ],
     "queue",
     (prompt, mode) => signals.push({ prompt, mode }),
@@ -111,53 +106,46 @@ test("send all saves only ready threads and submits one batch to the current Pi 
   assert.equal(signals.length, 1);
   assert.equal(signals[0]!.mode, "queue");
   const prompt = signals[0]!.prompt;
-  assert.match(prompt, /^COMMENTRY_BATCH_V2\n/);
-  assert.deepEqual(
-    JSON.parse(prompt.split("\n").at(-1)!).items,
-    ["a", "b"].map((id) => ({
+  assert.match(prompt, /^COMMENTRY_BATCH\n/);
+  assert.deepEqual(JSON.parse(prompt.split("\n").at(-1)!), {
+    items: ["a", "b"].map((id) => ({
       thread_id: id,
-      request_id: `request-${id}`,
-      attempt_id: `attempt-request-${id}`,
+      delivery_id: `del-${id}`,
+      generation: 1,
     })),
-  );
+  });
   assert.deepEqual(
-    calls.map((x) => x.route),
-    [
-      "v2.sessions.register",
-      "v2.requests.send_batch",
-      "v2.requests.claim_batch",
-    ],
+    calls.map((x) => x.tool),
+    ["deliveries.send"],
   );
-  assert.deepEqual(calls[1]?.input.thread_ids, ["a", "b", "elsewhere"]);
-  assert.equal(calls[1]?.input.recipient_session_id, "session");
-  assert.deepEqual(calls[2]?.input.request_ids, ["request-a", "request-b"]);
-  assert.equal(calls[2]?.input.exact_session, true);
+  assert.deepEqual(calls[0]?.input.thread_ids, ["a", "b"]);
+  assert.equal(calls[0]?.input.target_session, "pi-session-1");
+  assert.equal(calls[0]?.input.include_drafts, false);
 });
 
-test("an interrupted batch claim or uncertain Pi submission never replays a write", async () => {
-  const before = fixture("request-b");
+test("an interrupted send or uncertain Pi submission never replays a write", async () => {
+  const before = fixture("b");
   await assert.rejects(
     () =>
       before.workspace.send([thread("a"), thread("b")], "queue", () =>
-        assert.fail("do not submit a partial chunk"),
+        assert.fail("do not submit a failed chunk"),
       ),
-    /claim failed/,
+    /send failed/,
   );
-  assert.equal(before.calls.at(-1)?.route, "v2.requests.claim_batch");
-  assert.equal(before.calls.length, 3);
+  assert.equal(before.calls.length, 1);
   const after = fixture();
   await assert.rejects(
     () =>
       after.workspace.send([thread("a")], "queue", () => {
-        throw Error("lost acknowledgement");
+        throw new Error("lost acknowledgement");
       }),
     /Submission uncertain/,
   );
-  assert.equal(after.calls.length, 3);
+  assert.equal(after.calls.length, 1);
 });
 
-test("a failed later chunk does not discard the earlier submitted thread IDs", async () => {
-  const { workspace } = fixture("request-later");
+test("a failed later chunk preserves earlier submitted thread IDs", async () => {
+  const { workspace } = fixture("later");
   const first = Array.from({ length: 25 }, (_, i) => `ready-${i}`);
   const tracked: string[] = [];
   await assert.rejects(
@@ -172,14 +160,14 @@ test("a failed later chunk does not discard the earlier submitted thread IDs", a
   assert.deepEqual(tracked, first);
 });
 
-test("continues past a rejected item and a skipped claim into a later chunk", async () => {
+test("continues past skipped threads into a later chunk and reports skipped count", async () => {
   const { workspace } = fixture();
-  const ready = Array.from({ length: 24 }, (_, index) => `ready-${index}`);
+  const readyIds = Array.from({ length: 25 }, (_, i) => `ready-${i}`);
   const tracked: string[] = [];
   const batches: string[][] = [];
   await assert.rejects(
     workspace.send(
-      ["rejected", "claimed-elsewhere", ...ready].map((id) => thread(id)),
+      ["skipped", ...readyIds].map((id) => thread(id)),
       "queue",
       (prompt) =>
         batches.push(
@@ -189,78 +177,90 @@ test("continues past a rejected item and a skipped claim into a later chunk", as
         ),
       (id) => tracked.push(id),
     ),
-    /24 already submitted.*known rejection/,
+    /25 already submitted.*Skipped 1/,
   );
-  assert.deepEqual(batches, [ready.slice(0, 23), ready.slice(23)]);
-  assert.deepEqual(tracked, ready);
+  assert.deepEqual(batches, [readyIds.slice(0, 24), readyIds.slice(24)]);
+  assert.deepEqual(tracked, readyIds);
 });
 
-test("deliver saved claims only pending work already routed to this session", async () => {
+test("deliverQueued marks queued thread deliveries sent to this session", async () => {
   const { workspace, calls } = fixture();
-  assert.equal(await workspace.deliverSaved(thread("local"), () => {}), 1);
-  assert.equal(
-    calls.find((x) => x.route === "v2.requests.pending")?.input.thread_id,
-    "local",
+  const submitted: string[] = [];
+  const tracked: string[] = [];
+  const count = await workspace.deliverQueued(
+    thread("queued-thread"),
+    (prompt) => submitted.push(prompt),
+    (id) => tracked.push(id),
   );
-  assert.deepEqual(
-    calls.find((x) => x.route === "v2.requests.claim_batch")?.input.request_ids,
-    ["request-local"],
-  );
-  assert.ok(!calls.some((x) => x.route === "v2.requests.send_batch"));
+  assert.equal(count, 1);
+  assert.deepEqual(tracked, ["queued-thread"]);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]?.tool, "deliveries.deliver_queued");
+  assert.equal(calls[0]?.input.thread_id, "queued-thread");
+  assert.equal(calls[0]?.input.target_session, "pi-session-1");
+  assert.deepEqual(JSON.parse(submitted[0]!.split("\n").at(-1)!), {
+    items: [
+      {
+        thread_id: "queued-thread",
+        delivery_id: "del-queued",
+        generation: 2,
+      },
+    ],
+  });
 });
 
-test("opens and refreshes the inbox with the shared tool", async () => {
+test("opens and refreshes the inbox with inbox.sync", async () => {
   const cursors: unknown[] = [];
   const workspace = new Workspace(
     scope,
     "runtime",
-    async <T>(route: string, input: Record<string, unknown>) => {
-      assert.equal(route, "v2.inbox.open");
-      assert.equal(input.project_id, scope.project_id);
-      assert.equal(input.workspace, scope.workspace);
-      assert.equal(input.identity, scope.identity);
-      assert.deepEqual(input.fallback, { order: "recent" });
-      assert.deepEqual(input.history, {
-        order: "recent",
-        known_content_versions: {},
-      });
+    async <T>(tool: string, input: Record<string, unknown>) => {
+      assert.equal(tool, "inbox.sync");
+      assert.equal(input.repo_key, scope.checkout.repo_key);
+      assert.equal(input.worktree_key, scope.checkout.worktree_key);
       cursors.push(input.after);
-      if (input.after !== undefined) return { unchanged: true } as T;
+      if (input.after !== undefined) {
+        return { unchanged: true, cursor: 21 } as T;
+      }
       return {
-        catalog: {
-          items: [
-            thread("resolved", { resolved: true, last_change: 20 }),
-            thread("open"),
-          ],
-          next: null,
-          snapshot: 21,
+        unchanged: false,
+        cursor: 21,
+        threads: [
+          thread("resolved", { status: "resolved", last_seq: 20 }),
+          thread("open", { last_seq: 13, content_seq: 13 }),
+        ],
+        next: null,
+        thread: {
+          summary: thread("open", { last_seq: 13, content_seq: 13 }),
+          messages: [{ id: "old" }, { id: "new" }],
         },
-        viewer: { actor_id: "viewer" },
-        thread: thread("open"),
-        history: { items: [{ id: "new" }, { id: "old" }], snapshot: 13 },
       } as T;
     },
   );
-  const request = {
-    defaultSelection: "project" as const,
+  const opened = await workspace.view({
+    selected: "open",
     includeHistory: true,
     cached: {},
-  };
-  const opened = await workspace.view(request);
+  });
   assert.ok("catalog" in opened);
-  assert.equal(opened.catalog.viewer, "viewer");
   assert.deepEqual(
     opened.catalog.items.map((t) => t.id),
     ["open", "resolved"],
   );
   assert.deepEqual(opened.history, {
     id: "open",
-    cursor: 13,
+    cursor: 21,
+    content: 13,
     messages: [{ id: "old" }, { id: "new" }],
   });
   assert.deepEqual(
-    await workspace.view({ ...request, after: opened.catalog.cursor }),
-    { unchanged: true },
+    await workspace.view({
+      after: opened.catalog.cursor,
+      selected: "open",
+      includeHistory: true,
+      cached: { open: 13 },
+    }),
+    { unchanged: true, cursor: 21 },
   );
   assert.deepEqual(cursors, [undefined, 21]);
 });
@@ -269,21 +269,27 @@ test("keeps the first catalog cursor when activity occurs during pagination", as
   const workspace = new Workspace(
     scope,
     "runtime",
-    async <T>(route: string, input: Record<string, unknown>) => {
-      if (route === "v2.inbox.open") {
+    async <T>(tool: string, input: Record<string, unknown>) => {
+      assert.equal(tool, "inbox.sync");
+      if (!input.after_id) {
         return {
-          catalog: { items: [thread("first")], next: "first", snapshot: 14 },
-          viewer: { actor_id: "viewer" },
+          unchanged: false,
+          cursor: 14,
+          threads: [thread("first")],
+          next: "first",
         } as T;
       }
-      assert.equal(route, "v2.threads.list");
       assert.equal(input.after_id, "first");
-      return { items: [thread("second")], next: null, snapshot: 19 } as T;
+      return {
+        unchanged: false,
+        cursor: 19,
+        threads: [thread("second")],
+        next: null,
+      } as T;
     },
   );
   const read = await workspace.view({
-    defaultSelection: "project",
-    includeHistory: true,
+    includeHistory: false,
     cached: {},
   });
   assert.ok("catalog" in read);
@@ -294,34 +300,38 @@ test("keeps the first catalog cursor when activity occurs during pagination", as
   assert.equal(read.catalog.cursor, 14);
 });
 
-test("cache keeps newer history and forces a catalog read when a lease expires", () => {
+test("cache keeps newer history and advances cursors without lease deadlines", () => {
   const cache = new ThreadCache();
-  cache.update(
-    {
-      viewer: "viewer",
-      cursor: 19,
-      items: [thread("selected", { delivery_expires_in_ms: 50 })],
-    },
-    100,
-  );
-  assert.equal(cache.after(false, 149), 19);
-  assert.equal(cache.after(false, 150), undefined);
-  assert.equal(cache.after(true, 100), undefined);
-  cache.update({ viewer: "viewer", cursor: 18, items: [] }, 130);
+  cache.update({ cursor: 19, items: [thread("selected")] });
+  assert.equal(cache.after(false), 19);
+  assert.equal(cache.after(true), undefined);
+  cache.advance(25);
+  assert.equal(cache.after(false), 25);
+  cache.update({ cursor: 18, items: [] });
   assert.equal(cache.catalog?.items[0]?.id, "selected");
-  const latest = { id: "selected", cursor: 15, messages: [] };
+  const latest = { id: "selected", cursor: 15, content: 15, messages: [] };
   cache.remember(latest);
-  cache.remember({ id: "selected", cursor: 13, messages: [] });
+  cache.remember({ id: "selected", cursor: 13, content: 13, messages: [] });
   assert.equal(cache.history("selected"), latest);
   assert.deepEqual(cache.versions(), { selected: 15 });
 });
 
-test("Pi delivery notice text and lease duration match Go agent delivery", () => {
-  const goSource = readFileSync("agent/workspace.go", "utf8");
-  const noticeMatch = goSource.match(/batchNoticeBody\s*=\s*`([\s\S]*?)`/);
-  const leaseMatch = goSource.match(/defaultLeaseMS\s*=\s*(\d+)/);
-  assert.ok(noticeMatch, "expected batchNoticeBody in agent/workspace.go");
-  assert.ok(leaseMatch, "expected defaultLeaseMS in agent/workspace.go");
-  assert.equal(batchNoticeBody, noticeMatch[1]);
-  assert.equal(defaultLeaseMs, Number(leaseMatch[1]));
+test("COMMENTRY_BATCH notice matches the Commentry Executor skill contract", () => {
+  const skill = readFileSync(
+    "integrations/executor/skills/commentry/SKILL.md",
+    "utf8",
+  );
+  assert.match(batchNoticeBody, /^COMMENTRY_BATCH\n/);
+  assert.doesNotMatch(batchNoticeBody, /v2|V2/);
+  for (const token of [
+    "COMMENTRY_BATCH",
+    "deliveries.get",
+    "deliveries.ack",
+    "deliveries.finish",
+    "delivery_id",
+    "generation",
+  ]) {
+    assert.ok(skill.includes(token), `skill missing ${token}`);
+    assert.ok(batchNoticeBody.includes(token), `notice missing ${token}`);
+  }
 });
