@@ -44,9 +44,8 @@ INBOX                                             *commentry.inbox*
 
 :Commentry comment
     Comment on the current line. Use a command range to capture multiple
-    lines. Ctrl-s or normal-mode Enter saves a draft. Ctrl-d saves and sends.
-    Normal-mode Esc, q, or Ctrl-c cancels. Insert-mode Esc returns to normal
-    mode.
+    lines. Ctrl-s or normal-mode Enter saves a draft. Normal-mode Esc, q, or
+    Ctrl-c cancels. Insert-mode Esc returns to normal mode.
 
 :Commentry capture-text [register]
     Comment on copied text. The default is the unnamed register. Use + for
@@ -54,7 +53,8 @@ INBOX                                             *commentry.inbox*
 
 :Commentry new-thread
     Start a project conversation without captured text. Inside the inbox, n
-    starts a new conversation.
+    starts a new conversation. Ctrl-s or normal-mode Enter saves; Ctrl-d
+    saves and sends directly.
 
 :Commentry inbox [project|unread|read|open|resolved|queued]
     Open the worktree inbox (or the whole repository with project). The

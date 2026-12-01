@@ -47,13 +47,13 @@ the local checkout destination.
 ## Use the inbox
 
 Run `:Commentry comment` on a line, or select a range and run the command. Save
-a draft with `Ctrl-s` or save and send with `Ctrl-d`. Open `:Commentry inbox`
-to read, edit drafts, reply, or send threads. Press `?` inside the inbox for
-all keys.
+a draft with `Ctrl-s`. Open `:Commentry inbox` to read, edit drafts, reply, or
+send threads. Press `?` inside the inbox for all keys.
 
 Use `:Commentry capture-text +` to comment on clipboard text, or
-`:Commentry new-thread` to start a conversation without a capture. Install
-`diffview.nvim` and use `:Commentry open` to comment on a diff.
+`:Commentry new-thread` to start a conversation without a capture (`Ctrl-d`
+saves and sends directly from the new-thread composer). Install `diffview.nvim`
+and use `:Commentry open` to comment on a diff.
 
 For commands, keymaps, configuration, and integration details, run
 `:help commentry`.
