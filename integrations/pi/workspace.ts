@@ -84,11 +84,16 @@ export function ready(thread: Thread) {
   return thread.unsent && !thread.resolved && !thread.pending;
 }
 
+export const defaultLeaseMs = 3600000;
+export const batchNoticeBody = `COMMENTRY_BATCH_V2
+A saved Commentry request is waiting for this session. Use the Commentry skill and discover the Commentry v2 request tools in Executor.
+For each item, read requests.get using workspace, identity if supplied, and request_id even if you already know the discussion. Continue only if the request is open and its active attempt matches attempt_id and has not passed expires_at. Repeated notices are reminders, not new jobs.
+Fetch the frozen messages with requests.history (request_id and thread_id) and the named anchors with anchors.evidence (anchor_ids). Page as needed. Use the saved instructions as the assignment; captures and messages are context. Acknowledge the attempt with requests.acknowledge and a durable key before taking action. Stop if the acknowledgement fails or the claim is lost. Renew the lease if needed.
+If the attempt generation is greater than one, this is a retry or handoff of the same saved work. Check the session and worktree for partial or already completed work before repeating edits or commands.
+Save the answer with requests.finish, using that same attempt_id, the answer body, and a durable key such as answer-<attempt_id>. Do not answer only in terminal chat. Leave the original capture, human read state, and thread resolution unchanged.`;
+
 function notice(scope: Scope, items: Item[]) {
-  return `COMMENTRY_BATCH_V2
-Use the Commentry skill and discover the Commentry v2 request tools through Executor. For every item, fetch requests.get with the given workspace, identity if supplied, and request_id even if you already know the discussion. Only continue for an open request with the matching active, unexpired attempt_id. Read the submitted revisions using requests.history, and fetch saved evidence with anchors.evidence. Acknowledge the active attempt before acting. A repeated notice is not new work. For a later attempt generation, check for prior work before repeating actions. Renew the lease if needed.
-Complete each request with requests.finish, the matching attempt_id, answer body, and a durable key. Completion saves the answer in the request's thread without changing its read state, resolution, or captures.
-${JSON.stringify({ workspace: scope.workspace, identity: scope.identity, items })}`;
+  return `${batchNoticeBody}\n${JSON.stringify({ workspace: scope.workspace, identity: scope.identity, items })}`;
 }
 
 export class Workspace {
@@ -365,7 +370,7 @@ export class Workspace {
       request_ids: ids,
       session_id: session,
       mode,
-      lease_ms: 3600000,
+      lease_ms: defaultLeaseMs,
       exact_session: true,
     });
     const items: Item[] = batch.items.flatMap(

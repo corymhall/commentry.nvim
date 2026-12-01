@@ -143,10 +143,30 @@ test("agent authorship is visible without changing workspace identity", async (t
   const { thread } = await api("threads.get", { thread_id });
   assert.equal(thread.actor_id, actor_id);
   assert.equal(thread.agent, "codex");
+  assert.equal(thread.unread, true);
+  assert.equal(thread.unsent, false);
+  const skippedSend = await api("requests.send", { thread_id });
+  assert.equal(skippedSend.id, null);
+  assert.equal(skippedSend.skipped, true);
+  const skippedBatch = await api("requests.send_batch", { project_id });
+  assert.deepEqual(skippedBatch.items, []);
+  await api("threads.seen", { thread_id, cursor: thread.last_change });
+  assert.equal((await api("threads.get", { thread_id })).thread.unread, false);
+
   const locations = () => api("threads.locations", { project_id });
   assert.equal((await locations()).items[0].latest.author, "codex");
   const human = await api("messages.post", { thread_id, body: "Human reply" });
   assert.equal((await locations()).items[0].latest.author, "You");
+  const afterHuman = (await api("threads.get", { thread_id })).thread;
+  assert.equal(afterHuman.unread, false);
+  assert.equal(afterHuman.unsent, true);
+  const sent = await api("requests.send", { thread_id });
+  assert.equal(sent.skipped, false);
+  assert.equal(
+    (await api("requests.get", { request_id: sent.id })).instructions,
+    "Human reply",
+  );
+
   const input = {
     thread_id,
     agent_runtime: "pi",
@@ -155,6 +175,12 @@ test("agent authorship is visible without changing workspace identity", async (t
     key: "pi-reply",
   };
   const reply = await api("messages.post", input);
+  const afterAgentReply = (await api("threads.get", { thread_id })).thread;
+  assert.equal(afterAgentReply.unread, true);
+  assert.equal(afterAgentReply.unsent, false);
+  const repeatSend = await api("requests.send", { thread_id });
+  assert.equal(repeatSend.id, sent.id);
+  assert.equal(repeatSend.skipped, true);
   assert.deepEqual(await api("messages.post", input), reply);
   await assert.rejects(
     api("messages.post", { ...input, agent_runtime: "codex" }),
@@ -195,20 +221,29 @@ test("agent authorship is visible without changing workspace identity", async (t
     agent_runtime: "pi",
     items: ["one", "two"].map((item_key) => ({
       item_key,
+      project_id,
       title: item_key,
       message: { body: item_key },
     })),
   });
   for (const { id } of publication.items) {
-    assert.equal(
-      (await api("threads.get", { thread_id: id })).thread.agent,
-      "pi",
-    );
+    const published = (await api("threads.get", { thread_id: id })).thread;
+    assert.equal(published.agent, "pi");
+    assert.equal(published.unread, true);
+    assert.equal(published.unsent, false);
     assert.equal(
       (await api("messages.list", { thread_id: id })).items[0].agent,
       "pi",
     );
   }
+  const batchAfterPublish = await api("requests.send_batch", {
+    project_id,
+    thread_ids: publication.items.map(({ id }: { id: string }) => id),
+  });
+  assert.deepEqual(
+    batchAfterPublish.items.map(({ status }: { status: string }) => status),
+    ["skipped", "skipped"],
+  );
 });
 
 test("checkouts provision on save, share a repo project, and isolate worktree inboxes", async (t) => {
@@ -1293,6 +1328,37 @@ test("upgrading v2 moves only old empty claim receipts to expiring storage", asy
     "empty",
   );
   assert.equal(db.sql.exec("SELECT key FROM v2_receipts").one().key, "claimed");
+  assert.equal(
+    typeof db.sql.exec("SELECT expires_at FROM v2_receipts").one().expires_at,
+    "number",
+  );
+});
+
+test("write receipts replay within 30 days and are pruned after expiry", async (t) => {
+  t.mock.timers.enable({
+    apis: ["Date"],
+    now: new Date("2026-01-01T00:00:00Z"),
+  });
+  const { api, db } = await fixture(t);
+  const first = await api("projects.create", {
+    key: "project-write",
+    name: "Retention",
+  });
+  t.mock.timers.tick(29 * 24 * 60 * 60 * 1000);
+  assert.deepEqual(
+    await api("projects.create", { key: "project-write", name: "Retention" }),
+    first,
+  );
+  t.mock.timers.tick(24 * 60 * 60 * 1000);
+  const second = await api("projects.create", {
+    key: "project-write",
+    name: "Retention",
+  });
+  assert.notEqual(second.id, first.id);
+  const count = db.sql
+    .exec("SELECT count(*) AS n FROM v2_receipts WHERE key='project-write'")
+    .one().n;
+  assert.equal(count, 1);
 });
 
 test("drafts stay editable until send and manual unread is independent of the frozen request", async (t) => {

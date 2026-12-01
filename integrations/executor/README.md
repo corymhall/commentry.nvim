@@ -72,7 +72,9 @@ write receipts. Repeating the recovery call returns its original result.
 ## Operational constraints
 
 - Workspace writes use a caller-generated `key`. Retry with the same operation,
-  key, and payload to recover a receipt. Reusing a key with different input fails.
+  key, and payload within the 30-day retention window to recover a receipt.
+  Reusing an active key with different input fails. Empty claim receipts expire
+  after 60 seconds.
 - A saved request is not proof of delivery. An agent must fetch and acknowledge
   its active attempt before acting. An expired or superseded attempt cannot finish.
 - Evidence is immutable. Read saved excerpts and patches before using Git

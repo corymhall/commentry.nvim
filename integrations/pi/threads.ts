@@ -52,11 +52,6 @@ const pad = (value: string, width: number) =>
   truncateToWidth(value, Math.max(0, width), "…", true);
 const errorText = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
-const equal = (a: Rect, b: Rect) =>
-  a.row === b.row &&
-  a.col === b.col &&
-  a.width === b.width &&
-  a.maxHeight === b.maxHeight;
 
 class ThreadsView {
   private timeline?: {

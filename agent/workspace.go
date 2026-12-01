@@ -37,7 +37,16 @@ type WorkspaceReceipt struct {
 	Errors  []string `json:"errors"`
 }
 
-const batchQueueMode = "queue"
+const (
+	batchQueueMode  = "queue"
+	defaultLeaseMS  = 3600000
+	batchNoticeBody = `COMMENTRY_BATCH_V2
+A saved Commentry request is waiting for this session. Use the Commentry skill and discover the Commentry v2 request tools in Executor.
+For each item, read requests.get using workspace, identity if supplied, and request_id even if you already know the discussion. Continue only if the request is open and its active attempt matches attempt_id and has not passed expires_at. Repeated notices are reminders, not new jobs.
+Fetch the frozen messages with requests.history (request_id and thread_id) and the named anchors with anchors.evidence (anchor_ids). Page as needed. Use the saved instructions as the assignment; captures and messages are context. Acknowledge the attempt with requests.acknowledge and a durable key before taking action. Stop if the acknowledgement fails or the claim is lost. Renew the lease if needed.
+If the attempt generation is greater than one, this is a retry or handoff of the same saved work. Check the session and worktree for partial or already completed work before repeating edits or commands.
+Save the answer with requests.finish, using that same attempt_id, the answer body, and a durable key such as answer-<attempt_id>. Do not answer only in terminal chat. Leave the original capture, human read state, and thread resolution unchanged.`
+)
 
 type workspaceAPI struct {
 	*executor.CommandClient
@@ -101,13 +110,7 @@ func workspacePrompt(scope WorkspaceDelivery, items []workspaceNotice) string {
 		Identity  string            `json:"identity,omitempty"`
 		Items     []workspaceNotice `json:"items"`
 	}{scope.Workspace, scope.Identity, items})
-	return `COMMENTRY_BATCH_V2
-A saved Commentry request is waiting for this session. Use the Commentry skill and discover the Commentry v2 request tools in Executor.
-For each item, read requests.get using workspace, identity if supplied, and request_id. Continue only if the request is open and its active attempt matches attempt_id and has not passed expires_at. Repeated notices are reminders, not new jobs.
-Fetch the frozen messages with requests.history (request_id and thread_id) and the named anchors with anchors.evidence (anchor_ids). Page as needed. Use the saved instructions as the assignment; captures and messages are context. Acknowledge the attempt with requests.acknowledge and a durable key before taking action. Stop if the acknowledgement fails or the claim is lost. Renew the lease if needed.
-If the attempt generation is greater than one, this is a retry or handoff of the same saved work. Check the session and worktree for partial or already completed work before repeating edits or commands.
-Save the answer with requests.finish, using that same attempt_id, the answer body, and a durable key such as answer-<attempt_id>. Do not answer only in terminal chat. Leave the original capture, human read state, and thread resolution unchanged.
-` + string(body)
+	return batchNoticeBody + "\n" + string(body)
 }
 
 // The local host checks the selected session before submitting claimed work.
@@ -459,7 +462,7 @@ func (h *workspaceHost) dispatchBatch(ctx context.Context, work []workspaceReque
 	var claims claimBatchReceipt
 	input := h.api.deliveryScope(map[string]any{
 		"request_ids": ids, "mode": work[0].Mode,
-		"session_id": h.sessionID, "lease_ms": 3600000,
+		"session_id": h.sessionID, "lease_ms": defaultLeaseMS,
 	})
 	if expectedRoute != nil {
 		input["expected_route"] = *expectedRoute

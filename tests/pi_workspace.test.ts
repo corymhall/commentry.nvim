@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { ThreadCache } from "../integrations/pi/thread-cache.ts";
-import { type Thread, Workspace } from "../integrations/pi/workspace.ts";
+import {
+  batchNoticeBody,
+  defaultLeaseMs,
+  type Thread,
+  Workspace,
+} from "../integrations/pi/workspace.ts";
 
 const scope = {
   workspace: "workspace",
@@ -308,4 +314,14 @@ test("cache keeps newer history and forces a catalog read when a lease expires",
   cache.remember({ id: "selected", cursor: 13, messages: [] });
   assert.equal(cache.history("selected"), latest);
   assert.deepEqual(cache.versions(), { selected: 15 });
+});
+
+test("Pi delivery notice text and lease duration match Go agent delivery", () => {
+  const goSource = readFileSync("agent/workspace.go", "utf8");
+  const noticeMatch = goSource.match(/batchNoticeBody\s*=\s*`([\s\S]*?)`/);
+  const leaseMatch = goSource.match(/defaultLeaseMS\s*=\s*(\d+)/);
+  assert.ok(noticeMatch, "expected batchNoticeBody in agent/workspace.go");
+  assert.ok(leaseMatch, "expected defaultLeaseMS in agent/workspace.go");
+  assert.equal(batchNoticeBody, noticeMatch[1]);
+  assert.equal(defaultLeaseMs, Number(leaseMatch[1]));
 });

@@ -113,8 +113,8 @@ depends = ["build_go"]
 run = "node --test tests/pi*.test.ts"
 
 [tasks.lint_pi]
-description = "Type-check the Pi tool adapters, receiver and tests"
-run = "integrations/executor/node_modules/.bin/tsc --ignoreConfig --noEmit --strict --skipLibCheck --module nodenext --moduleResolution nodenext --target es2022 --types node --typeRoots integrations/executor/node_modules/@types --allowImportingTsExtensions integrations/pi/executor.ts integrations/pi/executor-client.ts integrations/pi/receiver.ts integrations/pi/thread-cache.ts integrations/pi/workspace.ts tests/pi*.test.ts"
+description = "Type-check the Pi extension, views, receiver and tests"
+run = "integrations/executor/node_modules/.bin/tsc --ignoreConfig --noEmit --strict --skipLibCheck --module nodenext --moduleResolution nodenext --target es2022 --types node --typeRoots integrations/executor/node_modules/@types --allowImportingTsExtensions tests/pi-host.d.ts integrations/pi/index.ts integrations/pi/threads.ts integrations/pi/executor.ts integrations/pi/executor-client.ts integrations/pi/receiver.ts integrations/pi/thread-cache.ts integrations/pi/workspace.ts tests/pi*.test.ts"
 
 [tasks.smoke_pi]
 description = "Offline native delivery and Cards focus smoke with an installed Pi host"
