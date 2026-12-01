@@ -12,26 +12,29 @@ import {
 } from "node:fs/promises";
 import { constants } from "node:fs";
 import { join, resolve } from "node:path";
-import { socketPath } from "../integrations/pi/receiver.ts";
 import { request } from "node:http";
 import assert from "node:assert/strict";
+import { socketPath } from "../integrations/pi/receiver.ts";
+import { formatBatchNotice } from "../integrations/pi/workspace.ts";
 
 const binary = resolve("bin/commentry");
 const executor = resolve("tests/fixtures/executor");
 await access(executor, constants.X_OK);
 const root = await realpath(await mkdtemp("/tmp/commentry-pi-smoke-"));
-const directory = join(root, "data");
+const stateHome = join(root, "state");
+const directory = join(stateHome, "commentry");
 const linked = join(root, "linked");
 const git = (...args) => execFileSync("git", ["-C", root, ...args]);
 const env = {
   ...process.env,
   PI_CODING_AGENT_DIR: join(root, "pi"),
   PI_OFFLINE: "1",
+  XDG_STATE_HOME: stateHome,
   COMMENTRY_PI_RUNTIME_DIR: join(root, "sockets"),
   COMMENTRY_INBOX_DIR: directory,
   COMMENTRY_PI_TRANSPORT: "native",
   COMMENTRY_TEST_EXECUTOR: "1",
-  COMMENTRY_V2_FIXTURE_DB: "",
+  COMMENTRY_FIXTURE_DB: "",
   COMMENTRY_EXECUTABLE: binary,
   PATH: [root, resolve("tests/fixtures"), process.env.PATH].join(":"),
   REX_SESSION: "smoke-session",
@@ -46,7 +49,7 @@ const availabilityFailure = join(root, "failed-availability");
 await writeFile(
   join(root, "executor"),
   `#!/bin/sh
-if [ "$1:$2" = call:tools.commentry.v2.workspaces.list ] && [ ! -e ${JSON.stringify(availabilityFailure)} ]; then
+if [ "$1" = mcp ] && [ ! -e ${JSON.stringify(availabilityFailure)} ]; then
   touch ${JSON.stringify(availabilityFailure)}
   echo 'transient fixture availability failure' >&2
   exit 1
@@ -58,19 +61,40 @@ exec ${JSON.stringify(executor)} "$@"
 const helper = join(root, "answer.ts");
 await writeFile(
   helper,
-  `import {callExecutor} from ${JSON.stringify(resolve("integrations/pi/executor.ts"))};
-export default function(pi){pi.on('input',async(event,ctx)=>{
- if(event.source!=='extension'||!event.text.startsWith('COMMENTRY_BATCH_V2'))return;
- const {items,workspace,identity}=JSON.parse(event.text.slice(event.text.lastIndexOf('\\n{')+1));
- if(items.length!==1)throw new Error('Expected one targeted delivery');
- const {request_id,attempt_id}=items[0];
- const scope={workspace,identity,request_id};
- const request=await callExecutor(ctx.cwd,'v2.requests.get',scope);
- if(request.state!=='open'||request.attempt?.id!==attempt_id)throw new Error('Wrong saved attempt');
- await callExecutor(ctx.cwd,'v2.requests.acknowledge',{...scope,attempt_id,key:'ack-'+attempt_id});
- await callExecutor(ctx.cwd,'v2.requests.finish',{...scope,attempt_id,key:'finish-'+attempt_id,body:'Native Pi smoke answer '+ctx.sessionManager.getSessionId()});
- ctx.ui.notify('commentry-smoke-finished:'+request_id,'info');return {action:'handled'};
-});}
+  `import { execFileSync } from "node:child_process";
+const call = (tool: string, input: unknown) => {
+  const raw = execFileSync(${JSON.stringify(executor)}, ["call", "tools.commentry." + tool, "--input-file", "-"], {
+    encoding: "utf8",
+    input: JSON.stringify(input),
+  });
+  const reply = JSON.parse(raw);
+  if (!reply.execution?.ok || !reply.execution?.value?.ok) {
+    throw new Error(JSON.stringify(reply));
+  }
+  return reply.execution.value.value;
+};
+export default function (pi: any) {
+  pi.on("input", async (event: any, ctx: any) => {
+    if (event.source !== "extension" || !event.text.startsWith("COMMENTRY_BATCH\\n")) return;
+    const { items } = JSON.parse(event.text.slice(event.text.lastIndexOf("\\n{") + 1));
+    if (items.length !== 1) throw new Error("Expected one targeted delivery");
+    const { delivery_id, generation } = items[0];
+    const picked = call("deliveries.get", { delivery_id });
+    if ((picked.delivery.state !== "sent" && picked.delivery.state !== "working") || picked.delivery.generation !== generation) {
+      throw new Error("Wrong saved delivery generation");
+    }
+    call("deliveries.ack", { delivery_id, generation, key: "ack-" + delivery_id + "-" + generation });
+    call("deliveries.finish", {
+      delivery_id,
+      generation,
+      harness: "pi",
+      key: "finish-" + delivery_id + "-" + generation,
+      body: "Native Pi smoke answer " + ctx.sessionManager.getSessionId(),
+    });
+    ctx.ui.notify("commentry-smoke-finished:" + delivery_id, "info");
+    return { action: "handled" };
+  });
+}
 `,
 );
 let child;
@@ -162,8 +186,8 @@ try {
   };
   const commands = await rpc("get_commands");
   assert.ok(
-    JSON.stringify(commands).includes("commentry"),
-    "extension command was not registered",
+    JSON.stringify(commands).includes("threads"),
+    "extension /threads command was not registered",
   );
   const target = `smoke-session/smoke-pane/${child.pid}`;
   const path = socketPath(target, env.COMMENTRY_PI_RUNTIME_DIR);
@@ -180,8 +204,12 @@ try {
   await waitFor(
     (r) =>
       r.type === "extension_ui_request" &&
-      r.message === "Commentry: transient fixture availability failure",
+      r.method === "notify" &&
+      r.notifyType === "warning" &&
+      typeof r.message === "string" &&
+      r.message.startsWith("Commentry: "),
   );
+  await access(availabilityFailure, constants.F_OK);
   const before = await status();
   const cli = (args) =>
     JSON.parse(
@@ -195,7 +223,7 @@ try {
     const reply = JSON.parse(
       execFileSync(
         executor,
-        ["call", "tools.commentry.v2." + route, "--input-file", "-"],
+        ["call", "tools.commentry." + route, "--input-file", "-"],
         {
           encoding: "utf8",
           env,
@@ -206,80 +234,77 @@ try {
     assert.equal(reply.execution.value.ok, true, JSON.stringify(reply));
     return reply.execution.value.value;
   }
-  const local = cli(["scope", "--provision"]);
+  const local = cli(["scope", "--project", root]);
   assert.ok(local.ok, JSON.stringify(local));
-  const { workspace, identity, checkout } = local.result;
-  const scope = { workspace, identity };
+  const { checkout } = local.result;
   const first = inbox("threads.create", {
-    ...scope,
     checkout,
     title: "Main",
     key: "main",
-    message: { body: "Native transport smoke question" },
+    body: "Native transport smoke question",
   });
   const worktree = cli(["scope", "--project", linked]);
   assert.ok(worktree.ok, JSON.stringify(worktree));
   const other = inbox("threads.create", {
-    ...scope,
     checkout: worktree.result.checkout,
     title: "Linked",
     key: "linked",
-    message: { body: "Keep pending" },
+    body: "Keep pending",
   });
   assert.equal(other.project_id, first.project_id);
   assert.notEqual(other.worktree_id, first.worktree_id);
   const { project_id, worktree_id } = first;
   assert.deepEqual(
-    inbox("threads.list", { ...scope, project_id, worktree_id }).items.map(
-      (t) => t.id,
-    ),
-    [first.id],
+    inbox("inbox.sync", { project_id, worktree_id }).threads.map((t) => t.id),
+    [first.thread.id],
   );
-  const binding = [
-    "--workspace",
-    workspace,
-    "--project-id",
-    project_id,
-    "--worktree-id",
-    worktree_id,
-  ];
-  const selected = cli([
-    "agent",
-    "--project",
-    root,
-    "workspace-target",
-    ...binding,
-    "select",
-    target,
-  ]);
+  const selected = cli(["agent", "--project", root, "select", target]);
   assert.equal(selected.ok, true, JSON.stringify(selected));
+  let step = 0;
   const send = async (session) => {
+    step += 1;
+    const sent = inbox("deliveries.send", {
+      key: `send-${step}`,
+      project_id,
+      worktree_id,
+      thread_id: first.thread.id,
+      mode: "queue",
+      target_session: session,
+    });
+    assert.equal(sent.items.length, 1, JSON.stringify(sent));
+    const item = sent.items[0];
+    const notice = formatBatchNotice([
+      {
+        thread_id: item.thread_id,
+        delivery_id: item.delivery_id,
+        generation: item.generation,
+      },
+    ]);
     const delivered = cli([
       "agent",
       "--project",
       root,
-      "inbox-v2",
-      ...binding,
-      "--action",
-      "send",
-      "--thread",
-      first.id,
+      "deliver",
+      "--mode",
+      "queue",
+      "--session",
+      session,
+      "--text",
+      notice,
     ]);
     assert.equal(delivered.ok, true, JSON.stringify(delivered));
-    assert.equal(delivered.result.sent, 1, JSON.stringify(delivered));
-    const { items } = inbox("requests.list", { ...scope, thread_id: first.id });
-    const id = items.at(-1).id;
+    assert.equal(delivered.result.submitted, true, JSON.stringify(delivered));
     await waitFor(
       (r) =>
         r.type === "extension_ui_request" &&
-        r.message === "commentry-smoke-finished:" + id,
+        r.message === "commentry-smoke-finished:" + item.delivery_id,
     );
     assert.equal(
-      inbox("requests.get", { ...scope, request_id: id }).state,
+      inbox("deliveries.get", { delivery_id: item.delivery_id }).delivery.state,
       "completed",
     );
     assert.equal(
-      inbox("messages.list", { ...scope, thread_id: first.id }).items.at(-1)
+      inbox("inbox.thread", { thread_id: first.thread.id }).messages.at(-1)
         .body,
       "Native Pi smoke answer " + session,
     );
@@ -292,22 +317,21 @@ try {
     after.session,
     "session switch retained the old native identity",
   );
-  inbox("messages.post", {
-    ...scope,
-    thread_id: first.id,
+  inbox("threads.reply", {
+    thread_id: first.thread.id,
     key: "followup",
     body: "Follow up after /new",
   });
   await send(after.session);
   assert.equal(
-    inbox("requests.list", { ...scope, thread_id: other.id }).items.length,
-    0,
+    inbox("inbox.thread", { thread_id: other.thread.id }).thread.delivery,
+    null,
   );
   child.stdin.end();
   const exit = await new Promise((resolve) => child.once("exit", resolve));
   assert.equal(exit, 0, stderr);
   console.log(
-    "PASS: installed Pi mounted its receiver despite a transient availability failure, answered v2 work before and after /new, and kept linked worktree threads separate.",
+    "PASS: installed Pi mounted its receiver despite a transient availability failure, answered COMMENTRY_BATCH work before and after /new, and kept linked worktree threads separate.",
   );
 } finally {
   if (child?.exitCode === null) {

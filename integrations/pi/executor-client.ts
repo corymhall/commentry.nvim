@@ -1,5 +1,13 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 
+export type ExecutorTool =
+  `inbox.${string}` | `threads.${string}` | `deliveries.${string}`;
+export type ExecutorCall = <T>(
+  tool: ExecutorTool,
+  input: Record<string, unknown>,
+  signal?: AbortSignal,
+) => Promise<T>;
 export type ExecutorAnswer = {
   action: "accept" | "decline" | "cancel";
   content?: Record<string, string | number | boolean | string[]>;
@@ -164,8 +172,8 @@ export class ExecutorClient {
     });
   }
 
-  readonly call = <T>(
-    tool: `v2.${string}`,
+  readonly call: ExecutorCall = <T>(
+    tool: ExecutorTool,
     input: Record<string, unknown>,
     signal?: AbortSignal,
   ) => this.request<T>({ method: "call", tool, input }, signal);
@@ -177,5 +185,63 @@ export class ExecutorClient {
       this.disconnect(peer, new Error(`Commentry client closed. ${recovery}`));
       await peer.exited;
     }
+  }
+}
+
+export async function promptExecutor(
+  ctx: ExtensionContext,
+  prompt: ExecutorPrompt,
+  signal: AbortSignal,
+): Promise<ExecutorAnswer> {
+  if (signal.aborted) return { action: "cancel" };
+  if (prompt.approvalUrl) {
+    const ok = await ctx.ui.confirm(
+      "Executor browser review",
+      `${prompt.message}\n${prompt.approvalUrl}\nContinue after responding in the browser.`,
+      { signal },
+    );
+    return { action: ok ? "accept" : "cancel" };
+  }
+  if (prompt.kind === "approval") {
+    const choice = await ctx.ui.select(prompt.message, ["Decline", "Approve"], {
+      signal,
+      blockedKind: "permission",
+    });
+    return {
+      action:
+        choice === "Approve"
+          ? "accept"
+          : choice === "Decline"
+            ? "decline"
+            : "cancel",
+    };
+  }
+  const fields = prompt.fields.length ? ` (${prompt.fields.join(", ")})` : "";
+  for (;;) {
+    const text = await ctx.ui.input(
+      `${prompt.message}\nEnter a JSON object${fields}:`,
+      "{}",
+      { signal },
+    );
+    if (text === undefined) return { action: "cancel" };
+    try {
+      const content = JSON.parse(text) as ExecutorAnswer["content"];
+      const valid =
+        content &&
+        typeof content === "object" &&
+        !Array.isArray(content) &&
+        Object.values(content).every(
+          (v) =>
+            ["string", "number", "boolean"].includes(typeof v) ||
+            (Array.isArray(v) && v.every((i) => typeof i === "string")),
+        );
+      if (valid) return { action: "accept", content };
+    } catch {
+      /* JSON object required. */
+    }
+    ctx.ui.notify(
+      "Enter a JSON object with scalar values or lists of strings.",
+      "warning",
+    );
   }
 }

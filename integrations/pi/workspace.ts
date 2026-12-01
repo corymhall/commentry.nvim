@@ -1,59 +1,72 @@
-import { createHash, randomUUID } from "node:crypto";
-import { hostname } from "node:os";
-import type { CheckoutScope } from "./executor.ts";
+import { randomUUID } from "node:crypto";
+import type { ExecutorCall, ExecutorTool } from "./executor-client.ts";
+import { type CheckoutScope, createTarget, scopeFilter } from "./executor.ts";
 
-export type Scope = CheckoutScope & { workspace: string; project_id: string };
+export type Mode = "queue" | "steer";
+export type DeliveryState = "queued" | "sent" | "working";
+
+export type ThreadDelivery = {
+  id: string;
+  state: DeliveryState;
+  generation: number;
+  mode: Mode;
+  target_session: string | null;
+};
+
 export type Thread = {
   id: string;
+  project_id: string;
+  worktree_id: string | null;
   title: string;
-  last_change: number;
-  content_change?: number;
-  pending: boolean;
-  resolved: boolean;
-  unsent: boolean;
+  status: "draft" | "open" | "resolved";
+  author_kind: "human" | "agent";
+  author_label: string | null;
+  seen_seq: number;
+  last_seq: number;
+  content_seq: number;
+  origin_thread_id: string | null;
+  created_at: number;
   unread: boolean;
-  delivery?: string | null;
-  delivery_expires_in_ms?: number | null;
+  unsent: boolean;
+  delivery: ThreadDelivery | null;
 };
+
 export type Message = {
   id: string;
-  actor_id: string;
-  agent: string | null;
+  thread_id: string;
+  seq: number;
+  author_kind: "human" | "agent";
+  author_label: string | null;
   body: string;
-  at: number;
+  reply_to_id: string | null;
+  delivery_id: string | null;
+  created_at: number;
+  edited_at: number | null;
 };
+
 export type ThreadHistory = {
   id: string;
   cursor: number;
-  content?: number;
+  content: number;
   messages: Message[];
 };
-export type ThreadCatalog = { items: Thread[]; cursor: number; viewer: string };
-type ThreadPage = { items: Thread[]; next: string | null; snapshot: number };
+
+export type ThreadCatalog = {
+  items: Thread[];
+  cursor: number;
+};
+
 export type ViewRequest = {
   after?: number;
   selected?: string;
-  defaultSelection?: "project" | string[];
   includeHistory: boolean;
   cached: Record<string, number>;
 };
+
 export type ViewRead =
-  | { unchanged: true; cursor?: number }
+  | { unchanged: true; cursor: number }
   | { catalog: ThreadCatalog; history?: ThreadHistory };
-type InboxOpen =
-  | { unchanged: true; cursor?: number }
-  | {
-      catalog: ThreadPage;
-      viewer: { actor_id: string };
-      thread?: Thread;
-      history?: { items: Message[]; snapshot: number };
-    };
-type Request = {
-  id: string;
-  recipient_session_id: string | null;
-  mode: Mode;
-};
-type Submit = (prompt: string, mode: Mode) => unknown;
+
 export type LocalThreads = {
   tracked: Set<string>;
   drafts: Map<string, { text: string; key: string }>;
@@ -71,196 +84,192 @@ export function localThreads(ids: Iterable<string>): LocalThreads {
     project: !tracked.size,
   };
 }
-type Input = Record<string, unknown>;
-type Call = <T>(
-  route: `v2.${string}`,
-  input: Input,
-  signal?: AbortSignal,
-) => Promise<T>;
-type Mode = "queue" | "steer";
-type Item = { thread_id: string; request_id: string; attempt_id: string };
 
 export function ready(thread: Thread) {
-  return thread.unsent && !thread.resolved && !thread.pending;
+  return thread.unsent && thread.status === "open";
 }
 
-export const defaultLeaseMs = 3600000;
-export const batchNoticeBody = `COMMENTRY_BATCH_V2
-A saved Commentry request is waiting for this session. Use the Commentry skill and discover the Commentry v2 request tools in Executor.
-For each item, read requests.get using workspace, identity if supplied, and request_id even if you already know the discussion. Continue only if the request is open and its active attempt matches attempt_id and has not passed expires_at. Repeated notices are reminders, not new jobs.
-Fetch the frozen messages with requests.history (request_id and thread_id) and the named anchors with anchors.evidence (anchor_ids). Page as needed. Use the saved instructions as the assignment; captures and messages are context. Acknowledge the attempt with requests.acknowledge and a durable key before taking action. Stop if the acknowledgement fails or the claim is lost. Renew the lease if needed.
-If the attempt generation is greater than one, this is a retry or handoff of the same saved work. Check the session and worktree for partial or already completed work before repeating edits or commands.
-Save the answer with requests.finish, using that same attempt_id, the answer body, and a durable key such as answer-<attempt_id>. Do not answer only in terminal chat. Leave the original capture, human read state, and thread resolution unchanged.`;
+type Input = Record<string, unknown>;
+type Submit = (prompt: string, mode: Mode) => unknown;
+type BatchItem = {
+  thread_id: string;
+  delivery_id: string;
+  generation: number;
+};
+type SyncPage =
+  | { unchanged: true; cursor: number }
+  | {
+      unchanged: false;
+      cursor: number;
+      threads: Thread[];
+      next: string | null;
+      thread?: { summary: Thread; messages: Message[] };
+    };
+type DeliveryResult = {
+  thread_id: string;
+  delivery_id: string;
+  generation: number;
+  state: "queued" | "sent";
+  mode: Mode;
+  target_session: string | null;
+};
 
-function notice(scope: Scope, items: Item[]) {
-  return `${batchNoticeBody}\n${JSON.stringify({ workspace: scope.workspace, identity: scope.identity, items })}`;
+export const batchNoticeBody = `COMMENTRY_BATCH
+A Commentry delivery is waiting for this session. Use the Commentry skill and Executor tools.
+For each item, call deliveries.get with delivery_id. Continue only if state is sent or working and generation matches.
+Call deliveries.ack with delivery_id and generation before acting.
+Save your answer with deliveries.finish using delivery_id, generation, body, and a durable key. Leave captures, read state, and thread resolution unchanged.`;
+
+export function formatBatchNotice(items: BatchItem[]) {
+  return `${batchNoticeBody}\n${JSON.stringify({ items })}`;
 }
 
 export class Workspace {
-  readonly scope: Scope;
-  private readonly externalID: string;
-  private readonly call: Call;
-  private session?: Promise<string>;
+  readonly scope: CheckoutScope;
+  private readonly sessionID: string;
+  private readonly call: ExecutorCall;
 
-  constructor(scope: Scope, externalID: string, call: Call) {
+  constructor(scope: CheckoutScope, sessionID: string, call: ExecutorCall) {
     this.scope = scope;
-    this.externalID = externalID;
+    this.sessionID = sessionID;
     this.call = call;
   }
 
-  private read<T>(route: string, input: Input, signal?: AbortSignal) {
-    return this.call<T>(
-      `v2.${route}`,
-      {
-        ...input,
-        workspace: this.scope.workspace,
-        identity: this.scope.identity,
-      },
-      signal,
-    );
+  private write<T>(
+    tool: ExecutorTool,
+    input: Input,
+    key: string = randomUUID(),
+  ) {
+    return this.call<T>(tool, { ...input, key });
   }
 
-  private write<T>(route: string, input: Input, key: string = randomUUID()) {
-    return this.read<T>(route, { ...input, key });
-  }
-
-  private sessionID() {
-    if (!this.session) {
-      const host = hostname();
-      const key = createHash("sha256")
-        .update(`${host}\0pi\0${this.externalID}`)
-        .digest("hex");
-      this.session = this.write<{ id: string }>(
-        "sessions.register",
-        {
-          runtime: "pi",
-          host,
-          external_id: this.externalID,
-        },
-        `pi-threadwork-${key}`,
-      )
-        .then(({ id }) => id)
-        .catch((error) => {
-          this.session = undefined;
-          throw error;
-        });
-    }
-    return this.session;
-  }
-
-  private page(after: string, signal?: AbortSignal) {
-    return this.read<ThreadPage>(
-      "threads.list",
-      {
-        project_id: this.scope.project_id,
-        worktree_id: this.scope.worktree_id,
-        after_id: after,
-        limit: 100,
-      },
-      signal,
-    );
-  }
-
-  private async collect(first: ThreadPage, signal?: AbortSignal) {
-    const threads: Thread[] = [];
-    let page = first;
-    for (;;) {
-      threads.push(...page.items);
-      if (!page.next) break;
-      page = await this.page(page.next, signal);
+  private async collect(
+    first: Extract<SyncPage, { unchanged: false }>,
+    signal?: AbortSignal,
+  ) {
+    const threads: Thread[] = [...first.threads];
+    let next = first.next;
+    const filter = scopeFilter(this.scope);
+    while (next) {
+      const page = await this.call<SyncPage>(
+        "inbox.sync",
+        { ...filter, after_id: next, limit: 100 },
+        signal,
+      );
+      if (page.unchanged) break;
+      threads.push(...page.threads);
+      next = page.next;
     }
     return threads.sort(
       (a, b) =>
-        Number(a.resolved) - Number(b.resolved) ||
-        b.last_change - a.last_change,
+        Number(a.status === "resolved") - Number(b.status === "resolved") ||
+        b.last_seq - a.last_seq,
     );
   }
 
   async view(request: ViewRequest, signal?: AbortSignal): Promise<ViewRead> {
-    const result = await this.read<InboxOpen>(
-      "inbox.open",
+    const prefetch =
+      request.includeHistory && request.selected
+        ? {
+            thread_id: request.selected,
+            known_content_seq: request.cached[request.selected],
+          }
+        : {};
+    const result = await this.call<SyncPage>(
+      "inbox.sync",
       {
-        project_id: this.scope.project_id,
-        worktree_id: this.scope.worktree_id,
+        ...scopeFilter(this.scope),
         after: request.after,
-        thread_id: request.selected,
-        fallback: request.defaultSelection && {
-          order: "recent",
-          ...(request.defaultSelection === "project"
-            ? {}
-            : { within: request.defaultSelection }),
-        },
-        history: request.includeHistory
-          ? { order: "recent", known_content_versions: request.cached }
-          : undefined,
+        limit: 100,
+        ...prefetch,
       },
       signal,
     );
-    if ("unchanged" in result) return result;
-    const { catalog, viewer, thread, history } = result;
+    if (result.unchanged) return result;
     return {
       catalog: {
-        items: await this.collect(catalog, signal),
-        cursor: catalog.snapshot,
-        viewer: viewer.actor_id,
+        items: await this.collect(result, signal),
+        cursor: result.cursor,
       },
-      history:
-        thread && history
-          ? {
-              id: thread.id,
-              cursor: history.snapshot,
-              ...(thread.content_change === undefined
-                ? {}
-                : { content: thread.content_change }),
-              messages: history.items.reverse(),
-            }
-          : undefined,
+      history: result.thread
+        ? {
+            id: result.thread.summary.id,
+            cursor: result.cursor,
+            content: result.thread.summary.content_seq,
+            messages: result.thread.messages,
+          }
+        : undefined,
     };
   }
 
-  async recent(thread: Thread, signal?: AbortSignal) {
-    const { items } = await this.read<{ items: Message[] }>(
-      "messages.recent",
-      {
-        thread_id: thread.id,
-        snapshot: thread.last_change,
-        limit: 25,
-      },
+  async thread(thread: Thread, signal?: AbortSignal): Promise<ThreadHistory> {
+    const result = await this.call<{
+      thread: Thread;
+      messages: Message[];
+      snapshot: number;
+    }>(
+      "inbox.thread",
+      { thread_id: thread.id, snapshot: thread.last_seq },
       signal,
     );
-    return items.reverse();
+    return {
+      id: thread.id,
+      cursor: result.snapshot,
+      content: result.thread.content_seq,
+      messages: result.messages,
+    };
   }
 
-  create(title: string, body: string, key: string) {
-    return this.write<{ id: string }>(
+  async create(title: string, body: string, key: string) {
+    const result = await this.write<{ thread: Thread }>(
       "threads.create",
-      {
-        ...(this.scope.checkout
-          ? { checkout: this.scope.checkout }
-          : { project_id: this.scope.project_id }),
-        title,
-        message: { body },
-      },
+      { ...createTarget(this.scope), title, body },
       key,
     );
+    return result.thread;
   }
 
   reply(thread: Thread, body: string, key: string) {
-    return this.write("messages.post", { thread_id: thread.id, body }, key);
+    return this.write("threads.reply", { thread_id: thread.id, body }, key);
   }
 
   seen(thread: Thread) {
-    return this.write("threads.seen", {
+    return this.write("threads.read_state", {
       thread_id: thread.id,
-      cursor: thread.last_change,
+      seen_seq: thread.last_seq,
     });
   }
 
   resolve(thread: Thread) {
     return this.write("threads.resolve", {
       thread_id: thread.id,
-      resolved: !thread.resolved,
+      resolved: thread.status !== "resolved",
     });
+  }
+
+  private async notify(
+    items: DeliveryResult[],
+    mode: Mode,
+    submit: Submit,
+    onSubmitted?: (id: string) => void,
+  ) {
+    const batch: BatchItem[] = items.map(
+      ({ thread_id, delivery_id, generation }) => ({
+        thread_id,
+        delivery_id,
+        generation,
+      }),
+    );
+    if (!batch.length) return 0;
+    try {
+      await submit(formatBatchNotice(batch), mode);
+    } catch (error) {
+      throw new Error(
+        `Submission uncertain; inspect the session before retrying. ${String(error)}`,
+      );
+    }
+    for (const item of batch) onSubmitted?.(item.thread_id);
+    return batch.length;
   }
 
   async send(
@@ -273,120 +282,50 @@ export class Workspace {
       ...new Map(threads.filter(ready).map((t) => [t.id, t])).values(),
     ];
     if (!eligible.length) return 0;
-    const session = await this.sessionID();
     let count = 0;
-    const failures: string[] = [];
+    const skipped: string[] = [];
     for (let offset = 0; offset < eligible.length; offset += 25) {
       try {
-        const { items } = await this.write<{
-          items: {
-            request_id: string | null;
-            dispatchable?: boolean;
-            error?: string;
-          }[];
-        }>("requests.send_batch", {
-          project_id: this.scope.project_id,
-          worktree_id: this.scope.worktree_id,
+        const { items, skipped_thread_ids = [] } = await this.write<{
+          items: DeliveryResult[];
+          skipped_thread_ids?: string[];
+        }>("deliveries.send", {
+          ...scopeFilter(this.scope),
           thread_ids: eligible.slice(offset, offset + 25).map(({ id }) => id),
+          include_drafts: false,
           mode,
-          recipient_session_id: session,
-          published_only: true,
+          target_session: this.sessionID,
         });
-        count += await this.dispatch(
-          items.flatMap(({ request_id, dispatchable }) =>
-            request_id && dispatchable !== false ? [request_id] : [],
-          ),
-          session,
-          mode,
-          submit,
-          onSubmitted,
-        );
-        failures.push(...items.flatMap(({ error }) => (error ? [error] : [])));
+        count += await this.notify(items, mode, submit, onSubmitted);
+        skipped.push(...skipped_thread_ids);
       } catch (error) {
         throw new Error(
-          `${count ? `${count} already submitted. ` : ""}${[...failures, String(error)].join("; ")}`,
+          `${count ? `${count} already submitted. ` : ""}${String(error)}`,
         );
       }
     }
-    if (failures.length)
+    if (skipped.length) {
       throw new Error(
-        `${count ? `${count} already submitted. ` : ""}${failures.join("; ")}`,
+        `${count ? `${count} already submitted. ` : ""}Skipped ${skipped.length} thread(s) without a human message.`,
       );
+    }
     return count;
   }
 
-  async deliverSaved(
+  async deliverQueued(
     thread: Thread,
     submit: Submit,
     onSubmitted?: (id: string) => void,
   ) {
-    const session = await this.sessionID();
-    const work: Request[] = [];
-    let after = 0;
-    for (;;) {
-      const page: { items: Request[]; cursor: number; has_more: boolean } =
-        await this.read("requests.pending", {
-          project_id: this.scope.project_id,
-          worktree_id: this.scope.worktree_id,
-          thread_id: thread.id,
-          after,
-          limit: 25,
-        });
-      work.push(
-        ...page.items.filter((r) => r.recipient_session_id === session),
-      );
-      if (!page.has_more) break;
-      after = page.cursor;
-    }
-    let count = 0;
-    for (const req of work)
-      count += await this.dispatch(
-        [req.id],
-        session,
-        req.mode,
-        submit,
-        onSubmitted,
-      );
-    return count;
-  }
-
-  private async dispatch(
-    ids: string[],
-    session: string,
-    mode: Mode,
-    submit: Submit,
-    onSubmitted?: (id: string) => void,
-  ) {
-    if (!ids.length) return 0;
-    const batch = await this.write<{
-      items: {
-        thread_id: string | null;
-        request_id: string;
-        attempt_id: string | null;
-      }[];
-    }>("requests.claim_batch", {
-      project_id: this.scope.project_id,
-      worktree_id: this.scope.worktree_id,
-      request_ids: ids,
-      session_id: session,
-      mode,
-      lease_ms: defaultLeaseMs,
-      exact_session: true,
-    });
-    const items: Item[] = batch.items.flatMap(
-      ({ thread_id, request_id, attempt_id }) =>
-        thread_id && attempt_id ? [{ thread_id, request_id, attempt_id }] : [],
+    const { items } = await this.write<{ items: DeliveryResult[] }>(
+      "deliveries.deliver_queued",
+      {
+        ...scopeFilter(this.scope),
+        thread_id: thread.id,
+        target_session: this.sessionID,
+      },
     );
-    if (items.length) {
-      try {
-        await submit(notice(this.scope, items), mode);
-      } catch (error) {
-        throw new Error(
-          `Submission uncertain; inspect the session before retrying. ${String(error)}`,
-        );
-      }
-      for (const item of items) onSubmitted?.(item.thread_id);
-    }
-    return items.length;
+    if (!items.length) return 0;
+    return this.notify(items, items[0]!.mode, submit, onSubmitted);
   }
 }

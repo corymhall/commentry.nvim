@@ -31,7 +31,7 @@ depends = ["format_lua", "format_go", "format_executor"]
 
 [tasks.format_lua]
 description = "Format Lua sources"
-run = "stylua lua tests plugin capture integrations repro.lua"
+run = "stylua lua tests plugin integrations repro.lua"
 
 [tasks.format_go]
 description = "Format Go sources"
@@ -39,7 +39,7 @@ run = "golangci-lint fmt"
 
 [tasks.lint_stylua]
 description = "Check formatting with StyLua"
-run = "stylua --check lua tests plugin capture integrations repro.lua"
+run = "stylua --check lua tests plugin integrations repro.lua"
 
 [tasks.lint_selene]
 description = "Lint Lua with Selene"
@@ -114,7 +114,7 @@ run = "node --test tests/pi*.test.ts"
 
 [tasks.lint_pi]
 description = "Type-check the Pi extension, views, receiver and tests"
-run = "integrations/executor/node_modules/.bin/tsc --ignoreConfig --noEmit --strict --skipLibCheck --module nodenext --moduleResolution nodenext --target es2022 --types node --typeRoots integrations/executor/node_modules/@types --allowImportingTsExtensions tests/pi-host.d.ts integrations/pi/index.ts integrations/pi/threads.ts integrations/pi/executor.ts integrations/pi/executor-client.ts integrations/pi/receiver.ts integrations/pi/thread-cache.ts integrations/pi/workspace.ts tests/pi*.test.ts"
+run = "integrations/executor/node_modules/.bin/tsc --ignoreConfig --noEmit --strict --skipLibCheck --module nodenext --moduleResolution nodenext --target es2022 --types node --typeRoots integrations/executor/node_modules/@types --allowImportingTsExtensions tests/pi-host.d.ts integrations/pi/index.ts integrations/pi/threads.ts integrations/pi/controller.ts integrations/pi/inbox-view.ts integrations/pi/cards-view.ts integrations/pi/executor.ts integrations/pi/executor-client.ts integrations/pi/receiver.ts integrations/pi/thread-cache.ts integrations/pi/workspace.ts tests/pi*.test.ts"
 
 [tasks.smoke_pi]
 description = "Offline native delivery and Cards focus smoke with an installed Pi host"
