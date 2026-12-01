@@ -10,9 +10,22 @@ from the repository root. Use `mise run ci` for the full local gate and
 - Keep setup idempotent and validate configuration in `lua/commentry/config.lua`.
 - Keep all conversations in the inbox backend. Preserve captured text and Git
   provenance, including for Diffview scratch buffers.
-- Keep original captures immutable. Separate read state, resolution, and work
-  progress. Commit each inbox mutation and its change records in one transaction.
+- Keep original captures and sent messages immutable (only `draft` threads may
+  be edited or discarded before sending). Separate read state, resolution, and
+  delivery progress. Commit each mutation, its change records, and its retry
+  receipt in one transaction.
 - Follow [Executor and client ownership](docs/backend-architecture.md).
+- Keep the Executor backend small and single-owner: 9 tables, 16 unversioned
+  tools under `commentry.{inbox,threads,deliveries}`, and a ~1,500 LOC ceiling
+  across `integrations/executor/*.ts`. Do not add tables, tools, or
+  multi-tenant/lease layers without an active caller in the same change.
+- Keep `commentry executor-client` as the single Executor transport across the
+  repo. Do not add new `executor call` subprocess wrappers. Keep `commentry
+  scope` and `commentry agent` pure-local with state in
+  `$XDG_STATE_HOME/commentry/`.
+- Keep individual source files under ~350 LOC; split by responsibility before
+  growing monolithic modules.
+- Keep `scripts/ui_bridge.lua` outside runtime `lua/`.
 - Keep tests deterministic and offline-safe. Do not add network-dependent tests.
 - Never fall back to terminal paste after a native Pi submission error.
 - Keep Commentry's bundled skills and startup guidance procedural. Users choose

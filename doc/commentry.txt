@@ -9,12 +9,12 @@ INSTALL                                           *commentry.install*
 
 Required dependencies: Neovim 0.10+, nui.nvim, the Executor CLI, the local
 Commentry CLI, and the Commentry Executor app. See the repository README for
-installation and Executor sign-in.
+installation and single-owner Executor sign-in.
 
 Optional integrations:                            *commentry.dependencies*
 - diffview.nvim captures comments from Git diffs.
 - snacks.nvim provides fuzzy conversation search and optional animations.
-- Rex connects Commentry to existing agent sessions and clipboard capture.
+- Rex discovers, focuses, and delivers to running agent sessions.
 
 SETUP                                             *commentry.setup*
 
@@ -22,31 +22,31 @@ A plugin manager can call setup with the defaults: >
 
     require("commentry").setup({})
 <
-Open the inbox with :Commentry inbox. An unbound Git checkout in a single
-workspace uses an automatically matched repository project. A directory
-outside Git uses its own project. The first save creates the project and
-registers the checkout if needed. Opening the inbox alone does not create
-either record. Linked Git worktrees share a project but
-have separate thread lists by default. Use :Commentry inbox project to see
-threads across that repository. Delivery still uses the current worktree's
-selected agent; batch send is limited to that worktree. An explicitly bound
-project without a checkout record remains a project-wide destination.
+Open the inbox with :Commentry inbox. An unbound Git checkout maps
+automatically to its repository project and worktree. A directory outside Git
+uses its own project. The first save auto-provisions the project and worktree;
+opening the inbox alone does not create either record. Linked Git worktrees
+share one project with separate thread lists by default. Use :Commentry inbox
+project to see threads across the repository. Delivery uses the current
+worktree's selected agent; batch send is limited to that worktree.
 
-To override the destination, use :Commentry inbox bind to select an existing
-workspace project. For automation, use: >
+To override the destination locally, use :Commentry inbox bind to select an
+existing project. For automation, use: >
 
-    :Commentry inbox bind WORKSPACE_ID PROJECT_ID [IDENTITY]
+    :Commentry inbox bind PROJECT_ID [WORKTREE_ID]
 <
-Binding is local to the worktree or directory. :Commentry inbox unbind removes
-the binding without deleting or moving conversations. A Git checkout can then
-be matched automatically again.
+Overrides are stored locally in $XDG_STATE_HOME/commentry/overrides.json
+(independent of $NVIM_APPNAME). :Commentry inbox unbind removes the override
+without deleting or moving conversations, returning a Git checkout to
+automatic matching.
 
 INBOX                                             *commentry.inbox*
 
 :Commentry comment
-    Comment on the current line. Use a command range to capture multiple lines.
-    Ctrl-s or normal-mode Enter saves. Normal-mode Esc, q, or Ctrl-c cancels.
-    Insert-mode Esc returns to normal mode.
+    Comment on the current line. Use a command range to capture multiple
+    lines. Ctrl-s or normal-mode Enter saves a draft. Ctrl-d saves and sends.
+    Normal-mode Esc, q, or Ctrl-c cancels. Insert-mode Esc returns to normal
+    mode.
 
 :Commentry capture-text [register]
     Comment on copied text. The default is the unnamed register. Use + for
@@ -56,32 +56,39 @@ INBOX                                             *commentry.inbox*
     Start a project conversation without captured text. Inside the inbox, n
     starts a new conversation.
 
-:Commentry inbox [unread|read|open|resolved|queued]
-    Open the project inbox. The default view excludes resolved threads.
-    :Commentry inbox THREAD_ID opens a workspace thread in a bound checkout.
+:Commentry inbox [project|unread|read|open|resolved|queued]
+    Open the worktree inbox (or the whole repository with project). The
+    default view excludes resolved threads. :Commentry inbox THREAD_ID opens a
+    specific thread in repository scope.
 
-New comments are pending until sent. In the inbox, ge edits a pending comment
-and gd discards it after confirmation. Saving does not send it. Press s to send
-one thread or gs to send new project comments. Sending freezes the pending
-comment, even if delivery fails. Later messages are replies.
+New comments start as drafts until sent. In the inbox, ge edits a draft and gd
+discards it after confirmation. Saving a draft does not send it. Press s to
+queue, send, or resend one thread, or gs to send all unsent comments in the
+current worktree. Sending promotes a draft to an open thread and freezes the
+opening message; later messages are immutable replies.
 
 Inbox keys:
     j, k       Select a thread.
-    r          Edit a pending comment or reply.
+    r          Edit a draft comment or focus the inline reply.
     :write     Save a reply. Press s to send after saving.
-    s, gs      Send one thread or new project comments.
-    S          Select an existing agent.
-    m          Choose queue or steer.
-    t          Retry after inspecting partial work.
+    ge, gd     Edit or discard a draft comment.
+    n          Start a new standalone thread.
+    s, gs      Queue, send, or resend one thread, or send unsent worktree
+               comments.
+    S          Attach an existing project agent.
+    a          Inspect attached agent status, focus, or deliver queued items.
+    d          Cancel a queued delivery.
+    m          Choose queue or steer send mode.
     x          Resolve or reopen a thread.
-    u          Toggle read state.
+    u          Toggle read or unread state.
     f          Choose a filter.
     /, g/      Search from the list or any panel.
+    gz         Maximize or restore the current panel.
     gy         Copy a thread reference.
-    gl, gf     Select a source section or open its file.
+    gl, gf     Select a source section or jump to its file.
     za, zR     Toggle a fold or expand all folds.
     e          Expand or collapse source context.
-    i          Inspect capture and Git details.
+    i          Inspect capture and Git provenance details.
     R          Refresh.
     ?          Show all inbox keys.
     q          Close the inbox.
@@ -89,18 +96,18 @@ Inbox keys:
 Select text in the source pane and press r to quote it in a reply. In the
 conversation pane, visual mc quotes selected text and visual mn starts a new
 thread with that text. Unsaved replies survive thread switches and closing the
-inbox during the current Neovim session. Saved history cannot be edited through
-the reply buffer.
+inbox during the current Neovim session. Saved history cannot be edited
+through the reply buffer.
 
 Resolving marks displayed activity read. Reopening preserves read state. New
-activity can make a resolved thread unread again. Search previews and copying a
-thread reference do not mark it read.
+agent activity can make a resolved thread unread again. Search previews and
+copying a thread reference do not mark a thread read.
 
 COMMANDS                                          *commentry.commands*
 
     :Commentry inbox       Open the inbox.
     :Commentry comment     Capture a line or range.
-    :Commentry edit        Edit a pending comment at the cursor.
+    :Commentry edit        Edit a draft comment at the cursor.
     :Commentry capture-text [register]
                            Capture copied text.
     :Commentry new-thread  Start a conversation without a capture.
@@ -146,18 +153,20 @@ In Rex, load the agent actions and reload the Rex configuration: >
 
     dofile("/path/to/commentry.nvim/integrations/rex/agents.lua").setup()
 <
-Select a running Pi or Codex session with S in the inbox. Queue sends a
-follow-up; steer submits directly. Check the agent before retrying uncertain
-or failed delivery. Submitting to an agent is not proof that it read or
-answered the request. Cancelling a request cannot remove work already sent to
-an agent's queue.
+Select a running Pi or Codex session with S in the inbox, or press a to
+inspect status, focus the agent, or deliver queued threads. Queue sends a
+follow-up; steer submits directly. Deliveries are lease-free and fenced by a
+monotonic generation counter: inspecting the agent and pressing s resends with
+a new generation cleanly. Transport acceptance is not proof that the agent
+read or answered the request. Press d to cancel a queued delivery; cancelling
+cannot remove work already submitted to an agent's queue.
 
 For Pi, install the local Commentry CLI and the extension: >
 
     mise run install-commentry
     pi install /absolute/path/to/commentry.nvim/integrations/pi
 <
-Restart Pi or run /reload. Pi 1.7+ can open the current worktree with /threads
+Restart Pi or run /reload. Pi 1.7+ can open the current checkout with /threads
 inbox or /threads cards. Inbox shows scope, unread and ready counts, and a
 Markdown conversation. In a narrow pane, press Enter to open a thread and
 Esc or Left to go back to the list. Cards show delivery state separately from
@@ -165,28 +174,29 @@ unread status and preview conversations already loaded in this session. F8
 switches focus between Cards and Pi. Press ? in either view for shortcuts or
 use /threads close to hide the view. Viewing a preview does not mark it read.
 
-The native commentry tool and the standalone Rex clipboard composer use the
-same v2 destination as Neovim. Pi shows the 25 most recent messages; use
-Neovim for older messages and saved evidence. For an empty worktree, save
-the first thread from Neovim or use the native commentry tool to create it.
+The Pi extension's commentry tool and /threads views share the same warm
+commentry executor-client bridge and checkout destination as Neovim. For an
+empty worktree, save the first thread from Neovim, /threads, or the commentry
+tool to auto-provision it.
 
-Pi normally uses native delivery. Set COMMENTRY_PI_TRANSPORT=rex for an
-intentional terminal fallback. Native delivery errors never trigger fallback.
-The Pi extension and Neovim must use the same COMMENTRY_INBOX_DIR when set.
-Install the shared Commentry skill for agent request and recovery instructions.
+Pi normally uses native Unix socket delivery. Set COMMENTRY_PI_TRANSPORT=rex
+for an intentional terminal fallback. Native delivery errors never trigger
+fallback. Local overrides and selected agent targets live in
+$XDG_STATE_HOME/commentry/ (independent of $NVIM_APPNAME). Install the shared
+Commentry skill for agent API and COMMENTRY_BATCH delivery instructions.
 
 PERSISTENCE                                       *commentry.persistence*
 
-Executor stores conversations and immutable captures. A workspace file capture
-contains the selection and up to 16 nearby lines on each side. It can include
-Git provenance and a focused Diffview patch. A selection must fit in one
-256 KiB artifact. Unsaved text remains part of the capture.
+Executor stores conversations, deliveries, and immutable captures. A file
+capture contains the selection and up to 16 nearby lines on each side, with
+optional Git provenance and a focused Diffview patch. Each capture payload
+must fit in 256 KiB. Unsaved editor text remains part of the capture.
 
 TROUBLESHOOTING                                   *commentry.troubleshooting*
 
 Run :checkhealth commentry and :Commentry diagnostics. Confirm that commentry
 and executor are on PATH and that Executor is signed in to the correct host.
-Inspect the agent session before retrying delivery.
+Inspect the agent session before resending an uncertain delivery.
 
 =============================================================================
 vim:tw=78:ts=8:noet:ft=help:norl:

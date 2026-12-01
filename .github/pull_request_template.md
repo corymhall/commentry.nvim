@@ -17,7 +17,7 @@
 <!-- What could go wrong? Does this touch config validation, store schema, or the review context identity scheme? -->
 
 ## Backwards Compatibility
-<!-- Does this change affect existing commentry.json stores or user-facing config options? -->
+<!-- Does this change affect existing Executor migrations, local state files, or user-facing config options? -->
 
 ## Rollback
 <!-- How to revert if this causes problems. -->

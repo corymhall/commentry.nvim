@@ -35,34 +35,43 @@ sign in to the app's host:
 executor login --host https://YOUR_EXECUTOR
 ```
 
-Use the same hostname for tool and app-management commands. `executor apps
-login` authorizes app management only; Pi and Neovim still need the tool login
-above.
+Commentry is single-owner and uses your Executor login directly. Use the same
+hostname for tool and app-management commands; `executor apps login` authorizes
+app management only, so Pi and Neovim still need `executor login` above.
 
 In your checkout, open the worktree inbox with `:Commentry inbox`. The first
-save creates the project and registers the checkout if needed. Use
-`:Commentry inbox project` to see all worktrees in the repository, or
-`:Commentry inbox bind` to choose a different destination.
+save auto-provisions the project and worktree. Use `:Commentry inbox project`
+to view all worktrees in the repository, or `:Commentry inbox bind` to override
+the local checkout destination.
 
 ## Use the inbox
 
 Run `:Commentry comment` on a line, or select a range and run the command. Save
-with `Ctrl-s`. Open `:Commentry inbox` to read or send the comment. Press `?`
-inside the inbox for its keys.
+a draft with `Ctrl-s` or save and send with `Ctrl-d`. Open `:Commentry inbox`
+to read, edit drafts, reply, or send threads. Press `?` inside the inbox for
+all keys.
 
 Use `:Commentry capture-text +` to comment on clipboard text, or
 `:Commentry new-thread` to start a conversation without a capture. Install
 `diffview.nvim` and use `:Commentry open` to comment on a diff.
 
 For commands, keymaps, configuration, and integration details, run
-`:help commentry`. For agent delivery, install the
-[Commentry skill](skills/README.md). Pi users can also install the extension:
+`:help commentry`.
+
+## Agent integrations
+
+For agent delivery, install the [Commentry skill](skills/README.md).
+
+Pi users can install the extension for native socket delivery, the `commentry`
+tool, and `/threads [inbox|cards|close]`:
 
 ```sh
 pi install /absolute/path/to/commentry.nvim/integrations/pi
 ```
 
-Restart Pi or use `/reload`. See `:help commentry.agent` for Pi and Rex setup.
+Restart Pi or run `/reload`. Rex users can load
+`integrations/rex/agents.lua` for agent session discovery, focus, and delivery.
+See `:help commentry.agent` for Pi and Rex setup.
 
 ## Develop
 

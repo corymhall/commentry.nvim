@@ -12,6 +12,6 @@ if [[ ! -f "$fixture" || ! -x "$fixture" || $(command -v executor) != "$fixture"
   exit 1
 fi
 export COMMENTRY_TEST_EXECUTOR=1
-unset COMMENTRY_V2_FIXTURE_DB
+unset COMMENTRY_FIXTURE_DB
 
 nvim -l tests/minit.lua --minitest "$@"

@@ -60,9 +60,6 @@ scenario_name() {
     inbox)
       printf '%s\n' "rpc-inbox"
       ;;
-    capture)
-      printf '%s\n' "rpc-capture"
-      ;;
     *)
       echo "Unknown scenario: $1" >&2
       exit 1
@@ -81,9 +78,6 @@ scenario_title() {
     inbox)
       printf '%s\n' "RPC Universal Inbox"
       ;;
-    capture)
-      printf '%s\n' "RPC Clipboard Capture"
-      ;;
     *)
       echo "Unknown scenario: $1" >&2
       exit 1
@@ -101,9 +95,6 @@ scenario_caption() {
       ;;
     inbox)
       printf '%s\n' "Project inbox with a focused snapshot diff beside its conversation."
-      ;;
-    capture)
-      printf '%s\n' "Temporary capture editor with immutable clipboard preview and multiline comment."
       ;;
     *)
       echo "Unknown scenario: $1" >&2

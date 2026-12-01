@@ -128,7 +128,7 @@ Extend the RPC bridge if:
 
 Current bridge files:
 
-- `lua/commentry/dev/ui_bridge.lua`
+- `scripts/ui_bridge.lua`
 - `scripts/ui-capture-rpc.lua`
 - `scripts/ui-capture-rpc`
 

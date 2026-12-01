@@ -1,48 +1,78 @@
 # Executor and client ownership
 
 Executor exposes the shared Commentry contract through MCP. Neovim, Pi, a web
-UI and agents can present different workflows over the same durable records.
+or phone UI, and coding agents can present different workflows over the same
+durable records.
 
 ## Executor and the MCP contract
 
-- Own shared state, access control and durable IDs for projects, conversations,
-  evidence, participants, requests and session references. Authorize each
-  operation against the authenticated caller's access.
-- Keep original evidence immutable. Store revisions and anchors so any client
-  can recover the exact evidence a discussion or request used.
-- Enforce shared state transitions at the API, including read acknowledgement,
-  resolution, assignment, claims, leases and completion. Keep human read
-  position, conversation resolution and work progress independent.
-- Commit a mutation with its change records and any retry receipt in one
-  transaction. Expose stable cursors for catching up and idempotency keys for
-  retryable writes. Let a reader acknowledge the version it displayed.
-- Store session references and durable activity so another client can find the
-  same conversation and identify the runtime that can continue its work.
-  A session reference identifies a harness, host and session when available.
-- Keep authorship labels separate from access control. Agent callers declare
-  their harness on new conversations and ordinary replies. Assigned answers
-  use the attempt's session. The harness label is display metadata, not a
-  credential, and does not change the authenticated workspace member.
+- Single-owner authentication: rely directly on Executor's authenticated user or
+  org (`requirements = {}`). Do not maintain separate workspace, membership, or
+  RBAC layers inside the Commentry app.
+- Compact schema and API: 9 `STRICT` SQLite tables (`projects`, `worktrees`,
+  `threads`, `messages`, `blobs`, `captures`, `deliveries`, `changes`,
+  `receipts`) and 16 unversioned MCP tools across three namespaces:
+  - `commentry.inbox`: `sync`, `thread`, `locations`, `changes`
+  - `commentry.threads`: `create`, `edit_draft`, `discard_draft`, `reply`,
+    `read_state`, `resolve`
+  - `commentry.deliveries`: `send`, `deliver_queued`, `cancel`, `get`, `ack`,
+    `finish`
+- Immutable captures and sent messages: store content-addressed `blobs` (up to
+  256 KiB) and immutable `captures` (`file`, `diff`, `text`, `quote`) holding
+  excerpts, line or offset ranges, and Git provenance JSON so agents can
+  reconstruct wider context without storing whole files. Draft threads
+  (`status = 'draft'`) may be edited or discarded until first send; sent
+  messages and captures are immutable.
+- Independent thread state: keep human read position (`seen_seq`,
+  `unread_override`), thread status (`draft`, `open`, `resolved`, `discarded`),
+  and delivery progress (`queued`, `sent`, `working`, `completed`, `canceled`)
+  separate.
+- Lease-free delivery with generation fencing: one open delivery per thread,
+  fenced by a monotonic `generation` counter (no leases, expiry timers, or
+  claim-handoff tables). Sending to an active agent bumps `generation` and
+  overwrites any prior open delivery cleanly. Agents pick up a delivery, its
+  pinned messages, and its captures in one `deliveries.get` call, acknowledge
+  `(delivery_id, generation)` with `deliveries.ack` (`sent` -> `working`), and
+  atomically save their answer and mark `completed` with `deliveries.finish`.
+  Stale generations are rejected.
+- Transactional atomicity: commit every write with its `changes` rows and its
+  30-day idempotency `receipts` row in one transaction. `inbox.sync` supports
+  `worktree`, `project`, and `all` scopes with O(1) quiet-poll `after` cursor
+  short-circuits and optional thread prefetching.
+- Display-only authorship metadata: agents pass `agent_runtime` on
+  `threads.create` or `threads.reply` and `harness` on `deliveries.finish`.
+  Authorship labels are display metadata, not credentials.
 
 ## Clients and runtime hosts
 
-- Own presentation, navigation, keybindings, window layout, local preferences
-  and disposable caches. A client can poll the change feed or expose a watch
-  stream over it.
-- Read the clipboard, editor, worktree and Git state on the device that has
-  them. Send the captured bytes and provenance through MCP. Resolve a local
-  checkout path on its host. Use stable project IDs in the v2 API.
-- Discover, verify, focus and resume sessions where they run. Treat live process
-  state, terminal I/O and private sockets as host capabilities. A host claims
-  saved work before invoking a local runtime. Report acknowledgement and
-  completion to Executor.
-- Keep transport acceptance, agent acknowledgement and a saved answer distinct.
-  Inspect the existing session before retrying an uncertain submission. Resume
-  a paused Executor call using its request ID. Reuse the same idempotency key
-  when retrying an API write with a known receipt contract.
+- Thin, modular frontends (Neovim plugin, Pi extension, future web or phone UI)
+  own presentation, navigation, keybindings, window layout, local preferences,
+  and disposable caches.
+- Single Executor transport everywhere: `commentry executor-client` is the sole
+  persistent warm stdio-to-`executor mcp` bridge in the repository, handling
+  interactive approvals and elicitation. Frontends call
+  `commentry.{inbox,threads,deliveries}.*` exclusively through it.
+- Pure-local Go host (`commentry`): makes zero Executor calls outside
+  `executor-client` and stores local state in `$XDG_STATE_HOME/commentry/`
+  (fallback `~/.local/state/commentry`, independent of `$NVIM_APPNAME`):
+  - `commentry scope` (`bind`, `unbind`) resolves canonical checkout paths,
+    normalized Git `repo_key`/`worktree_key`/`name`, and explicit user
+    overrides in `overrides.json`.
+  - `commentry agent` (`list`, `status`, `select`, `detach`, `focus`,
+    `deliver`) manages per-worktree targets in `targets.json` and submits
+    `COMMENTRY_BATCH` notices through pluggable `Harness` adapters (Pi native
+    Unix socket via `pibridge`, Rex terminal panes via `rex`, ready for future
+    adapters such as `agy`). Native Pi socket errors never fall back to
+    terminal paste.
+- Keep transport acceptance, agent acknowledgement (`working`), and a saved
+  answer (`completed`) distinct. Inspect the target session before resending an
+  uncertain submission. Resume paused Executor calls rather than replaying
+  them, and reuse the same `key` and payload when retrying a write whose result
+  was lost.
 
 ## Runtime boundary
 
-The official `executor` CLI owns sign-in. Local clients capture editor and Git
-state, then send evidence to Executor. The Executor app saves the evidence and
-claims work. A local host submits claimed work to the selected runtime.
+The official `executor` CLI owns sign-in. Local frontends capture editor and
+Git state, talk to Executor through `commentry executor-client`, and use the
+pure-local `commentry scope` and `commentry agent` commands for checkout keys,
+overrides, agent discovery, and `COMMENTRY_BATCH` delivery.
