@@ -1,13 +1,13 @@
 import { defineApp, router } from "apps";
-import { requirements, v2 } from "./v2-api.js";
+import { deliveries, inbox, requirements, threads } from "./api.js";
 
 export default defineApp(requirements, {
   tools: router(
-    { v2 },
+    { inbox, threads, deliveries },
     {
       title: "Commentry",
       description:
-        "Workspace and worktree inbox shared by Neovim, Rex and coding agents.",
+        "Single-owner worktree and project inbox shared by Neovim, Pi, and coding agents.",
     },
   ),
 });
