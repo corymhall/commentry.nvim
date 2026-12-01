@@ -1,303 +1,428 @@
 import type { Sql, SqlReader } from "apps";
-import type { In } from "./api.js";
-import * as Cap from "./captures.js";
-import * as C from "./core.js";
+import type { ToolInput } from "./api.js";
+import * as captures from "./captures.js";
+import * as core from "./core.js";
 
-const validMode = (m?: "queue" | "steer") => {
-  const mode = m ?? "queue";
-  C.ok(mode === "queue" || mode === "steer", "invalid delivery mode");
+function parseDeliveryMode(requestedMode?: "queue" | "steer") {
+  const mode = requestedMode ?? "queue";
+  core.assertCondition(
+    mode === "queue" || mode === "steer",
+    "invalid delivery mode",
+  );
   return mode;
-};
+}
 
-function sendOne(
+function sendSingleDelivery(
   tx: SqlReader,
-  t: C.ThreadSummary,
+  thread: core.ThreadSummary,
   mode: "queue" | "steer",
-  target: string | null,
-  override?: string,
+  targetSession: string | null,
+  instructionsOverride?: string,
 ) {
-  const msg = C.first<{ id: string; body: string }>(
+  const latestHumanMessage = core.queryFirst<{ id: string; body: string }>(
     tx,
     "SELECT id,body FROM messages WHERE thread_id=? AND author_kind='human' ORDER BY seq DESC LIMIT 1",
-    t.id,
+    thread.id,
   );
-  const instructions = override ?? msg?.body;
-  if (!instructions) return null;
-  C.text(instructions, 16384, "instructions");
-  if (t.status === "draft")
-    tx.exec("UPDATE threads SET status='open' WHERE id=?", t.id);
-  const state = target ? "sent" : "queued";
-  const open = C.first<{ id: string; generation: number }>(
+  const instructions = instructionsOverride ?? latestHumanMessage?.body;
+  if (!instructions) {
+    return null;
+  }
+
+  core.requireText(instructions, 16384, "instructions");
+  if (thread.status === "draft") {
+    tx.exec("UPDATE threads SET status='open' WHERE id=?", thread.id);
+  }
+
+  const nextState = targetSession ? ("sent" as const) : ("queued" as const);
+  const openDelivery = core.queryFirst<{ id: string; generation: number }>(
     tx,
     "SELECT id,generation FROM deliveries WHERE thread_id=? AND state IN ('queued','sent','working') LIMIT 1",
-    t.id,
+    thread.id,
   );
-  const delivery_id = open?.id ?? C.id(),
-    seq = C.log(tx, `delivery.${state}`, delivery_id, t);
-  const generation = open
-    ? open.generation + 1
-    : (C.first<{ g: number | null }>(
-        tx,
-        "SELECT MAX(generation) AS g FROM deliveries WHERE thread_id=?",
-        t.id,
-      )?.g ?? 0) + 1;
+
+  const deliveryId = openDelivery?.id ?? core.generateId();
+  const seq = core.appendChange(
+    tx,
+    `delivery.${nextState}`,
+    deliveryId,
+    thread,
+  );
+
+  let nextGeneration: number;
+  if (openDelivery) {
+    nextGeneration = openDelivery.generation + 1;
+  } else {
+    const previousMax = core.queryFirst<{ max_generation: number | null }>(
+      tx,
+      "SELECT MAX(generation) AS max_generation FROM deliveries WHERE thread_id=?",
+      thread.id,
+    );
+    nextGeneration = (previousMax?.max_generation ?? 0) + 1;
+  }
+
   tx.exec(
     `INSERT INTO deliveries(id,thread_id,trigger_message_id,instructions,mode,state,generation,target_session,created_seq,updated_seq)
      VALUES (?,?,?,?,?,?,?,?,?,?)
      ON CONFLICT(id) DO UPDATE SET trigger_message_id=excluded.trigger_message_id,instructions=excluded.instructions,
        mode=excluded.mode,state=excluded.state,generation=excluded.generation,target_session=excluded.target_session,updated_seq=excluded.updated_seq`,
-    delivery_id,
-    t.id,
-    msg?.id ?? null,
+    deliveryId,
+    thread.id,
+    latestHumanMessage?.id ?? null,
     instructions,
     mode,
-    state,
-    generation,
-    target,
+    nextState,
+    nextGeneration,
+    targetSession,
     seq,
     seq,
   );
+
   return {
-    thread_id: t.id,
-    delivery_id,
-    generation,
-    state,
+    thread_id: thread.id,
+    delivery_id: deliveryId,
+    generation: nextGeneration,
+    state: nextState,
     mode,
-    target_session: target,
+    target_session: targetSession,
   };
 }
 
-function activeDelivery(tx: SqlReader, deliveryId: string, generation: number) {
-  C.int(generation, 1, Number.MAX_SAFE_INTEGER, "generation");
-  const d = C.first(tx, "SELECT * FROM deliveries WHERE id=?", deliveryId);
-  C.ok(d, "unknown delivery");
-  C.ok(d.generation === generation, "stale delivery generation");
-  C.ok(d.state === "sent" || d.state === "working", "delivery is not active");
-  return { d, t: C.getThread(tx, d.thread_id as string) };
+function requireActiveDelivery(
+  tx: SqlReader,
+  deliveryId: string,
+  generation: number,
+) {
+  core.requireInteger(generation, 1, Number.MAX_SAFE_INTEGER, "generation");
+  const delivery = core.queryFirst(
+    tx,
+    "SELECT * FROM deliveries WHERE id=?",
+    deliveryId,
+  );
+  core.assertCondition(delivery, "unknown delivery");
+  core.assertCondition(
+    delivery.generation === generation,
+    "stale delivery generation",
+  );
+  core.assertCondition(
+    delivery.state === "sent" || delivery.state === "working",
+    "delivery is not active",
+  );
+  return {
+    delivery,
+    thread: core.requireThread(tx, delivery.thread_id as string),
+  };
 }
 
-export async function deliveriesSend(sql: Sql, input: In<"send">) {
-  const mode = validMode(input.mode),
-    target = input.target_session
-      ? C.text(input.target_session, 256, "target_session")
-      : null;
-  C.ok(
-    mode !== "steer" || target !== null,
+export async function deliveriesSend(sql: Sql, input: ToolInput<"send">) {
+  const mode = parseDeliveryMode(input.mode);
+  const targetSession = input.target_session
+    ? core.requireText(input.target_session, 256, "target_session")
+    : null;
+
+  core.assertCondition(
+    mode !== "steer" || targetSession !== null,
     "steer mode requires target_session",
   );
+
   if (input.instructions !== undefined) {
-    C.ok(
+    core.assertCondition(
       Boolean(input.thread_id),
       "instructions override requires a single thread_id",
     );
-    C.text(input.instructions, 16384, "instructions");
+    core.requireText(input.instructions, 16384, "instructions");
   }
-  C.ok(
+
+  core.assertCondition(
     !(input.thread_id && input.thread_ids),
     "specify thread_id or thread_ids, not both",
   );
-  return C.write(sql, "deliveries.send", input, (tx) => {
-    const items: NonNullable<ReturnType<typeof sendOne>>[] = [],
-      skipped_thread_ids: string[] = [];
+
+  return core.runIdempotentWrite(sql, "deliveries.send", input, (tx) => {
+    const items: NonNullable<ReturnType<typeof sendSingleDelivery>>[] = [];
+    const skippedThreadIds: string[] = [];
+
     if (input.thread_id) {
-      const sent = sendOne(
+      const sentDelivery = sendSingleDelivery(
         tx,
-        C.getThread(tx, input.thread_id),
+        core.requireThread(tx, input.thread_id),
         mode,
-        target,
+        targetSession,
         input.instructions,
       );
-      C.ok(sent, "no human message to send");
-      return { items: [sent], skipped_thread_ids, cursor: C.head(tx) };
+      core.assertCondition(sentDelivery, "no human message to send");
+      return {
+        items: [sentDelivery],
+        skipped_thread_ids: skippedThreadIds,
+        cursor: core.currentChangeSeq(tx),
+      };
     }
-    let ids: readonly string[];
+
+    let threadIds: readonly string[];
     if (input.thread_ids) {
-      C.ok(
+      const uniqueThreadIds = new Set(input.thread_ids);
+      core.assertCondition(
         input.thread_ids.length >= 1 &&
           input.thread_ids.length <= 25 &&
-          new Set(input.thread_ids).size === input.thread_ids.length,
+          uniqueThreadIds.size === input.thread_ids.length,
         "thread_ids requires 1 to 25 distinct IDs",
       );
-      ids = input.thread_ids;
+      threadIds = input.thread_ids;
     } else {
-      const s = C.resolveScope(tx, input),
-        status =
-          input.include_drafts === false
-            ? "t.status='open'"
-            : "t.status IN ('open','draft')";
-      ids = s.empty
+      const scope = core.resolveScope(tx, input);
+      const statusFilter =
+        input.include_drafts === false
+          ? "t.status='open'"
+          : "t.status IN ('open','draft')";
+
+      threadIds = scope.empty
         ? []
-        : C.all<{ id: string }>(
-            tx,
-            `SELECT t.id FROM (${C.threadSelect}) t WHERE ${status}${s.where("t")} AND t.unsent=1 ORDER BY t.created_at ASC, t.id ASC LIMIT 25`,
-            ...s.args,
-          ).map((r) => r.id);
+        : core
+            .queryAll<{ id: string }>(
+              tx,
+              `SELECT t.id FROM (${core.THREAD_SELECT_SQL}) t WHERE ${statusFilter}${scope.where("t")} AND t.unsent=1 ORDER BY t.created_at ASC, t.id ASC LIMIT 25`,
+              ...scope.args,
+            )
+            .map((row) => row.id);
     }
-    for (const tid of ids) {
-      const sent = sendOne(tx, C.getThread(tx, tid), mode, target);
-      if (sent) items.push(sent);
-      else skipped_thread_ids.push(tid);
+
+    for (const threadId of threadIds) {
+      const sentDelivery = sendSingleDelivery(
+        tx,
+        core.requireThread(tx, threadId),
+        mode,
+        targetSession,
+      );
+      if (sentDelivery) {
+        items.push(sentDelivery);
+      } else {
+        skippedThreadIds.push(threadId);
+      }
     }
-    return { items, skipped_thread_ids, cursor: C.head(tx) };
+
+    return {
+      items,
+      skipped_thread_ids: skippedThreadIds,
+      cursor: core.currentChangeSeq(tx),
+    };
   });
 }
 
 export async function deliveriesDeliverQueued(
   sql: Sql,
-  input: In<"deliver_queued">,
+  input: ToolInput<"deliver_queued">,
 ) {
-  const target = C.text(input.target_session, 256, "target_session");
-  if (input.mode !== undefined) validMode(input.mode);
-  return C.write(sql, "deliveries.deliver_queued", input, (tx) => {
-    let where = "d.state='queued' AND t.status<>'discarded'";
-    const args: string[] = [];
-    if (input.delivery_id || input.thread_id) {
-      where += input.delivery_id ? " AND d.id=?" : " AND d.thread_id=?";
-      args.push((input.delivery_id ?? input.thread_id)!);
-    } else {
-      const s = C.resolveScope(tx, input);
-      if (s.empty) return { items: [], cursor: C.head(tx) };
-      where += s.where("t");
-      args.push(...s.args);
-    }
-    const rows = C.all(
-      tx,
-      `SELECT d.id,d.thread_id,t.project_id,t.worktree_id,d.generation,d.mode FROM deliveries d JOIN threads t ON t.id=d.thread_id WHERE ${where} ORDER BY d.created_seq ASC LIMIT 25`,
-      ...args,
-    );
-    const items = rows.map((d) => {
-      const generation = (d.generation as number) + 1,
-        mode = input.mode ?? (d.mode as string);
-      const seq = C.log(tx, "delivery.sent", d.id as string, {
-        project_id: d.project_id as string,
-        worktree_id: d.worktree_id as string | null,
-        id: d.thread_id as string,
-      });
-      tx.exec(
-        "UPDATE deliveries SET state='sent',generation=?,mode=?,target_session=?,updated_seq=? WHERE id=?",
-        generation,
-        mode,
-        target,
-        seq,
-        d.id as string,
+  const targetSession = core.requireText(
+    input.target_session,
+    256,
+    "target_session",
+  );
+  if (input.mode !== undefined) {
+    parseDeliveryMode(input.mode);
+  }
+
+  return core.runIdempotentWrite(
+    sql,
+    "deliveries.deliver_queued",
+    input,
+    (tx) => {
+      let whereClause = "d.state='queued' AND t.status<>'discarded'";
+      const queryParams: string[] = [];
+
+      if (input.delivery_id || input.thread_id) {
+        whereClause += input.delivery_id ? " AND d.id=?" : " AND d.thread_id=?";
+        queryParams.push((input.delivery_id ?? input.thread_id)!);
+      } else {
+        const scope = core.resolveScope(tx, input);
+        if (scope.empty) {
+          return { items: [], cursor: core.currentChangeSeq(tx) };
+        }
+        whereClause += scope.where("t");
+        queryParams.push(...scope.args);
+      }
+
+      const queuedDeliveries = core.queryAll(
+        tx,
+        `SELECT d.id,d.thread_id,t.project_id,t.worktree_id,d.generation,d.mode FROM deliveries d JOIN threads t ON t.id=d.thread_id WHERE ${whereClause} ORDER BY d.created_seq ASC LIMIT 25`,
+        ...queryParams,
       );
-      return {
-        thread_id: d.thread_id,
-        delivery_id: d.id,
-        generation,
-        state: "sent",
-        mode,
-        target_session: target,
-      };
-    });
-    return { items, cursor: C.head(tx) };
-  });
+
+      const items = queuedDeliveries.map((delivery) => {
+        const nextGeneration = (delivery.generation as number) + 1;
+        const mode = input.mode ?? (delivery.mode as string);
+        const deliveryId = delivery.id as string;
+        const threadId = delivery.thread_id as string;
+
+        const seq = core.appendChange(tx, "delivery.sent", deliveryId, {
+          project_id: delivery.project_id as string,
+          worktree_id: delivery.worktree_id as string | null,
+          id: threadId,
+        });
+
+        tx.exec(
+          "UPDATE deliveries SET state='sent',generation=?,mode=?,target_session=?,updated_seq=? WHERE id=?",
+          nextGeneration,
+          mode,
+          targetSession,
+          seq,
+          deliveryId,
+        );
+
+        return {
+          thread_id: threadId,
+          delivery_id: deliveryId,
+          generation: nextGeneration,
+          state: "sent",
+          mode,
+          target_session: targetSession,
+        };
+      });
+
+      return { items, cursor: core.currentChangeSeq(tx) };
+    },
+  );
 }
 
-export async function deliveriesCancel(sql: Sql, input: In<"cancel">) {
-  C.ok(
+export async function deliveriesCancel(sql: Sql, input: ToolInput<"cancel">) {
+  core.assertCondition(
     Boolean(input.delivery_id) !== Boolean(input.thread_id),
     "specify delivery_id or thread_id",
   );
-  return C.write(sql, "deliveries.cancel", input, (tx) => {
-    const d = C.first(
+
+  return core.runIdempotentWrite(sql, "deliveries.cancel", input, (tx) => {
+    const delivery = core.queryFirst(
       tx,
       input.delivery_id
         ? "SELECT * FROM deliveries WHERE id=?"
         : "SELECT * FROM deliveries WHERE thread_id=? AND state IN ('queued','sent','working') LIMIT 1",
       (input.delivery_id ?? input.thread_id)!,
     );
-    C.ok(d, "unknown delivery");
-    C.ok(
-      d.state === "queued" || d.state === "sent" || d.state === "working",
+    core.assertCondition(delivery, "unknown delivery");
+    core.assertCondition(
+      delivery.state === "queued" ||
+        delivery.state === "sent" ||
+        delivery.state === "working",
       "delivery is not open",
     );
-    if (input.queued_only)
-      C.ok(d.state === "queued", "delivery is no longer queued");
-    const t = C.getThread(tx, d.thread_id as string),
-      cursor = C.log(tx, "delivery.canceled", d.id as string, t);
+
+    if (input.queued_only) {
+      core.assertCondition(
+        delivery.state === "queued",
+        "delivery is no longer queued",
+      );
+    }
+
+    const thread = core.requireThread(tx, delivery.thread_id as string);
+    const deliveryId = delivery.id as string;
+    const cursor = core.appendChange(
+      tx,
+      "delivery.canceled",
+      deliveryId,
+      thread,
+    );
+
     tx.exec(
       "UPDATE deliveries SET state='canceled',updated_seq=? WHERE id=?",
       cursor,
-      d.id as string,
+      deliveryId,
     );
-    return { delivery_id: d.id, thread_id: t.id, cursor };
+
+    return { delivery_id: deliveryId, thread_id: thread.id, cursor };
   });
 }
 
-export function deliveriesGet(sql: SqlReader, input: In<"get">) {
-  const delivery = C.first(
+export function deliveriesGet(sql: SqlReader, input: ToolInput<"get">) {
+  const delivery = core.queryFirst(
     sql,
     "SELECT * FROM deliveries WHERE id=?",
     input.delivery_id,
   );
-  C.ok(delivery, "unknown delivery");
-  const thread = C.getThread(sql, delivery.thread_id as string),
-    snap = delivery.updated_seq as number;
+  core.assertCondition(delivery, "unknown delivery");
+
+  const thread = core.requireThread(sql, delivery.thread_id as string);
+  const snapshotSeq = delivery.updated_seq as number;
+
   return {
     delivery,
     thread,
-    messages: C.readMessages(sql, thread.id, snap),
-    captures: Cap.readCaptures(sql, thread.id, snap),
+    messages: core.readThreadMessages(sql, thread.id, snapshotSeq),
+    captures: captures.readThreadCaptures(sql, thread.id, snapshotSeq),
   };
 }
 
-export async function deliveriesAck(sql: Sql, input: In<"ack">) {
-  return C.write(sql, "deliveries.ack", input, (tx) => {
-    const { d, t } = activeDelivery(tx, input.delivery_id, input.generation);
-    let cursor = C.head(tx);
-    if (d.state === "sent") {
-      cursor = C.log(tx, "delivery.working", d.id as string, t);
+export async function deliveriesAck(sql: Sql, input: ToolInput<"ack">) {
+  return core.runIdempotentWrite(sql, "deliveries.ack", input, (tx) => {
+    const { delivery, thread } = requireActiveDelivery(
+      tx,
+      input.delivery_id,
+      input.generation,
+    );
+    let cursor = core.currentChangeSeq(tx);
+
+    if (delivery.state === "sent") {
+      const deliveryId = delivery.id as string;
+      cursor = core.appendChange(tx, "delivery.working", deliveryId, thread);
       tx.exec(
         "UPDATE deliveries SET state='working',updated_seq=? WHERE id=?",
         cursor,
-        d.id as string,
+        deliveryId,
       );
     }
+
     return {
-      delivery_id: d.id,
-      thread_id: t.id,
-      generation: d.generation,
+      delivery_id: delivery.id,
+      thread_id: thread.id,
+      generation: delivery.generation,
       state: "working",
       cursor,
     };
   });
 }
 
-export async function deliveriesFinish(sql: Sql, input: In<"finish">) {
-  C.text(input.body, 16384, "message body");
-  const harness = C.runtime(input.harness ?? "agent")!;
-  return C.write(sql, "deliveries.finish", input, (tx) => {
-    const { d, t } = activeDelivery(tx, input.delivery_id, input.generation),
-      now = Date.now();
-    const message = C.insertMessage(
+export async function deliveriesFinish(sql: Sql, input: ToolInput<"finish">) {
+  core.requireText(input.body, 16384, "message body");
+  const harness = core.parseAgentRuntime(input.harness ?? "agent")!;
+
+  return core.runIdempotentWrite(sql, "deliveries.finish", input, (tx) => {
+    const { delivery, thread } = requireActiveDelivery(
       tx,
-      t,
+      input.delivery_id,
+      input.generation,
+    );
+    const now = Date.now();
+    const deliveryId = delivery.id as string;
+
+    const message = core.insertMessage(
+      tx,
+      thread,
       "agent",
       harness,
       input.body,
-      (d.trigger_message_id as string | null) ?? null,
-      d.id as string,
+      (delivery.trigger_message_id as string | null) ?? null,
+      deliveryId,
       now,
     );
-    const cursor = C.log(
+
+    const cursor = core.appendChange(
       tx,
       "delivery.completed",
-      d.id as string,
-      t,
+      deliveryId,
+      thread,
       true,
       now,
     );
+
     tx.exec(
       "UPDATE deliveries SET state='completed',result_message_id=?,updated_seq=? WHERE id=?",
       message.id as string,
       cursor,
-      d.id as string,
+      deliveryId,
     );
+
     return {
-      delivery_id: d.id,
-      thread_id: t.id,
-      generation: d.generation,
+      delivery_id: deliveryId,
+      thread_id: thread.id,
+      generation: delivery.generation,
       state: "completed",
       message,
       cursor,

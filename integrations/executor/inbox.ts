@@ -1,170 +1,252 @@
 import type { SqlReader, SqlRow } from "apps";
-import type { In } from "./api.js";
-import * as Cap from "./captures.js";
-import * as C from "./core.js";
+import type { ToolInput } from "./api.js";
+import * as captures from "./captures.js";
+import * as core from "./core.js";
 
-const pathKinds =
+const PATH_CHANGE_KINDS =
   "'thread.created','thread.edited','thread.discarded','thread.resolved','thread.reopened','message.created','capture.created','delivery.queued','delivery.sent','delivery.working','delivery.completed','delivery.canceled'";
 
-export function inboxSync(sql: SqlReader, i: In<"sync">) {
-  const s = C.resolveScope(sql, i),
-    current = C.head(sql);
-  if (i.after !== undefined) {
-    const since = C.int(i.after, 0, Number.MAX_SAFE_INTEGER, "after");
-    if (
-      since === current ||
-      (since < current &&
-        (s.empty ||
-          (s.kind !== "all" &&
-            !C.first(
-              sql,
-              `SELECT 1 FROM changes c WHERE c.seq>?${s.where("c")} LIMIT 1`,
-              since,
-              ...s.args,
-            ))))
-    ) {
-      return { unchanged: true, cursor: current };
+export function inboxSync(sql: SqlReader, input: ToolInput<"sync">) {
+  const scope = core.resolveScope(sql, input);
+  const currentSeq = core.currentChangeSeq(sql);
+
+  if (input.after !== undefined) {
+    const afterSeq = core.requireInteger(
+      input.after,
+      0,
+      Number.MAX_SAFE_INTEGER,
+      "after",
+    );
+    const unchangedGlobal = afterSeq === currentSeq;
+    const unchangedInScope =
+      afterSeq < currentSeq &&
+      (scope.empty ||
+        (scope.kind !== "all" &&
+          !core.queryFirst(
+            sql,
+            `SELECT 1 FROM changes c WHERE c.seq>?${scope.where("c")} LIMIT 1`,
+            afterSeq,
+            ...scope.args,
+          )));
+
+    if (unchangedGlobal || unchangedInScope) {
+      return { unchanged: true, cursor: currentSeq };
     }
   }
-  const size = C.int(i.limit ?? 100, 1, 100, "limit"),
-    res = i.include_resolved === false ? " AND t.status<>'resolved'" : "";
-  const raw = s.empty
+
+  const pageLimit = core.requireInteger(input.limit ?? 100, 1, 100, "limit");
+  const resolvedFilter =
+    input.include_resolved === false ? " AND t.status<>'resolved'" : "";
+
+  const fetchedThreads = scope.empty
     ? []
-    : C.queryThreads(
+    : core.queryThreads(
         sql,
-        `${s.where("t")}${res} AND t.id>? ORDER BY t.id ASC LIMIT ?`,
-        ...s.args,
-        i.after_id ?? "",
-        size + 1,
+        `${scope.where("t")}${resolvedFilter} AND t.id>? ORDER BY t.id ASC LIMIT ?`,
+        ...scope.args,
+        input.after_id ?? "",
+        pageLimit + 1,
       );
-  const threads = raw.slice(0, size),
-    next = raw.length > size ? threads[threads.length - 1]!.id : null;
-  let changed_paths: string[] | undefined;
-  if (i.paths_after !== undefined) {
-    const p = C.int(i.paths_after, 0, Number.MAX_SAFE_INTEGER, "paths_after");
-    changed_paths = s.empty
+
+  const threads = fetchedThreads.slice(0, pageLimit);
+  const next =
+    fetchedThreads.length > pageLimit ? threads[threads.length - 1]!.id : null;
+
+  let changedPaths: string[] | undefined;
+  if (input.paths_after !== undefined) {
+    const pathsAfterSeq = core.requireInteger(
+      input.paths_after,
+      0,
+      Number.MAX_SAFE_INTEGER,
+      "paths_after",
+    );
+    const effectiveAfterSeq = pathsAfterSeq > currentSeq ? 0 : pathsAfterSeq;
+
+    changedPaths = scope.empty
       ? []
-      : C.all<{ path: string }>(
-          sql,
-          `SELECT DISTINCT cap.path FROM changes c JOIN captures cap ON cap.thread_id=c.thread_id WHERE c.seq>?${s.where("c")} AND c.kind IN (${pathKinds}) AND cap.path IS NOT NULL ORDER BY cap.path ASC`,
-          p > current ? 0 : p,
-          ...s.args,
-        ).map((r) => r.path);
+      : core
+          .queryAll<{ path: string }>(
+            sql,
+            `SELECT DISTINCT cap.path FROM changes c JOIN captures cap ON cap.thread_id=c.thread_id WHERE c.seq>?${scope.where("c")} AND c.kind IN (${PATH_CHANGE_KINDS}) AND cap.path IS NOT NULL ORDER BY cap.path ASC`,
+            effectiveAfterSeq,
+            ...scope.args,
+          )
+          .map((row) => row.path);
   }
-  const row =
-    i.thread_id && !s.empty
-      ? (threads.find((t) => t.id === i.thread_id) ??
-        C.queryThreads(
-          sql,
-          ` AND t.id=?${s.where("t")}`,
-          i.thread_id,
-          ...s.args,
-        )[0])
-      : undefined;
-  const thread =
-    row && i.known_content_seq !== row.content_seq
+
+  let selectedThreadSummary: core.ThreadSummary | undefined;
+  if (input.thread_id && !scope.empty) {
+    selectedThreadSummary =
+      threads.find((thread) => thread.id === input.thread_id) ??
+      core.queryThreads(
+        sql,
+        ` AND t.id=?${scope.where("t")}`,
+        input.thread_id,
+        ...scope.args,
+      )[0];
+  }
+
+  const prefetchedThread =
+    selectedThreadSummary &&
+    input.known_content_seq !== selectedThreadSummary.content_seq
       ? {
-          summary: row,
-          messages: C.readMessages(sql, row.id, current),
-          captures: Cap.readCaptures(sql, row.id, current),
+          summary: selectedThreadSummary,
+          messages: core.readThreadMessages(
+            sql,
+            selectedThreadSummary.id,
+            currentSeq,
+          ),
+          captures: captures.readThreadCaptures(
+            sql,
+            selectedThreadSummary.id,
+            currentSeq,
+          ),
         }
       : undefined;
-  return {
-    unchanged: false,
-    cursor: current,
-    ...(s.kind === "project"
-      ? { project: s.project }
-      : s.kind === "worktree"
-        ? { project: s.project, worktree: s.worktree }
+
+  const scopePayload =
+    scope.kind === "project"
+      ? { project: scope.project }
+      : scope.kind === "worktree"
+        ? { project: scope.project, worktree: scope.worktree }
         : {
-            projects: C.all(
+            projects: core.queryAll(
               sql,
               "SELECT * FROM projects ORDER BY name ASC, id ASC LIMIT 100",
             ),
-          }),
+          };
+
+  return {
+    unchanged: false,
+    cursor: currentSeq,
+    ...scopePayload,
     threads,
     next,
-    ...(changed_paths !== undefined ? { changed_paths } : {}),
-    ...(thread ? { thread } : {}),
+    ...(changedPaths !== undefined ? { changed_paths: changedPaths } : {}),
+    ...(prefetchedThread ? { thread: prefetchedThread } : {}),
   };
 }
 
-export function inboxThread(sql: SqlReader, i: In<"thread">) {
-  const current = C.head(sql),
-    snapshot = C.int(i.snapshot ?? current, 0, current, "snapshot"),
-    thread = C.getThread(sql, i.thread_id);
+export function inboxThread(sql: SqlReader, input: ToolInput<"thread">) {
+  const currentSeq = core.currentChangeSeq(sql);
+  const snapshotSeq = core.requireInteger(
+    input.snapshot ?? currentSeq,
+    0,
+    currentSeq,
+    "snapshot",
+  );
+  const thread = core.requireThread(sql, input.thread_id);
+
   return {
     thread,
-    messages: C.readMessages(sql, thread.id, snapshot),
-    captures: Cap.readCaptures(sql, thread.id, snapshot),
-    snapshot,
+    messages: core.readThreadMessages(sql, thread.id, snapshotSeq),
+    captures: captures.readThreadCaptures(sql, thread.id, snapshotSeq),
+    snapshot: snapshotSeq,
   };
 }
 
-export function inboxLocations(sql: SqlReader, i: In<"locations">) {
-  const s = C.resolveScope(sql, i),
-    prev = C.int(i.after ?? 0, 0, Number.MAX_SAFE_INTEGER, "after"),
-    size = C.int(i.limit ?? 20, 1, 50, "limit"),
-    snapshot = C.head(sql);
-  if (s.empty) return { items: [], cursor: prev, has_more: false, snapshot };
-  const rows = C.all<SqlRow>(
-    sql,
-    `SELECT ${Cap.captureCols}, t.title AS t_title, t.status AS t_status, t.unread AS t_unread, t.unsent AS t_unsent, t.created_at AS t_created_at,
-       (SELECT json_object('author_kind',m.author_kind,'author_label',m.author_label,'body',m.body) FROM messages m WHERE m.thread_id=t.id ORDER BY m.seq DESC LIMIT 1) AS latest_json
-     FROM captures c JOIN blobs b ON b.digest=c.digest JOIN (${C.threadSelect}) t ON t.id=c.thread_id
-     WHERE t.status<>'discarded'${s.where("t")} AND c.path IS NOT NULL AND c.seq>?${i.path !== undefined ? " AND c.path=?" : ""} ORDER BY c.seq ASC LIMIT ?`,
-    ...s.args,
-    prev,
-    ...(i.path !== undefined ? [i.path] : []),
-    size + 1,
+export function inboxLocations(sql: SqlReader, input: ToolInput<"locations">) {
+  const scope = core.resolveScope(sql, input);
+  const afterSeq = core.requireInteger(
+    input.after ?? 0,
+    0,
+    Number.MAX_SAFE_INTEGER,
+    "after",
   );
-  const page = rows.slice(0, size);
-  const items = page.map(
-    ({
-      t_title,
-      t_status,
-      t_unread,
-      t_unsent,
-      t_created_at,
-      latest_json,
-      ...cap
-    }) => ({
-      thread_id: cap.thread_id,
-      title: t_title,
-      status: t_status,
-      unread: t_unread === 1,
-      unsent: t_unsent === 1,
-      created_at: t_created_at,
+  const pageLimit = core.requireInteger(input.limit ?? 20, 1, 50, "limit");
+  const snapshotSeq = core.currentChangeSeq(sql);
+
+  if (scope.empty) {
+    return {
+      items: [],
+      cursor: afterSeq,
+      has_more: false,
+      snapshot: snapshotSeq,
+    };
+  }
+
+  const pathClause = input.path !== undefined ? " AND c.path=?" : "";
+  const pathParams = input.path !== undefined ? [input.path] : [];
+
+  const rows = core.queryAll<SqlRow>(
+    sql,
+    `SELECT ${captures.CAPTURE_SELECT_COLUMNS}, t.title AS thread_title, t.status AS thread_status, t.unread AS thread_unread, t.unsent AS thread_unsent, t.created_at AS thread_created_at,
+       (SELECT json_object('author_kind',m.author_kind,'author_label',m.author_label,'body',m.body) FROM messages m WHERE m.thread_id=t.id ORDER BY m.seq DESC LIMIT 1) AS latest_message_json
+     FROM captures c JOIN blobs b ON b.digest=c.digest JOIN (${core.THREAD_SELECT_SQL}) t ON t.id=c.thread_id
+     WHERE t.status<>'discarded'${scope.where("t")} AND c.path IS NOT NULL AND c.seq>?${pathClause} ORDER BY c.seq ASC LIMIT ?`,
+    ...scope.args,
+    afterSeq,
+    ...pathParams,
+    pageLimit + 1,
+  );
+
+  const pageRows = rows.slice(0, pageLimit);
+  const items = pageRows.map((row) => {
+    const {
+      thread_title: title,
+      thread_status: status,
+      thread_unread: unread,
+      thread_unsent: unsent,
+      thread_created_at: createdAt,
+      latest_message_json: latestMessageJson,
+      ...captureRow
+    } = row;
+
+    return {
+      thread_id: captureRow.thread_id,
+      title,
+      status,
+      unread: unread === 1,
+      unsent: unsent === 1,
+      created_at: createdAt,
       latest_message:
-        typeof latest_json === "string" ? JSON.parse(latest_json) : null,
-      capture: Cap.mapCapture(cap),
-    }),
-  );
+        typeof latestMessageJson === "string"
+          ? JSON.parse(latestMessageJson)
+          : null,
+      capture: captures.mapCaptureRow(captureRow),
+    };
+  });
+
+  const lastRow = pageRows[pageRows.length - 1];
   return {
     items,
-    cursor: page.length ? (page[page.length - 1]!.seq as number) : prev,
-    has_more: rows.length > size,
-    snapshot,
+    cursor: lastRow ? (lastRow.seq as number) : afterSeq,
+    has_more: rows.length > pageLimit,
+    snapshot: snapshotSeq,
   };
 }
 
-export function inboxChanges(sql: SqlReader, i: In<"changes">) {
-  const s = C.resolveScope(sql, i),
-    prev = C.int(i.after ?? 0, 0, Number.MAX_SAFE_INTEGER, "after"),
-    size = C.int(i.limit ?? 50, 1, 100, "limit");
-  if (s.empty) return { items: [], cursor: prev, has_more: false };
-  const rows = C.all(
-    sql,
-    `SELECT seq,project_id,worktree_id,thread_id,kind,record_id,at FROM changes c WHERE c.seq>?${s.where("c")}${i.thread_id ? " AND c.thread_id=?" : ""} ORDER BY c.seq ASC LIMIT ?`,
-    prev,
-    ...s.args,
-    ...(i.thread_id ? [i.thread_id] : []),
-    size + 1,
+export function inboxChanges(sql: SqlReader, input: ToolInput<"changes">) {
+  const scope = core.resolveScope(sql, input);
+  const afterSeq = core.requireInteger(
+    input.after ?? 0,
+    0,
+    Number.MAX_SAFE_INTEGER,
+    "after",
   );
-  const items = rows.slice(0, size);
+  const pageLimit = core.requireInteger(input.limit ?? 50, 1, 100, "limit");
+
+  if (scope.empty) {
+    return { items: [], cursor: afterSeq, has_more: false };
+  }
+
+  const threadClause = input.thread_id ? " AND c.thread_id=?" : "";
+  const threadParams = input.thread_id ? [input.thread_id] : [];
+
+  const rows = core.queryAll(
+    sql,
+    `SELECT seq,project_id,worktree_id,thread_id,kind,record_id,at FROM changes c WHERE c.seq>?${scope.where("c")}${threadClause} ORDER BY c.seq ASC LIMIT ?`,
+    afterSeq,
+    ...scope.args,
+    ...threadParams,
+    pageLimit + 1,
+  );
+
+  const items = rows.slice(0, pageLimit);
+  const lastItem = items[items.length - 1];
   return {
     items,
-    cursor: items.length ? (items[items.length - 1]!.seq as number) : prev,
-    has_more: rows.length > size,
+    cursor: lastItem ? (lastItem.seq as number) : afterSeq,
+    has_more: rows.length > pageLimit,
   };
 }
