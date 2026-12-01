@@ -14,11 +14,12 @@ mise run lint_executor
 mise run test_executor
 ```
 
-The tests run against isolated SQLite databases. Deploy this directory with
-Executor app management using the existing app ID. A Git commit does not deploy
-the app. Do not upload `node_modules`, credentials, test fixtures, or lockfiles.
-Do not edit applied migrations (`0001`–`0011`). Keep all applied migrations in
-the deployment bundle.
+The tests run against isolated SQLite databases. Deploy a clean bundle of this
+directory with Executor app management using the existing app ID. A Git commit
+does not deploy the app. Do not upload `node_modules`, `README.md`, credentials,
+test fixtures, or lockfiles. Never edit applied migrations (`0001`–`0013`);
+always append a new numbered migration and keep all applied migrations in the
+deployment bundle.
 
 Migration `0012_clean_schema.sql` drops all retired `v2_*` tables without
 migrating history and creates 9 `STRICT` tables (`projects`, `worktrees`,
