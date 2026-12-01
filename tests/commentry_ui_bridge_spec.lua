@@ -1,8 +1,8 @@
 ---@module 'luassert'
 
-describe("commentry.dev.ui_bridge", function()
+describe("scripts.ui_bridge", function()
   it("applies multigrid redraw events into positioned snapshot windows", function()
-    local bridge = require("commentry.dev.ui_bridge")
+    local bridge = dofile("scripts/ui_bridge.lua")
     local screen = bridge.new_screen_state(80, 24)
 
     screen:apply_batch({

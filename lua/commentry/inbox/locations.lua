@@ -1,6 +1,6 @@
+local Api = require("commentry.inbox.api")
 local Source = require("commentry.inbox.source")
 local Util = require("commentry.util")
-local V2 = require("commentry.inbox.v2")
 local M = {}
 local ns = vim.api.nvim_create_namespace("commentry.inbox.locations")
 local current
@@ -33,13 +33,16 @@ local function file_context(buf)
 end
 
 local function known_project(path)
-  -- Bound worktrees are registered by the inbox, capture, or Diffview. Ordinary
-  -- buffers can find that cache without running Git as the user navigates.
   for parent in vim.fs.parents(path) do
     if projects[parent] then
       return parent
     end
   end
+end
+
+local function scope_valid(project, scope)
+  local cached = Api.cached_scope(project)
+  return cached ~= nil and vim.deep_equal(cached, scope)
 end
 
 local function display(buf)
@@ -50,7 +53,7 @@ local function display(buf)
   project = project or known_project(path)
   local cache = projects[project]
   local rows = {}
-  if cache and vim.deep_equal(V2.lookup(project), cache.scope) then
+  if cache and scope_valid(project, cache.scope) then
     local entry = cache.paths[path]
     rows = entry and entry.items or {}
   end
@@ -130,10 +133,7 @@ end
 function M.open_at_cursor()
   M.choose_at_cursor(function(thread)
     if thread then
-      require("commentry.inbox").open(nil, {
-        project = thread.project,
-        thread = thread.id,
-      })
+      require("commentry.inbox").open(nil, { project = thread.project, thread = thread.id })
     end
   end)
 end
@@ -152,18 +152,16 @@ local function read_path(project, cache, path, force)
   if not force and previous and previous.cursor == cache.cursor then
     return
   end
-  -- Replacing the entry also invalidates older callbacks for this path. Keep
-  -- the previous rows visible while the new read is in flight.
   local entry = { cursor = cache.cursor, items = previous and previous.items }
   cache.paths[path] = entry
   local root = project:gsub("/$", "")
   local relative = path:sub(#root + 2)
-  V2.locations(cache.scope, project, relative, function(items, err)
+  Api.locations(cache.scope, project, relative, function(items, err)
     if projects[project] ~= cache or cache.paths[path] ~= entry or entry.cursor ~= cache.cursor then
       return
     end
-    if not items or not vim.deep_equal(V2.lookup(project), cache.scope) then
-      entry.cursor = false -- Let the next navigation retry an unsuccessful read.
+    if not items or not scope_valid(project, cache.scope) then
+      entry.cursor = false
       if err then
         Util.warn(err)
       end
@@ -186,11 +184,11 @@ local function setup()
   local group = vim.api.nvim_create_augroup("CommentryInboxLocations", { clear = true })
   vim.api.nvim_create_autocmd("BufEnter", {
     group = group,
-    desc = "Load code comments for a file in a known bound checkout",
+    desc = "Load code comments for a file in a known checkout",
     callback = function(event)
       local path, diff_project = file_context(event.buf)
       local project = path and path ~= "" and not diff_project and known_project(path)
-      local scope = project and V2.lookup(project)
+      local scope = project and Api.cached_scope(project)
       if scope then
         read_path(project, bind(project, scope), path)
       end
@@ -224,8 +222,18 @@ function M.invalidate_thread(project, scope, id)
   end
 end
 
+function M.invalidate_project(project)
+  local scope = Api.cached_scope(project)
+  if projects[project] then
+    projects[project] = scope and { scope = scope, paths = {} } or nil
+  end
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+    M.draw(buf)
+  end
+end
+
 function M.refresh_project(project, scope, cursor, since, changed_paths)
-  if not vim.deep_equal(V2.lookup(project), scope) then
+  if not scope_valid(project, scope) then
     return
   end
   setup()
@@ -254,16 +262,12 @@ function M.refresh_project(project, scope, cursor, since, changed_paths)
   end
 end
 
-local function redraw()
-  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
-    M.draw(buf)
-  end
-end
-
 function M.select(id)
   if current ~= id then
     current = id
-    redraw()
+    for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+      M.draw(buf)
+    end
   end
 end
 
@@ -281,11 +285,8 @@ function M.jump(thread, win)
   vim.fn.bufload(buf)
   vim.api.nvim_win_set_buf(0, buf)
   vim.api.nvim_win_set_cursor(0, { target.first, 0 })
-  -- A live section can show code newer than its saved attachment. Retain this
-  -- visited snapshot for markers and gC without mutating the stored capture.
   visited[thread.id] = thread.source
   vim.cmd("normal! zz")
-  -- Only claim a free buffer-local shortcut. The Plug action is always available.
   if vim.fn.maparg("gC", "n") == "" then
     vim.keymap.set("n", "gC", M.open_at_cursor, { buffer = buf, desc = "Open inbox thread at cursor" })
   end

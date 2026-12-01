@@ -26,10 +26,6 @@ function M.open(threads, choose)
   for _, thread in ipairs(threads) do
     local status = Render.status(thread)
     local rows = { "# " .. thread.title, "", status, "" }
-    if thread.review then
-      vim.list_extend(rows, vim.split(thread.review.summary, "\n", { plain = true }))
-      rows[#rows + 1] = ""
-    end
     for _, message in ipairs(thread.messages or {}) do
       rows[#rows + 1] = "## " .. message.author
       vim.list_extend(rows, vim.split(message.body, "\n", { plain = true }))

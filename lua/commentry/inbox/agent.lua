@@ -1,42 +1,48 @@
-local Store = require("commentry.inbox.store")
+-- Async agent discovery, selection, and lease-free COMMENTRY_BATCH delivery.
+local Api = require("commentry.inbox.api")
+local CLI = require("commentry.inbox.cli")
 local Util = require("commentry.util")
-local V2 = require("commentry.inbox.v2")
 local M = {}
 
-local function workspace_args(project, scope, command)
-  local args =
-    { "agent", "--project", project, command, "--workspace", scope.workspace, "--project-id", scope.project_id }
-  if scope.worktree_id then
-    vim.list_extend(args, { "--worktree-id", scope.worktree_id })
+local function active_target(status)
+  if type(status) ~= "table" or type(status.agent) ~= "table" then
+    return nil
   end
-  if scope.identity then
-    vim.list_extend(args, { "--identity", scope.identity })
+  if status.state == "detached" or status.state == "offline" then
+    return nil
   end
-  return args
+  return status.session or status.agent.id
 end
 
-function M.workspace_delivery(project, scope, action, id, mode, done, attempt)
-  local args = vim.list_extend(workspace_args(project, scope, "inbox-v2"), { "--action", action })
-  if id then
-    vim.list_extend(args, { "--thread", id })
+function M.format_batch(items)
+  local payload = vim.tbl_map(function(item)
+    return {
+      thread_id = item.thread_id,
+      delivery_id = item.delivery_id,
+      generation = item.generation,
+    }
+  end, items)
+  return table.concat({
+    "COMMENTRY_BATCH",
+    "A Commentry delivery is waiting for this session. Use the Commentry skill and Executor tools.",
+    "For each item, call deliveries.get with delivery_id. Continue only if state is sent or working and generation matches.",
+    "Call deliveries.ack with delivery_id and generation before acting.",
+    "Save your answer with deliveries.finish using delivery_id, generation, body, and a durable key. Leave captures, read state, and thread resolution unchanged.",
+    vim.json.encode({ items = payload }),
+  }, "\n")
+end
+
+local function submit_notice(project, status, items, mode, done)
+  local notice = M.format_batch(items)
+  local args = { "--mode", mode or "queue" }
+  if type(status.session) == "string" and status.session ~= "" then
+    vim.list_extend(args, { "--session", status.session })
   end
-  if mode then
-    vim.list_extend(args, { "--mode", mode })
-  end
-  if attempt then
-    vim.list_extend(args, { "--attempt-id", attempt })
-  end
-  Store.command(args, { timeout = 120000 }, function(result, err)
-    if not result then
-      Util.warn((err or "Delivery not confirmed") .. ". Inspect the inbox before retrying.")
-    elseif result.failed > 0 then
-      Util.warn(table.concat(result.errors, "\n"))
-    elseif result.queued > 0 then
-      Util.info(("%d sent, %d saved for delivery"):format(result.sent, result.queued))
-    elseif result.sent > 0 then
+  CLI.agent("deliver", project, args, { stdin = notice, timeout = 120000 }, function(result, err)
+    if result then
       Util.info("Notification submitted. This does not prove the agent fetched it.")
     else
-      Util.info("No outstanding work for this action. Use s to send new comments.")
+      Util.warn((err or "Agent delivery failed") .. ". The delivery is saved; press s to resend or a to inspect.")
     end
     if done then
       done()
@@ -44,119 +50,194 @@ function M.workspace_delivery(project, scope, action, id, mode, done, attempt)
   end)
 end
 
-function M.send_v2(project, scope, id, mode, done)
-  M.workspace_delivery(project, scope, "send", id, mode, done)
-end
-
-function M.cancel_v2(thread, done)
-  local scope = thread.workspace
-  V2.call(
-    scope,
-    "requests.pending",
-    { project_id = scope.project_id, thread_id = thread.id, limit = 1 },
-    function(page, err)
-      if not page then
-        Util.error(err)
-        return
+function M.send(project, scope, thread_id, mode, done)
+  mode = mode or "queue"
+  CLI.agent("status", project, nil, nil, function(status, status_err)
+    if not status then
+      Util.warn((status_err or "Unable to inspect local agent") .. ". Inspect the inbox before retrying.")
+      if done then
+        done()
       end
-      local request = page.items[1]
-      if not request then
-        Util.info("No pending request to remove")
-        return
+      return
+    end
+    local target = active_target(status)
+    if mode == "steer" and not target then
+      Util.warn("Attach an active agent before using steer mode.")
+      if done then
+        done()
       end
-      V2.call(
-        scope,
-        "requests.cancel",
-        { request_id = request.id, pending_only = true, key = "cancel/" .. request.id },
-        function(result, failure)
-          if result then
-            done()
-          else
-            Util.error(failure)
-          end
+      return
+    end
+    local input = thread_id and { thread_id = thread_id } or Api.scope_filter(scope, false)
+    input.key = Api.key()
+    input.mode = mode
+    input.target_session = target
+    Api.call("deliveries.send", input, function(result, err)
+      if not result then
+        Util.warn((err or "Delivery not confirmed") .. ". Inspect the inbox before retrying.")
+        if done then
+          done()
         end
-      )
-    end
-  )
-end
-
-local function target(project, scope, action, id)
-  local args = workspace_args(project, scope, "workspace-target")
-  vim.list_extend(args, { action, id })
-  return Store.command(args)
-end
-
-function M.status(project, scope)
-  return target(project, scope, "status")
-end
-
-function M.choose(project, workspace, done)
-  local discovery, err = target(project, workspace, "list")
-  if not discovery then
-    Util.error(err)
-    return
-  end
-  if #discovery.sessions == 0 then
-    Util.warn(
-      "No running agents found in this project. Load integrations/rex/agents.lua in Rex. "
-        .. table.concat(discovery.errors, " ")
-    )
-    return
-  end
-  vim.ui.select(discovery.sessions, {
-    prompt = "Attach existing agent",
-    format_item = function(item)
-      return item.harness .. " / " .. (item.name or item.rex_block) .. " / " .. item.rex_block:sub(-8)
-    end,
-  }, function(choice)
-    if not choice then
-      return
-    end
-    local result, attach_err = target(project, workspace, "select", choice.id)
-    if not result then
-      Util.error(attach_err)
-      return
-    end
-    Util.info("Attached to " .. choice.harness .. " / " .. (choice.name or choice.rex_block))
-    M.workspace_delivery(project, workspace, "dispatch", nil, nil, done)
+        return
+      end
+      local items = result.items or {}
+      if #items == 0 then
+        Util.info("No outstanding work to send.")
+        if done then
+          done()
+        end
+        return
+      end
+      if not target then
+        Util.info(("%d saved for delivery. Press S to attach an agent."):format(#items))
+        if done then
+          done()
+        end
+        return
+      end
+      submit_notice(project, status, items, mode, done)
+    end)
   end)
 end
 
-function M.controls(project, workspace, done)
-  local status, err = M.status(project, workspace)
-  if not status then
-    Util.error(err)
-    return
-  end
-  if status.state == "detached" then
-    M.choose(project, workspace, done)
-    return
-  end
-  vim.ui.select({ "Focus existing terminal", "Deliver pending requests", "Choose another session", "Detach" }, {
-    prompt = (status.agent.name or status.agent.rex_block) .. " / " .. status.state,
-  }, function(choice)
-    if not choice then
-      return
-    end
-    if choice == "Choose another session" then
-      M.choose(project, workspace, done)
-      return
-    end
-    if choice == "Detach" then
-      local detached, detach_err = target(project, workspace, "detach", status.agent.id)
-      if not detached then
-        Util.error(detach_err)
+function M.deliver_queued(project, scope, done)
+  CLI.agent("status", project, nil, nil, function(status, status_err)
+    if not status then
+      Util.warn(status_err or "Unable to inspect local agent")
+      if done then
+        done()
       end
       return
     end
-    if choice == "Deliver pending requests" then
-      M.workspace_delivery(project, workspace, "dispatch", nil, nil, done)
+    local target = active_target(status)
+    if not target then
+      Util.warn("No active agent attached. Press S to attach a running agent.")
+      if done then
+        done()
+      end
       return
     end
-    local result, control_err = target(project, workspace, "focus")
-    if not result then
-      Util.error(control_err)
+    local input = Api.scope_filter(scope, false)
+    input.key = Api.key()
+    input.target_session = target
+    Api.call("deliveries.deliver_queued", input, function(result, err)
+      if not result then
+        Util.warn(err or "Unable to dispatch queued deliveries")
+        if done then
+          done()
+        end
+        return
+      end
+      local items = result.items or {}
+      if #items == 0 then
+        Util.info("No queued deliveries to send.")
+        if done then
+          done()
+        end
+        return
+      end
+      submit_notice(project, status, items, items[1].mode or "queue", done)
+    end)
+  end)
+end
+
+function M.cancel(thread, done)
+  local delivery = thread and thread.delivery
+  if delivery and delivery.state ~= "queued" then
+    Util.info("Delivery is already " .. delivery.state .. ". Use s to resend or overwrite.")
+    return
+  end
+  Api.call("deliveries.cancel", {
+    key = Api.key(),
+    thread_id = thread.id,
+    queued_only = true,
+  }, function(result, err)
+    if result then
+      Util.info("Queued delivery canceled.")
+      if done then
+        done()
+      end
+    else
+      Util.error(err or "No queued delivery to cancel")
     end
+  end)
+end
+
+function M.status(project, done)
+  CLI.agent("status", project, nil, nil, done)
+end
+
+function M.choose(project, scope, done)
+  CLI.agent("list", project, nil, nil, function(discovery, err)
+    if not discovery then
+      Util.error(err)
+      return
+    end
+    local sessions = discovery.sessions or {}
+    if #sessions == 0 then
+      local extra = discovery.errors and #discovery.errors > 0 and (" " .. table.concat(discovery.errors, " ")) or ""
+      Util.warn("No running agents found in this project. Load integrations/rex/agents.lua in Rex." .. extra)
+      return
+    end
+    vim.ui.select(sessions, {
+      prompt = "Attach existing agent",
+      format_item = function(item)
+        local tail = item.rex_block and (" / " .. item.rex_block:sub(-8)) or ""
+        return item.harness .. " / " .. (item.name or item.rex_block or item.id) .. tail
+      end,
+    }, function(choice)
+      if not choice then
+        return
+      end
+      CLI.agent("select", project, { choice.id }, nil, function(selected, select_err)
+        if not selected then
+          Util.error(select_err)
+          return
+        end
+        Util.info("Attached to " .. choice.harness .. " / " .. (choice.name or choice.rex_block or choice.id))
+        M.deliver_queued(project, scope, done)
+      end)
+    end)
+  end)
+end
+
+function M.controls(project, scope, done)
+  CLI.agent("status", project, nil, nil, function(status, err)
+    if not status then
+      Util.error(err)
+      return
+    end
+    if status.state == "detached" or not status.agent then
+      M.choose(project, scope, done)
+      return
+    end
+    local label = (status.agent.name or status.agent.rex_block or status.agent.id) .. " / " .. status.state
+    vim.ui.select({ "Focus existing terminal", "Deliver queued work", "Choose another session", "Detach" }, {
+      prompt = label,
+    }, function(choice)
+      if not choice then
+        return
+      end
+      if choice == "Choose another session" then
+        M.choose(project, scope, done)
+      elseif choice == "Detach" then
+        CLI.agent("detach", project, { status.agent.id }, nil, function(detached, detach_err)
+          if not detached then
+            Util.error(detach_err)
+          else
+            Util.info("Detached from agent.")
+          end
+        end)
+      elseif choice == "Deliver queued work" then
+        M.deliver_queued(project, scope, done)
+      else
+        CLI.agent("focus", project, nil, nil, function(focused, focus_err)
+          if not focused then
+            Util.error(focus_err)
+          end
+        end)
+      end
+    end)
   end)
 end
 

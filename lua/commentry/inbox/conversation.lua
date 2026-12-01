@@ -1,6 +1,13 @@
+local Reply = require("commentry.inbox.reply")
 local M = {}
 local ns = vim.api.nvim_create_namespace("commentry.inbox.conversation")
 local generated_highlights = {}
+
+M.delivery_status = {
+  queued = { "Queued", "Accent", "Queued for delivery" },
+  sent = { "Sent", "Accent", "Sent to agent. Press s to resend or overwrite." },
+  working = { "Working", "Accent", "Acknowledged by agent / Working" },
+}
 
 local function highlight(name)
   return vim.api.nvim_get_hl(0, { name = name, link = false })
@@ -174,6 +181,93 @@ function M.apply(view, presentation)
   end
   view.message_presentation = presentation
   M.decorate(view, presentation)
+end
+
+local function is_human(message)
+  if message.human ~= nil then
+    return message.human
+  end
+  return message.author == "You"
+end
+
+local function message_time(at)
+  if not at then
+    return ""
+  end
+  local time = at:match("T(%d%d:%d%d)") or at
+  if at:sub(1, 10) ~= os.date("!%Y-%m-%d") then
+    time = at:sub(1, 10) .. " " .. time
+  end
+  return "  " .. time
+end
+
+function M.render(view, thread, write_buf)
+  M.remember(view)
+  if view.reply and view.reply.id == thread.id and vim.bo[view.thread_buf].modified then
+    M.decorate(view, view.reply.presentation)
+    return
+  end
+  local previous, known = view.message_presentation, {}
+  if previous and previous.thread_id == thread.id then
+    for _, message in ipairs(previous.messages) do
+      known[message.id] = true
+    end
+  end
+  local status = thread.draft and "Draft" or thread.resolved and "Resolved" or "Open"
+  if view.outdated[thread.id] then
+    status = status .. " / Outdated"
+  end
+  local rows =
+    { thread.title, status .. " / " .. (thread.unread and "Unread / " or "") .. #thread.messages .. " messages", "" }
+  local state = type(thread.delivery) == "table" and thread.delivery.state or thread.delivery
+  local delivery = M.delivery_status[state]
+  if delivery then
+    vim.list_extend(rows, { delivery[3], "" })
+  end
+  local messages, latest = {}, {}
+  for index, message in ipairs(thread.messages) do
+    latest[is_human(message) and "human" or "agent"] = index
+  end
+  for index, message in ipairs(thread.messages) do
+    local header, human = message.author .. message_time(message.at), is_human(message)
+    local first = #rows + 1
+    rows[first] = header
+    vim.list_extend(rows, vim.split(message.body, "\n", { plain = true }))
+    messages[#messages + 1] = {
+      id = message.id or tostring(index) .. ":" .. message.author,
+      first = first,
+      last = #rows + 1,
+      header = header,
+      label_length = #message.author,
+      human = human,
+      default_closed = index ~= latest[human and "human" or "agent"],
+      summary = vim.fn.strcharpart(vim.trim(message.body:gsub("%s+", " ")), 0, 160),
+    }
+    rows[#rows + 1] = ""
+  end
+  local presentation = {
+    thread_id = thread.id,
+    messages = messages,
+    headings = {},
+    status_group = view.outdated[thread.id] and "Warning" or "Muted",
+    reply_row = #rows,
+  }
+  local dirty
+  rows, dirty = Reply.prepare(view, thread, rows)
+  if not dirty then
+    view.reply.presentation = presentation
+  end
+  write_buf(view.thread_buf, rows, "markdown")
+  vim.bo[view.thread_buf].modifiable = not thread.draft
+  vim.bo[view.thread_buf].modified = dirty
+  M.apply(view, view.reply.presentation)
+  if previous and previous.thread_id == thread.id and not dirty then
+    for _, message in ipairs(presentation.messages) do
+      if not known[message.id] and not message.human then
+        require("commentry.inbox.animate").flash(view.thread_buf, message.first + 1, message.last - 1)
+      end
+    end
+  end
 end
 
 return M

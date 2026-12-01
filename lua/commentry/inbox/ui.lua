@@ -123,4 +123,58 @@ function M.headers(view)
   vim.wo[view.thread_win].statusline = " %#CommentryInboxMuted#r reply  s send  za fold  ? help%=%*%m %l/%L "
 end
 
+M.help_lines = {
+  "Inbox keys",
+  "",
+  "j / k   Select a thread in the list",
+  "r       Edit draft comment or focus the inline reply",
+  "visual mc Quote selected thread text into the reply",
+  "visual mn Start a new thread from selected thread text",
+  ":write  Save the reply, then s sends it",
+  "n       New standalone thread",
+  "Enter   Open and mark read",
+  "f       Filter threads",
+  "gy      Copy thread reference for another agent",
+  "Ctrl-h/j/k/l  Move between panels",
+  "Tab / Shift-Tab  Cycle panels",
+  "/ in list, g/ anywhere  Find a conversation",
+  "gz      Maximize or restore the current panel",
+  "x       Resolve or reopen",
+  "za      Fold or unfold a message",
+  "zR      Expand all messages",
+  "i       Inspect thread details",
+  "R       Refresh",
+  "q       Close inbox",
+  "",
+  "u       Toggle read/unread",
+  "visual r  Quote a source selection into the reply",
+  "gl      Jump to a source section",
+  "gf      Go to code, gC returns to its thread",
+  "e       Expand or collapse code context",
+  "",
+  "Delivery and agents",
+  "ge      Edit a draft comment before sending",
+  "gd      Discard a draft comment",
+  "m       Choose queue or steer mode",
+  "s       Queue, send, or resend the selected thread",
+  "gs      Send all unsent comments in this worktree",
+  "S       Attach an existing project agent",
+  "a       Attached agent status, focus, and queued delivery",
+  "d       Cancel a queued delivery",
+  "Ctrl-d  Save and send from the composer",
+}
+
+function M.empty_rows(loading)
+  return {
+    "",
+    loading and "  Loading conversations..." or "  No threads in this scope",
+    "",
+    "  n   Start a project conversation",
+    "  f   Choose another filter",
+    "",
+    "  Capture code with :Commentry comment",
+    "  Capture text with :Commentry capture-text",
+  }
+end
+
 return M

@@ -50,11 +50,7 @@ function M.capture(bufnr, first, last)
       blob = head and git(project, { "rev-parse", head .. ":" .. relative_path }) or nil,
     },
   }
-  local capture = { project = project, source = source }
-  if require("commentry.inbox.v2").lookup(project) then
-    capture.references = Git.capture(project, source)
-  end
-  return capture
+  return { project = project, source = source, references = Git.capture(project, source) }
 end
 
 local function slice(contents, first, last)
@@ -71,7 +67,6 @@ end
 
 local function current_lines(thread)
   local path = vim.fs.joinpath(thread.project, thread.source.path)
-  -- Reject symlinks that now lead outside the captured project.
   local real = (vim.uv or vim.loop).fs_realpath(path)
   if real and not relative(thread.project, real) then
     return nil
@@ -85,8 +80,6 @@ local function current_lines(thread)
   return ok and contents or nil
 end
 
--- Map boundaries through the full-file diff before extracting a focused region.
--- This handles insertions above the selection without comparing unrelated code.
 local function map_line(line, hunks, ending)
   local offset = 0
   for _, hunk in ipairs(hunks) do
@@ -121,6 +114,41 @@ local function expand_excerpt(thread, source)
   return full
 end
 
+local function compare_excerpt(thread, source, mode, context)
+  local origin = source.excerpt_first
+  local first = math.max(origin, source.first - context)
+  local last = math.min(origin + #source.lines - 1, source.last + context)
+  local before = slice(source.lines, first - origin + 1, last - origin + 1)
+  local current = current_lines(thread)
+  local target = current and M.locate(thread)
+  if mode == "original" or not target then
+    return {
+      lines = before,
+      first = first,
+      filetype = source.filetype or "text",
+      label = "Saved excerpt / " .. source.path .. ":" .. first .. "-" .. last,
+      outdated = current == nil or (mode ~= "original" and target == nil),
+      unavailable = current == nil,
+      unlocated = current ~= nil and mode ~= "original" and target == nil,
+    }
+  end
+  local current_first = math.max(1, target.first - (source.first - first))
+  local after = slice(current, current_first, target.last + last - source.last)
+  local diff = vim.diff(text(before), text(after), { result_type = "unified", ctxlen = context })
+  local live = vim.deepcopy(source)
+  live.lines, live.first, live.last, live.excerpt_first = current, target.first, target.last, nil
+  return {
+    lines = diff == "" and before or vim.split(diff, "\n", { plain = true }),
+    first = first,
+    current_first = current_first,
+    current_source = live,
+    label = "Saved excerpt -> current code",
+    filetype = diff == "" and (source.filetype or "text") or "diff",
+    changed = diff ~= "",
+    outdated = false,
+  }
+end
+
 function M.compare(thread, mode, context)
   context = context or 4
   local source = thread.source
@@ -131,42 +159,10 @@ function M.compare(thread, mode, context)
     return { lines = source.lines, label = "Original capture / no file anchor", filetype = "text", outdated = false }
   end
   if source.excerpt_first then
-    local origin = source.excerpt_first
-    local first = math.max(origin, source.first - context)
-    local last = math.min(origin + #source.lines - 1, source.last + context)
-    local before = slice(source.lines, first - origin + 1, last - origin + 1)
-    local current = current_lines(thread)
-    local target = current and M.locate(thread)
-    if mode == "original" or not target then
-      return {
-        lines = before,
-        first = first,
-        filetype = source.filetype or "text",
-        label = "Saved excerpt / " .. source.path .. ":" .. first .. "-" .. last,
-        outdated = current == nil or (mode ~= "original" and target == nil),
-        unavailable = current == nil,
-        unlocated = current ~= nil and mode ~= "original" and target == nil,
-      }
-    end
-    local current_first = math.max(1, target.first - (source.first - first))
-    local after = slice(current, current_first, target.last + last - source.last)
-    local diff = vim.diff(text(before), text(after), { result_type = "unified", ctxlen = context })
-    local live = vim.deepcopy(source)
-    live.lines, live.first, live.last, live.excerpt_first = current, target.first, target.last, nil
-    return {
-      lines = diff == "" and before or vim.split(diff, "\n", { plain = true }),
-      first = first,
-      current_first = current_first,
-      current_source = live,
-      label = "Saved excerpt -> current code",
-      filetype = diff == "" and (source.filetype or "text") or "diff",
-      changed = diff ~= "",
-      outdated = false,
-    }
+    return compare_excerpt(thread, source, mode, context)
   end
   local first, last = math.max(1, source.first - context), math.min(#source.lines, source.last + context)
-  local before = slice(source.lines, first, last)
-  local current = current_lines(thread)
+  local before, current = slice(source.lines, first, last), current_lines(thread)
   if mode == "original" or not current then
     return {
       lines = before,
@@ -192,11 +188,7 @@ function M.compare(thread, mode, context)
   return {
     lines = diff == "" and before or vim.split(diff, "\n", { plain = true }),
     label = (outdated and "Outdated / approximate diff / " or "Since comment / ")
-      .. source.path
-      .. ":"
-      .. source.first
-      .. "-"
-      .. source.last,
+      .. ("%s:%d-%d"):format(source.path, source.first, source.last),
     filetype = diff == "" and (source.filetype or "text") or "diff",
     changed = diff ~= "",
     outdated = outdated,
@@ -210,8 +202,6 @@ function M.compare(thread, mode, context)
   }
 end
 
--- Keep the chosen explanation first. New supporting evidence must not change
--- the first screen. Each section retains its own navigation coordinates.
 function M.sections(thread, context)
   local sections, outdated = {}, false
   local function add(id, title, detail, comparison, source, collapsed)
@@ -224,53 +214,15 @@ function M.sections(thread, context)
       collapsed = collapsed or false,
     }
   end
-  local comparisons, patches = {}, {}
-  for _, event in ipairs(thread.comparisons or {}) do
-    table.insert(event.patch and patches or comparisons, event)
+  local locations = {}
+  if thread.source and thread.source.kind == "file" then
+    locations[1] = { id = "original", label = "Original capture", source = thread.source }
   end
-  local primary = comparisons[1]
-  for _, event in ipairs(comparisons) do
-    if event.id == thread.primary_comparison then
-      primary = event
-      break
-    end
-  end
-  local ordered = {}
-  if primary then
-    ordered[1] = primary
-  end
-  for _, event in ipairs(comparisons) do
-    if event ~= primary then
-      ordered[#ordered + 1] = event
-    end
-  end
-  for index, event in ipairs(ordered) do
-    local diff = vim.diff(event.before, event.after, { result_type = "unified", ctxlen = context or 4 })
-    add(
-      "comparison:" .. (event.id or index),
-      (
-        index > 1 and "Supporting comparison / "
-        or thread.primary_comparison and "Primary comparison / "
-        or "Saved comparison / "
-      ) .. event.label,
-      "Saved by " .. event.author .. (event.at ~= "" and " / " .. event.at:sub(1, 16):gsub("T", " ") or ""),
-      {
-        lines = vim.split(diff == "" and event.after or diff, "\n", { plain = true }),
-        filetype = diff == "" and "text" or "diff",
-      },
-      nil,
-      index > 1
-    )
-  end
-  local locations = thread.attachments or {}
-  if #locations == 0 and thread.source.kind == "file" then
-    locations = { { id = "original", label = "Original capture", source = thread.source } }
-  end
+  vim.list_extend(locations, thread.attachments or {})
   local original_shown = false
   for _, location in ipairs(locations) do
-    local located = vim.tbl_extend("force", thread, { source = location.source })
-    local comparison = M.compare(located, "since", context)
-    local source = location.source
+    local comparison = M.compare(vim.tbl_extend("force", thread, { source = location.source }), "since", context)
+    local source, target = location.source, comparison.current_source
     local title = comparison.unlocated and "Saved excerpt / "
       or comparison.unavailable and "Saved snapshot / "
       or comparison.changed and "Changed locally since attached / "
@@ -279,45 +231,35 @@ function M.sections(thread, context)
       or comparison.unavailable and "File unavailable / "
       or comparison.changed and "Saved snapshot -> working tree / "
       or "Matches saved snapshot / "
-    local target = comparison.current_source
-    local path = source.path
-      .. ":"
-      .. (target and target.first or source.first)
-      .. "-"
-      .. (target and target.last or source.last)
-    -- Plain live excerpts use current coordinates even when lines moved above.
+    local coords = ("%s:%d-%d"):format(source.path, (target or source).first, (target or source).last)
     if comparison.current_first and not comparison.changed and not comparison.unavailable then
       comparison.first = comparison.current_first
     end
-    add(
-      "location:" .. location.id,
-      title .. path,
-      detail .. location.label,
-      comparison,
-      target or source,
-      primary ~= nil
-    )
+    add("location:" .. location.id, title .. coords, detail .. location.label, comparison, target or source, false)
     outdated = outdated or comparison.outdated
-    if location.id == "original" and not comparison.changed then
-      original_shown = true
-    end
+    original_shown = original_shown or (location.id == "original" and not comparison.changed)
   end
-  if not original_shown and (thread.source.kind == "file" or #thread.source.lines > 0) then
-    local source = thread.source
+  if not original_shown and thread.source and (thread.source.kind == "file" or #thread.source.lines > 0) then
+    local src = thread.source
     add(
       "original",
-      "Original context" .. (source.path and " / " .. source.path or ""),
+      "Original context" .. (src.path and " / " .. src.path or ""),
       "Captured when this conversation started",
       M.compare(thread, "original", context),
-      source,
-      source.kind == "file" or #source.lines > 6
+      src,
+      src.kind == "file" or #src.lines > 6
     )
   end
-  for _, event in ipairs(patches) do
-    add("patch:" .. event.id, event.label, "Saved with the original selection", {
-      lines = vim.split(event.patch, "\n", { plain = true }),
-      filetype = "diff",
-    }, nil, true)
+  local had_sections = #sections > 0
+  for index, event in ipairs(thread.patches or {}) do
+    add(
+      "patch:" .. (event.id or index),
+      event.label or "Saved diff",
+      event.origin == "diffview:patch" and "Saved with the original selection" or "Saved diff capture",
+      { lines = vim.split((event.patch:gsub("\n$", "")), "\n", { plain = true }), filetype = "diff" },
+      nil,
+      had_sections or index > 1
+    )
   end
   if #sections == 0 then
     add("empty", "Project conversation", "No code or excerpt attached", { lines = {}, filetype = "text" })
@@ -325,7 +267,6 @@ function M.sections(thread, context)
   return sections, outdated
 end
 
--- Attachments share capture comparison logic, but never replace thread.source.
 function M.locations(thread)
   local locations = {}
   for _, attachment in ipairs(thread.attachments or {}) do
@@ -337,19 +278,29 @@ function M.locations(thread)
   return locations
 end
 
-function M.with_location(thread, id)
-  local locations = M.locations(thread)
-  local location = locations[1]
-  for _, item in ipairs(locations) do
-    if item.id == id then
-      location = item
+local function unique_block(current, block)
+  local found
+  if #block == 0 then
+    return nil
+  end
+  for start = 1, #current - #block + 1 do
+    local matches = true
+    for index, line in ipairs(block) do
+      if current[start + index - 1] ~= line then
+        matches = false
+        break
+      end
+    end
+    if matches then
+      if found then
+        return nil
+      end
+      found = start
     end
   end
-  return vim.tbl_extend("force", thread, { source = location.source }), location
+  return found
 end
 
--- Only navigate when the selected code survives unchanged. Modified or missing
--- selections stay available as snapshots instead of guessing a destination.
 function M.locate(thread, contents)
   if thread.source.kind ~= "file" then
     return nil, "This item has no code location"
@@ -360,34 +311,12 @@ function M.locate(thread, contents)
   end
   local source = thread.source
   if source.excerpt_first then
-    local function unique(block)
-      local found
-      if #block == 0 then
-        return nil
-      end
-      for start = 1, #current - #block + 1 do
-        local matches = true
-        for index, line in ipairs(block) do
-          if current[start + index - 1] ~= line then
-            matches = false
-            break
-          end
-        end
-        if matches then
-          if found then
-            return nil
-          end
-          found = start
-        end
-      end
-      return found
-    end
-    local start = unique(source.lines)
+    local start = unique_block(current, source.lines)
     local first = start and (start + source.first - source.excerpt_first)
-    if not first then
-      first =
-        unique(slice(source.lines, source.first - source.excerpt_first + 1, source.last - source.excerpt_first + 1))
-    end
+      or unique_block(
+        current,
+        slice(source.lines, source.first - source.excerpt_first + 1, source.last - source.excerpt_first + 1)
+      )
     if first then
       return {
         path = vim.fs.joinpath(thread.project, source.path),
@@ -399,29 +328,16 @@ function M.locate(thread, contents)
   end
   local hunks = vim.diff(text(source.lines), text(current), { result_type = "indices", algorithm = "histogram" })
   local first, last = map_line(source.first, hunks), map_line(source.last, hunks, true)
-  if
-    last - first == source.last - source.first
-    and vim.deep_equal(slice(current, first, last), slice(source.lines, source.first, source.last))
-  then
+  local selected = slice(source.lines, source.first, source.last)
+  if last - first == source.last - source.first and vim.deep_equal(slice(current, first, last), selected) then
     return { path = vim.fs.joinpath(thread.project, source.path), first = first, last = last }
   end
-  -- A block may have moved across other code. Accept a unique exact match.
-  local matches = {}
-  for start = 1, #current - (source.last - source.first) do
-    if
-      vim.deep_equal(
-        slice(current, start, start + source.last - source.first),
-        slice(source.lines, source.first, source.last)
-      )
-    then
-      matches[#matches + 1] = start
-    end
-  end
-  if #matches == 1 then
+  local moved = unique_block(current, selected)
+  if moved then
     return {
       path = vim.fs.joinpath(thread.project, source.path),
-      first = matches[1],
-      last = matches[1] + source.last - source.first,
+      first = moved,
+      last = moved + source.last - source.first,
     }
   end
   return nil, "Outdated location: selected code changed or is ambiguous"

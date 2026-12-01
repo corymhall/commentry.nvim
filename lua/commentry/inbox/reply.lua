@@ -1,5 +1,5 @@
+local Api = require("commentry.inbox.api")
 local Util = require("commentry.util")
-local V2 = require("commentry.inbox.v2")
 local M = {}
 
 -- Session-local drafts survive thread switches and closing/reopening the inbox.
@@ -23,12 +23,12 @@ function M.prepare(view, thread, history)
   M.remember(view)
   local reply = drafts[thread.id]
   if not reply then
-    local prompt = thread.pending and "Pending review / ge edit / gd discard / s send" or "Reply / :write save / s send"
+    local prompt = thread.draft and "Draft / ge edit / gd discard / s send" or "Reply / :write save / s send"
     local prefix = vim.list_extend(vim.deepcopy(history), { prompt, "" })
     reply = {
       id = thread.id,
       project = thread.project,
-      incoming = thread.incoming,
+      last_seq = thread.last_seq,
       prefix = prefix,
       lines = vim.deepcopy(prefix),
     }
@@ -83,12 +83,30 @@ function M.focus(view, quote)
   vim.cmd.startinsert({ bang = true })
 end
 
-function M.save(view)
+local function finish_save(view, reply, done)
+  drafts[reply.id] = nil
+  if view.reply == reply and vim.api.nvim_buf_is_valid(view.thread_buf) then
+    vim.bo[view.thread_buf].modified = false
+    vim.bo[view.thread_buf].modifiable = false
+    view.reply = nil
+  end
+  if done then
+    done(true, reply.id)
+  end
+end
+
+function M.save(view, done)
   if not history_unchanged(view) then
     Util.warn("Conversation history cannot be edited. Undo those changes, then :write the reply below it.")
-    return false
+    if done then
+      done(false)
+    end
+    return
   end
   local reply = view.reply
+  if reply.saving then
+    return
+  end
   local lines = vim.api.nvim_buf_get_lines(view.thread_buf, #reply.prefix, -1, false)
   while #lines > 0 and not lines[#lines]:find("%S") do
     table.remove(lines)
@@ -97,24 +115,26 @@ function M.save(view)
     table.remove(lines, 1)
   end
   local body = table.concat(lines, "\n")
-  if body ~= "" then
-    if reply.body ~= body then
-      reply.body, reply.key = body, V2.key()
-    end
-    local event, err = V2.call(view.v2.scope, "messages.post", { thread_id = reply.id, key = reply.key, body = body })
+  if body == "" then
+    finish_save(view, reply, done)
+    return
+  end
+  if reply.body ~= body then
+    reply.body, reply.key = body, Api.key()
+  end
+  reply.saving = true
+  Api.reply(reply.id, body, reply.key, function(event, err)
+    reply.saving = false
     if not event then
       Util.error(err or "Reply could not be saved")
-      return false
+      if done then
+        done(false)
+      end
+      return
     end
     Util.info("Reply saved. Press s to send.")
-  end
-  drafts[reply.id] = nil
-  if view.reply == reply and vim.api.nvim_buf_is_valid(view.thread_buf) then
-    vim.bo[view.thread_buf].modified = false
-    vim.bo[view.thread_buf].modifiable = false
-    view.reply = nil
-  end
-  return true
+    finish_save(view, reply, done)
+  end)
 end
 
 return M

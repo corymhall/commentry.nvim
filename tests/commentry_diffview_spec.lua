@@ -1,10 +1,22 @@
-local Evidence = require("commentry.inbox.v2_evidence")
+---@module 'luassert'
+local Api = require("commentry.inbox.api")
+local Evidence = require("commentry.inbox.evidence")
 local Source = require("commentry.inbox.source")
-local Store = require("commentry.inbox.store")
-local V2 = require("commentry.inbox.v2")
 
 describe("Diffview inbox capture", function()
   local root, directory, lib, buffers, origin
+
+  local function await(start)
+    local done, value, failure = false, nil, nil
+    start(function(res, err)
+      done, value, failure = true, res, err
+    end)
+    assert.is_true(vim.wait(8000, function()
+      return done
+    end))
+    return value, failure
+  end
+
   local function git(args)
     local argv = { "git", "-C", root }
     vim.list_extend(argv, args)
@@ -12,6 +24,7 @@ describe("Diffview inbox capture", function()
     assert.are.same(0, result.code, result.stderr)
     return vim.trim(result.stdout)
   end
+
   local function key(buf, mode, lhs)
     for _, map in ipairs(vim.api.nvim_buf_get_keymap(buf, mode)) do
       if map.lhs:lower() == lhs:lower() then
@@ -20,12 +33,14 @@ describe("Diffview inbox capture", function()
     end
     error("Missing mapping " .. lhs)
   end
+
   before_each(function()
     root = vim.fn.tempname()
     vim.fn.mkdir(root, "p")
     root = vim.uv.fs_realpath(root)
     directory = vim.env.COMMENTRY_INBOX_DIR
     vim.env.COMMENTRY_INBOX_DIR = root .. "/inbox"
+    Api.clear_scope()
     lib = package.loaded["diffview.lib"]
     origin = vim.api.nvim_get_current_buf()
     buffers = {}
@@ -60,6 +75,7 @@ describe("Diffview inbox capture", function()
     }
     vim.api.nvim_win_set_buf(0, buffers[1])
   end)
+
   after_each(function()
     vim.cmd.stopinsert()
     package.loaded["diffview.lib"] = lib
@@ -69,7 +85,7 @@ describe("Diffview inbox capture", function()
         vim.api.nvim_buf_delete(buf, { force = true })
       end
     end
-    V2.unbind(root)
+    Api.clear_scope()
     vim.env.COMMENTRY_INBOX_DIR = directory
     vim.fn.delete(root, "rf")
   end)
@@ -80,38 +96,47 @@ describe("Diffview inbox capture", function()
     for _, buf in ipairs(buffers) do
       require("commentry.commands").attach(buf)
     end
-    -- Capture the deleted/renamed base path, even though it no longer exists.
     vim.api.nvim_win_set_cursor(0, { 2, 0 })
     key(buffers[1], "n", "mc")()
     local composer = vim.api.nvim_get_current_buf()
     vim.api.nvim_buf_set_lines(composer, 0, -1, false, { "Why remove this?" })
     key(composer, "n", "<C-S>")()
-    local scope = assert(V2.lookup(root))
-    local threads =
-      assert(V2.call(scope, "threads.list", { project_id = scope.project_id, worktree_id = scope.worktree_id })).items
-    assert.are.same(1, #threads)
-    local first = threads[1]
-    local function evidence(id)
-      local anchor = assert(V2.call(scope, "threads.anchors", { thread_id = id })).items[1].anchor_id
-      local item = assert(V2.call(scope, "anchors.evidence", { anchor_ids = { anchor } }))[1]
-      return Evidence.source(item), anchor
-    end
-    local source = evidence(first.id)
+    assert.is_true(vim.wait(8000, function()
+      return vim.api.nvim_get_current_buf() == buffers[1]
+    end))
+    local scope = assert(await(function(done)
+      Api.resolve_scope(root, done)
+    end))
+    local synced = assert(await(function(done)
+      Api.sync(scope, {}, done)
+    end))
+    assert.are.same(1, #synced.threads)
+    local first = synced.threads[1]
+    local detail = assert(await(function(done)
+      Api.thread(first.id, nil, done)
+    end))
+    local source = Evidence.source(detail.captures[1])
     assert.are.same("old.lua", source.path)
     assert.are.same("old code", source.lines[2])
     assert.are.same("diffview:a", source.origin)
     assert.are.same(git({ "rev-parse", "HEAD" }), source.git.revision)
-    assert.are.same("Why remove this?", assert(V2.call(scope, "messages.list", { thread_id = first.id })).items[1].body)
-    -- The same inbox operation can capture a staged range on the other side.
+    assert.are.same("Why remove this?", detail.messages[1].body)
+
     vim.api.nvim_win_set_buf(0, buffers[2])
     local capture = assert(Source.capture(buffers[2], 2, 3))
     capture.body = "Review this range"
-    local second = assert(Store.create(capture))
-    local saved, anchor = evidence(second)
+    local second = assert(await(function(done)
+      Api.create(scope, capture, Api.key(), done)
+    end))
+    local second_detail = assert(await(function(done)
+      Api.thread(second, nil, done)
+    end))
+    local saved = Evidence.source(second_detail.captures[1])
     assert.are.same("new.lua", saved.path)
     assert.are.same(":0", saved.git.revision)
     assert.are.same(git({ "rev-parse", ":0:new.lua" }), saved.git.blob)
     assert.are.same(3, saved.last)
+
     Diffview.refresh()
     local ns = vim.api.nvim_create_namespace("commentry.inbox.locations")
     assert.is_true(vim.wait(8000, function()
@@ -141,10 +166,12 @@ describe("Diffview inbox capture", function()
     end
     assert.are.same("╭", signs[2])
     assert.are.same("╰", signs[3])
-    -- Two topics on one line keep separate cards, even with duplicate locations.
-    assert(V2.call(scope, "threads.attach", { thread_id = second, anchor_id = anchor, key = "same-anchor" }))
+
+    -- Two topics on one line keep separate cards.
     capture.body = "Another independent question"
-    assert(Store.create(capture))
+    assert(await(function(done)
+      Api.create(scope, capture, Api.key(), done)
+    end))
     Diffview.refresh()
     assert.is_true(vim.wait(8000, function()
       return (preview(buffers[2]) or ""):find("Another independent question", 1, true) ~= nil
@@ -152,22 +179,26 @@ describe("Diffview inbox capture", function()
     local cards = preview(buffers[2])
     local _, occurrences = cards:gsub("Review this range", "")
     assert.are.same(1, occurrences)
-    -- Sending freezes the pending comment before replies can be added.
-    assert.is_true(first.pending)
-    assert(V2.call(scope, "requests.send", { thread_id = first.id, key = "send" }))
-    assert(
-      V2.call(
-        scope,
-        "messages.post",
-        { thread_id = first.id, key = "reply", body = "The replacement handles retries." }
-      )
-    )
+
+    -- Sending transitions draft to open before replies can be added.
+    assert.are.same("draft", first.status)
+    assert(await(function(done)
+      Api.call("deliveries.send", { thread_id = first.id, key = Api.key() }, done)
+    end))
+    assert(await(function(done)
+      Api.reply(first.id, "The replacement handles retries.", Api.key(), done)
+    end))
     Diffview.refresh()
     assert.is_true(vim.wait(8000, function()
       return (preview(buffers[1]) or ""):find("The replacement handles retries.", 1, true) ~= nil
     end))
-    assert(V2.call(scope, "threads.resolve", { thread_id = first.id, key = "resolve", resolved = true }))
-    assert.is_true(assert(V2.call(scope, "threads.get", { thread_id = first.id })).thread.resolved)
+    assert(await(function(done)
+      Api.resolve(first.id, true, Api.key(), done)
+    end))
+    local resolved = assert(await(function(done)
+      Api.thread(first.id, nil, done)
+    end))
+    assert.are.same("resolved", resolved.thread.status)
     Diffview.refresh()
     assert.is_true(vim.wait(8000, function()
       return #vim.api.nvim_buf_get_extmarks(buffers[1], ns, 0, -1, {}) == 0
@@ -179,8 +210,6 @@ describe("Diffview inbox capture", function()
     local context = Diffview.current_file_context(buffers[1])
     context.file.nulled = true
     assert.is_nil(Diffview.capture(buffers[1], 1, 1))
-    local result = Source.capture(buffers[1], 1, 1)
-    assert.is_nil(result)
-    assert.is_nil(assert(V2.automatic(root, false)).project_id)
+    assert.is_nil(Source.capture(buffers[1], 1, 1))
   end)
 end)

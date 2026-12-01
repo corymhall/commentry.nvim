@@ -25,7 +25,6 @@ function M.attach(buf)
       "x",
       "add_range_comment",
       function()
-        -- Leave Visual mode before opening the composer, preserving its exact range.
         local first, last = vim.fn.line("v"), vim.fn.line(".")
         vim.cmd.normal({ args = { "\27" }, bang = true })
         require("commentry.inbox").comment({ range = 2, line1 = math.min(first, last), line2 = math.max(first, last) })
@@ -62,21 +61,20 @@ end
 
 local function bind_checkout(args)
   local checkout = require("commentry.inbox.source").project()
-  local V2 = require("commentry.inbox.v2")
-  local function bind(scope)
-    local ok, err = V2.bind(checkout, scope)
-    if ok then
+  local Api = require("commentry.inbox.api")
+  local function on_bound(scope, err)
+    if scope then
       Util.info("Checkout bound. Open :Commentry inbox")
     else
-      Util.error(err)
+      Util.error(err or "Unable to bind checkout")
     end
   end
   if #args == 1 then
-    V2.choose_project(bind, Util.error)
-  elseif #args == 3 or #args == 4 then
-    bind({ workspace = args[2], project_id = args[3], identity = args[4] })
+    Api.choose_project(checkout, on_bound, Util.error)
+  elseif #args == 2 or #args == 3 then
+    Api.bind(checkout, { project_id = args[2], worktree_id = args[3] }, on_bound)
   else
-    Util.error("Use :Commentry inbox bind [<workspace-id> <project-id> [identity]]")
+    Util.error("Use :Commentry inbox bind [<project-id> [worktree-id]]")
   end
 end
 
@@ -92,12 +90,13 @@ function M.setup()
     end
     if scope == "unbind" then
       local project = require("commentry.inbox.source").project()
-      local ok, err = require("commentry.inbox.v2").unbind(project)
-      if ok then
-        Util.info("Checkout unbound. Reopen :Commentry inbox to resolve the automatic destination")
-      else
-        Util.error(err)
-      end
+      require("commentry.inbox.api").unbind(project, function(ok, err)
+        if ok then
+          Util.info("Checkout unbound. Reopen :Commentry inbox to resolve the automatic destination")
+        else
+          Util.error(err or "Unable to unbind checkout")
+        end
+      end)
       return
     end
     if #scope == 36 and scope:match("^[%x%-]+$") then

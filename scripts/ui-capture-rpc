@@ -9,7 +9,7 @@ if [[ ! -f "$fixture" || ! -x "$fixture" || $(command -v executor) != "$fixture"
   exit 1
 fi
 export COMMENTRY_TEST_EXECUTOR=1
-unset COMMENTRY_V2_FIXTURE_DB
+unset COMMENTRY_FIXTURE_DB
 CACHE_ROOT="$ROOT/tmp/ui-cache"
 NVIM_CACHE="$CACHE_ROOT/nvim"
 OUT_DIR="$ROOT/tmp/ui-capture-rpc"
@@ -23,7 +23,7 @@ SINGLE_SCENARIO=""
 CWD=""
 CLEANUP_REPO=""
 
-SCENARIOS=(popup diffview inbox capture)
+SCENARIOS=(popup diffview inbox)
 
 cleanup() {
   if [[ -n ${CLEANUP_REPO:-} && -d ${CLEANUP_REPO:-} ]]; then
@@ -208,7 +208,7 @@ const links = presets
   .map((preset) => `<li><a href="${preset}/index.html">${preset}</a></li>`)
   .join("\n");
 
-const compareLinks = ["popup", "diffview", "inbox", "capture"]
+const compareLinks = ["popup", "diffview", "inbox"]
   .map((scenario) => `<li><a href="compare/${scenario}.html">compare ${scenario}</a></li>`)
   .join("\n");
 
@@ -272,7 +272,6 @@ const scenarios = [
     image: "rpc-inbox.png",
     caption: "A focused snapshot diff beside its conversation, independent of Diffview.",
   },
-  { key: "capture", title: "Clipboard capture", image: "rpc-capture.png", caption: "Temporary comment editor with captured text." },
 ];
 
 const escape = (text) =>

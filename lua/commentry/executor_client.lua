@@ -161,39 +161,27 @@ vim.api.nvim_create_autocmd("VimLeavePre", {
 })
 
 function M.request(params, done)
+  done = done or function() end
   local peer, err = start()
   if not peer then
-    if done then
-      vim.schedule(function()
-        done(nil, err)
-      end)
-      return
-    end
-    return nil, err
+    vim.schedule(function()
+      done(nil, err)
+    end)
+    return
   end
   peer.next = peer.next + 1
   local id = peer.next
   params.id = id
-  local finished, value, failure
   peer.pending[id] = done
-    or function(result, request_error)
-      finished, value, failure = true, result, request_error
-    end
   send(peer, params)
-  if done then
-    return
+  return id
+end
+
+function M.cancel(id)
+  if active and id and active.pending[id] then
+    active.pending[id] = nil
+    send(active, { method = "cancel", id = id })
   end
-  -- The helper bounds RPC time. This wait also lets Neovim show approvals.
-  if not vim.wait(10 * 60 * 1000, function()
-    return finished
-  end, 20) then
-    peer.pending[id] = nil
-    if active == peer then
-      send(peer, { method = "cancel", id = id })
-    end
-    return nil, "Commentry request interrupted. " .. recovery
-  end
-  return value, failure
 end
 
 return M

@@ -15,7 +15,7 @@ end
 ---@return string
 function M.dump()
   local Config = safe_require("commentry.config")
-  local Store = require("commentry.inbox.store")
+  local CLI = require("commentry.inbox.cli")
   local Diffview = safe_require("commentry.diffview")
 
   local lines = {}
@@ -29,9 +29,9 @@ function M.dump()
     lines[#lines + 1] = ("log.sink=%s"):format(tostring(log_config.sink))
   end
 
-  lines[#lines + 1] = "inbox.executor=" .. Store.executor_executable()
-  lines[#lines + 1] = "runtime.directory=" .. Store.directory()
-  lines[#lines + 1] = "runtime.commentry=" .. Store.executable()
+  lines[#lines + 1] = "inbox.executor=" .. CLI.executor_executable()
+  lines[#lines + 1] = "runtime.directory=" .. CLI.directory()
+  lines[#lines + 1] = "runtime.commentry=" .. CLI.executable()
 
   if type(Diffview) == "table" and type(Diffview.debug_state) == "function" then
     local state = Diffview.debug_state()

@@ -20,14 +20,11 @@ local function card(item, cfg)
   local thread = item.thread
   local messages = thread.messages or {}
   local message = thread.card_message or messages[#messages] or { author = "Participant", body = thread.title }
-  local review = #messages == 1 and thread.review
-  local author = review and review.author or message.author
-  local body = review and review.summary or message.body
   local range = "L" .. item.first .. (item.last > item.first and "-L" .. item.last or "")
-  local header = author .. " · " .. range .. (thread.pending and " · Pending" or "")
+  local header = message.author .. " · " .. range .. (thread.draft and " · Draft" or "")
   local rows = { { { "  ┌ ", "CommentryInboxCardBorder" }, { header, "CommentryInboxAccent" } } }
   local lines = {}
-  for _, line in ipairs(vim.split(body, "\n", { plain = true })) do
+  for _, line in ipairs(vim.split(message.body, "\n", { plain = true })) do
     vim.list_extend(lines, wrap(line, math.max(12, cfg.max_width - 10)))
   end
   for index = 1, math.min(#lines, cfg.max_body_lines) do

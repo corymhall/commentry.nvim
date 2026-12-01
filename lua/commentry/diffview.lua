@@ -1,7 +1,7 @@
 -- Diffview is a capture surface for the inbox, not a separate review store.
-local M = {}
 local Config = require("commentry.config")
 local Git = require("commentry.inbox.git_reference")
+local M = {}
 local pending = false
 local initialized = false
 
@@ -83,12 +83,8 @@ function M.capture(buf, first, last)
   end
   local source = snapshot(context.file, context.side, lines)
   source.first, source.last = first, last
-  local capture = { project = project, source = source }
-  if not require("commentry.inbox.v2").lookup(project) then
-    return capture
-  end
   local refs = Git.capture(project, source)
-  capture.references = refs
+  local capture = { project = project, source = source, references = refs }
   local layout = context.view.cur_entry.layout
   if (context.side == "a" or context.side == "b") and not (layout.c or layout.d) then
     local other_side = context.side == "a" and "b" or "a"
@@ -110,7 +106,6 @@ end
 
 function M.refresh()
   local context = M.current_file_context()
-  -- Layout events often arrive with focus on the file panel.
   if not context then
     local view = M.get_current_view()
     local entry = view and view.cur_entry
@@ -126,7 +121,7 @@ function M.refresh()
   if not context then
     return
   end
-  local V2 = require("commentry.inbox.v2")
+  local Api = require("commentry.inbox.api")
   local Locations = require("commentry.inbox.locations")
   local warn = require("commentry.util").warn
   local project = context.project
@@ -139,21 +134,15 @@ function M.refresh()
       paths[side.file_path] = true
     end
   end
-  local function refresh(scope, err)
+  Api.resolve_scope(project, function(scope, err)
     if err then
       warn(err)
-    elseif scope and scope.project_id then
+    elseif scope then
       for path in pairs(paths) do
         Locations.refresh_path(project, scope, path)
       end
     end
-  end
-  local scope, err = V2.lookup(project)
-  if scope or err then
-    refresh(scope, err)
-  else
-    V2.automatic(project, false, refresh)
-  end
+  end)
 end
 
 local function attach()
@@ -195,7 +184,6 @@ function M.setup()
         return
       end
       pending = true
-      -- A layout emits several events. Fetch the shared inbox once per burst.
       vim.defer_fn(function()
         pending = false
         if not M.get_current_view() then

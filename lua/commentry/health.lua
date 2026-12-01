@@ -89,18 +89,18 @@ function M.check()
   else
     ok("diffview.nvim not installed; optional diff capture is unavailable")
   end
-  local store = require("commentry.inbox.store")
-  local executor = store.executor_executable()
+  local cli = require("commentry.inbox.cli")
+  local executor = cli.executor_executable()
   if executor ~= "" then
     ok("Executor CLI available: " .. executor)
   else
     error("Install the official Executor CLI, add it to PATH, and run executor login --host ORIGIN")
   end
-  local local_cli = store.executable()
+  local local_cli = cli.executable()
   if local_cli ~= "" then
     ok("Commentry local CLI available: " .. local_cli)
   else
-    warn("Bound inboxes, local capture, and Rex delivery require commentry on PATH; run mise run install-commentry")
+    warn("Local scope, Executor bridge, and agent delivery require commentry on PATH; run mise run install-commentry")
   end
   log_health(log_config())
 end

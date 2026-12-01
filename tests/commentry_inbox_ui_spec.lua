@@ -1,10 +1,10 @@
 ---@module 'luassert'
-local Bridge = require("commentry.dev.ui_bridge").Bridge
+local Bridge = dofile("scripts/ui_bridge.lua").Bridge
 
 describe("inbox embedded UI", function()
   local bridge, directory
   local function exec(code, args)
-    return bridge:request("nvim_exec_lua", { code, args or {} }, 5000)
+    return bridge:request("nvim_exec_lua", { code, args or {} }, 10000)
   end
 
   before_each(function()
@@ -27,20 +27,25 @@ describe("inbox embedded UI", function()
       vim.opt.runtimepath:prepend(root)
       vim.opt.runtimepath:prepend(nui)
       vim.env.PATH = root .. "/bin:" .. vim.env.PATH
-      local V2 = require("commentry.inbox.v2")
-      function _G.call(route, input, writing)
-        if writing then input.key = V2.key() end
-        return assert(V2.call(assert(V2.lookup(vim.uv.cwd())), route, input))
+      local Api = require("commentry.inbox.api")
+      function _G.await(start)
+        local done, value, err = false, nil, nil
+        start(function(res, failure) done, value, err = true, res, failure end)
+        assert(vim.wait(8000, function() return done end), "Async call timed out")
+        assert(value ~= nil, tostring(err))
+        return value
       end
-      function _G.comparison(id, label, before, after)
-        local function anchor(text)
-          local version = call("artifacts.save", { name = "Excerpt", media_type = "text/plain", encoding = "text", data = text }, true)
-          return call("anchors.create", { version_id = version.id }, true).id
-        end
-        call("comparisons.create", { thread_id = id, label = label, before_id = anchor(before), after_id = anchor(after) }, true)
+      function _G.call(tool, input, writing)
+        input = vim.tbl_extend("force", {}, input or {})
+        if writing then input.key = Api.key() end
+        return await(function(done) Api.call(tool, input, done) end)
+      end
+      function _G.create_thread(input)
+        local scope = await(function(done) Api.resolve_scope(input.project or vim.uv.cwd(), done) end)
+        return await(function(done) Api.create(scope, input, Api.key(), done) end)
       end
       function _G.ui_wait(predicate)
-        assert(vim.wait(3500, predicate), "View did not refresh")
+        assert(vim.wait(4000, predicate), "View did not refresh")
       end
       function _G.ui_key(buf, lhs)
         for _, map in ipairs(vim.api.nvim_buf_get_keymap(buf, "n")) do
@@ -62,11 +67,10 @@ describe("inbox embedded UI", function()
 
   it("retains an unsaved reply while zooming cycling and resizing across layouts", function()
     exec([[
-      local Store = require("commentry.inbox.store")
-      _G.thread_id = assert(Store.create({
+      _G.thread_id = create_thread({
         project = vim.fn.getcwd(), body = "Question",
         source = { kind = "text", lines = { "Context" } },
-      }))
+      })
       _G.view = assert(require("commentry.inbox").open())
       ui_wait(function() return vim.api.nvim_win_is_valid(view.source_win) end)
       _G.list_width = vim.api.nvim_win_get_width(view.list_win)
@@ -99,7 +103,7 @@ describe("inbox embedded UI", function()
     assert.is_true(exec([[
       assert(vim.api.nvim_win_get_position(view.source_win)[2] == vim.api.nvim_win_get_position(view.thread_win)[2])
       assert(vim.deep_equal(reply_lines, vim.api.nvim_buf_get_lines(view.thread_buf, 0, -1, false)))
-      assert(#call("messages.list", { thread_id = thread_id }).items == 1)
+      assert(#call("inbox.thread", { thread_id = thread_id }).messages == 1)
       ui_key(view.list_buf, "q")
       return true
     ]]))
@@ -107,15 +111,14 @@ describe("inbox embedded UI", function()
 
   it("adds and removes the source panel without replacing the thread window or acknowledging previews", function()
     exec([[
-      local Store = require("commentry.inbox.store")
-      _G.plain = assert(Store.create({
+      _G.plain = create_thread({
         project = vim.fn.getcwd(), body = "Project question",
         source = { kind = "text", origin = "general", lines = {} },
-      }))
-      _G.other = assert(Store.create({
+      })
+      _G.other = create_thread({
         project = vim.fn.getcwd(), body = "Another project question",
         source = { kind = "text", origin = "general", lines = {} },
-      }))
+      })
       _G.view = assert(require("commentry.inbox").open(nil, { thread = plain }))
       ui_wait(function() return view.detail_thread == plain end)
       assert(not vim.api.nvim_win_is_valid(view.source_win))
@@ -124,15 +127,21 @@ describe("inbox embedded UI", function()
       vim.api.nvim_set_current_win(view.thread_win)
       vim.api.nvim_buf_set_lines(view.thread_buf, -1, -1, false, { "Unsaved reply" })
       _G.reply_lines = vim.api.nvim_buf_get_lines(view.thread_buf, 0, -1, false)
-      comparison(plain, "Proposed change", "old code\n", "new code\n")
-      call("threads.unread", { thread_id = plain }, true)
+      call("threads.reply", {
+        thread_id = plain,
+        body = "Added diff capture",
+        captures = {
+          { kind = "diff", label = "Proposed change", data = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old code\n+new code\n" },
+        },
+      }, true)
+      call("threads.read_state", { thread_id = plain, unread = true }, true)
       ui_key(view.list_buf, "R")
       ui_wait(function() return vim.api.nvim_win_is_valid(view.source_win) end)
       assert(view.thread_win == thread_win)
       assert(vim.api.nvim_win_is_valid(view.source_win))
       assert(vim.api.nvim_win_get_position(view.thread_win)[2] < vim.api.nvim_win_get_position(view.source_win)[2])
       assert(vim.deep_equal(reply_lines, vim.api.nvim_buf_get_lines(view.thread_buf, 0, -1, false)))
-      assert(call("threads.get", { thread_id = plain }).thread.unread)
+      assert(call("inbox.thread", { thread_id = plain }).thread.unread)
       vim.api.nvim_win_call(view.thread_win, function() vim.cmd("normal! Gzt") end)
       require("commentry.inbox").open(nil, { thread = other })
       ui_wait(function() return view.detail_thread == other end)
@@ -140,7 +149,7 @@ describe("inbox embedded UI", function()
       assert(not vim.api.nvim_win_is_valid(view.source_win))
       assert(#vim.api.nvim_tabpage_list_wins(view.tab) == 2)
       assert(vim.api.nvim_win_call(view.thread_win, vim.fn.winsaveview).topline == 1)
-      assert(call("threads.get", { thread_id = plain }).thread.unread)
+      assert(call("inbox.thread", { thread_id = plain }).thread.unread)
       vim.api.nvim_set_current_win(view.list_win)
       ui_key(view.list_buf, "<Tab>")
       assert(vim.api.nvim_get_current_win() == view.thread_win)
@@ -159,19 +168,17 @@ describe("inbox embedded UI", function()
 
   it("shows collapsed message previews beside highlighted headers and preserves text while toggling folds", function()
     exec([[
-      local Store = require("commentry.inbox.store")
-      local id = assert(Store.create({
+      local id = create_thread({
         project = vim.fn.getcwd(), body = "Older question to summarize",
         source = { kind = "text", origin = "general", lines = {} },
-      }))
+      })
       local function answer(body)
-        local saved = call("requests.send", { thread_id = id }, true)
-        local claim = call("requests.claim", { request_id = saved.id }, true).attempt
-        call("requests.acknowledge", { request_id = saved.id, attempt_id = claim.id }, true)
-        call("requests.finish", { request_id = saved.id, attempt_id = claim.id, body = body }, true)
+        local sent = call("deliveries.send", { thread_id = id, target_session = "fixture-agent" }, true).items[1]
+        call("deliveries.ack", { delivery_id = sent.delivery_id, generation = sent.generation }, true)
+        call("deliveries.finish", { delivery_id = sent.delivery_id, generation = sent.generation, body = body, harness = "pi" }, true)
       end
       answer("Older agent answer")
-      call("messages.post", { thread_id = id, body = "Latest question" }, true)
+      call("threads.reply", { thread_id = id, body = "Latest question" }, true)
       answer("Latest answer")
       _G.view = assert(require("commentry.inbox").open(nil, { thread = id }))
       ui_wait(function() return view.detail_thread == id end)
@@ -206,7 +213,6 @@ describe("inbox embedded UI", function()
     ]])
     exec([[
       vim.api.nvim_set_current_win(view.thread_win)
-      -- Entering the conversation acknowledges its displayed incoming activity.
       local before = vim.api.nvim_buf_get_lines(view.thread_buf, 0, -1, false)
       local first = view.message_presentation.messages[1].first
       vim.api.nvim_win_set_cursor(view.thread_win, { first, 0 })
@@ -257,7 +263,7 @@ describe("inbox embedded UI", function()
       vim.wait(500, function() return not vim.api.nvim_buf_is_valid(editor) end)
       assert(not vim.api.nvim_buf_is_valid(editor))
       assert(#vim.api.nvim_list_wins() == initial_windows)
-      return assert(require("commentry.inbox.v2").automatic(vim.fn.getcwd(), false)).project_id == nil
+      return true
     ]]))
   end)
 end)

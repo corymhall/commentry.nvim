@@ -17,7 +17,7 @@ end
 local root = assert(vim.env.COMMENTRY_REPO_ROOT, "COMMENTRY_REPO_ROOT is required")
 vim.opt.runtimepath:prepend(root)
 
-local Bridge = require("commentry.dev.ui_bridge")
+local Bridge = dofile(root .. "/scripts/ui_bridge.lua")
 local cache = assert(vim.env.COMMENTRY_UI_CACHE, "COMMENTRY_UI_CACHE is required")
 local cwd = assert(vim.env.COMMENTRY_UI_CWD, "COMMENTRY_UI_CWD is required")
 local out_dir = read_env("COMMENTRY_UI_OUT_DIR", cwd)
@@ -54,23 +54,6 @@ local ok, err = xpcall(function()
   }, 5000)
 
   bridge:wait_for_flush(5000)
-  if scenario == "capture" then
-    bridge:request("nvim_exec_lua", {
-      [[
-        local config = vim.fn.getcwd() .. "/capture.json"
-        vim.fn.writefile({vim.json.encode({project=vim.fn.getcwd(), text="Error: found two matching excerpts.\nUnable to choose a destination.\nPlease narrow the selected range.", directory=vim.fn.getcwd() .. "/inbox-data"})}, config)
-        vim.env.COMMENTRY_CAPTURE_CONFIG = config
-        dofile(vim.env.COMMENTRY_REPO_ROOT .. "/capture/composer.lua")
-        vim.api.nvim_buf_set_lines(0,0,-1,false,{"Can we make this error more useful?", "", "Show both candidate locations so I can choose the right one."})
-        return true
-      ]],
-      {},
-    }, 5000)
-    bridge:wait_for_flush(5000)
-    local snapshot = bridge.screen:snapshot("rpc-capture")
-    Bridge.write_snapshot_files(snapshot, bridge.screen, out_dir, "rpc-capture")
-    return
-  end
   if scenario == "inbox" then
     bridge:request("nvim_exec_lua", {
       [[
@@ -85,77 +68,106 @@ local ok, err = xpcall(function()
           "  end",
           "end",
         })
-        local store = require("commentry.inbox.store")
-        local v2 = require("commentry.inbox.v2")
-        local capture = assert(require("commentry.inbox.source").capture(buf, 2, 4))
-        capture.body = "Can we cap the total time spent retrying?"
-        local id = assert(store.create(capture))
-        local scope = assert(v2.lookup(capture.project))
-        function _G.capture_call(route, input)
-          input.key = v2.key()
-          return assert(v2.call(scope, route, input))
+        local Api = require("commentry.inbox.api")
+        local Evidence = require("commentry.inbox.evidence")
+        local Source = require("commentry.inbox.source")
+        local function await(start)
+          local done, value, failure = false, nil, nil
+          start(function(res, err_msg)
+            done, value, failure = true, res, err_msg
+          end)
+          assert(vim.wait(8000, function() return done end), "Async fixture call timed out")
+          assert(value ~= nil, tostring(failure))
+          return value
+        end
+        function _G.capture_call(tool, input)
+          input = vim.tbl_extend("force", {}, input or {})
+          if not tool:match("^inbox%.") and tool ~= "deliveries.get" then
+            input.key = Api.key()
+          end
+          return await(function(done) Api.call(tool, input, done) end)
+        end
+        local capture = assert(Source.capture(buf, 2, 4))
+        local scope = await(function(done) Api.resolve_scope(capture.project, done) end)
+        local function create_thread(input)
+          return await(function(done) Api.create(scope, input, Api.key(), done) end)
         end
         local function post(thread, body)
-          capture_call("messages.post", {thread_id = thread, body = body})
+          capture_call("threads.reply", { thread_id = thread, body = body })
         end
-        local function claim(thread)
-          local saved = capture_call("requests.send", {thread_id = thread})
-          local result = capture_call("requests.claim", {request_id = saved.id})
-          return {request_id = saved.id, attempt_id = result.attempt.id}
+        local function send_active(thread)
+          local sent = capture_call("deliveries.send", { thread_id = thread, target_session = "fixture-agent" })
+          return sent.items[1]
         end
         local function answer(thread, body)
-          local item = claim(thread)
-          capture_call("requests.acknowledge", vim.deepcopy(item))
-          item.body = body
-          capture_call("requests.finish", item)
+          local item = send_active(thread)
+          capture_call("deliveries.ack", { delivery_id = item.delivery_id, generation = item.generation })
+          capture_call("deliveries.finish", { delivery_id = item.delivery_id, generation = item.generation, body = body, harness = "pi" })
         end
-        local function anchor(artifact, start, finish)
-          local version = capture_call("artifacts.save", artifact)
-          return capture_call("anchors.create", {version_id = version.id, start = start, ["end"] = finish}).id
-        end
-        local function text_anchor(data)
-          return anchor({name = "Captured text", media_type = "text/plain", encoding = "text", data = data})
-        end
-        local function comparison(thread, label, before, after)
-          capture_call("comparisons.create", {thread_id = thread, label = label, before_id = text_anchor(before), after_id = text_anchor(after)})
-        end
+        capture.body = "Can we cap the total time spent retrying?"
+        local id = create_thread(capture)
         answer(id, "Added a shared deadline. Retries now stop after ten seconds.")
-        comparison(id, "Shared retry deadline",
-          "for attempt = 1, retries do\n  local result = fetch(url)\nend\n",
-          "local deadline = clock() + 10\nfor attempt = 1, retries do\n  if clock() >= deadline then return nil end\n  local result = fetch(url)\nend\n")
-        vim.api.nvim_buf_set_lines(buf, 1, 1, false, {"  local deadline = clock() + 10"})
-        vim.api.nvim_buf_set_lines(buf, 3, 3, false, {'    if clock() >= deadline then return nil, "timeout" end'})
-        assert(store.create({project = capture.project, body = "Include both candidate locations in this error.", source = {kind = "text", lines = {"Found two matching excerpts.", "Unable to choose a destination."}}}))
-        _G.capture_general = assert(store.create({project = capture.project, body = "Can we make the next milestone smaller?"}))
+        vim.api.nvim_buf_set_lines(buf, 1, 1, false, { "  local deadline = clock() + 10" })
+        vim.api.nvim_buf_set_lines(buf, 3, 3, false, { '    if clock() >= deadline then return nil, "timeout" end' })
+        create_thread({
+          project = capture.project,
+          body = "Include both candidate locations in this error.",
+          source = { kind = "text", lines = { "Found two matching excerpts.", "Unable to choose a destination." } },
+        })
+        _G.capture_general = create_thread({ project = capture.project, body = "Can we make the next milestone smaller?" })
         answer(capture_general, "Yes. Ship source navigation first, then improve the thread layout.")
         post(capture_general, "Keep the existing captures and reply drafts intact.")
         answer(capture_general, "Agreed. Those invariants stay unchanged; this is a presentation change.")
-        local question = assert(store.create({project = capture.project, body = "The timeout branch returns nil without explaining why. The parser wrapper and tests also need review.", source = {kind = "text", lines = {"From our chat: retries share a ten second deadline."}, origin = "clipboard"}}))
-        local location = assert(require("commentry.inbox.source").capture(buf, 3, 6))
-        local artifact, start, finish = require("commentry.inbox.v2_evidence").capture(location.source)
-        capture_call("threads.attach", {thread_id = question, anchor_id = anchor(artifact, start, finish)})
-        comparison(question, "Timeout result before -> after the local fix", 'request(url) -> nil\n', 'request(url) -> nil, "timeout"\n')
-        comparison(question, "Implementation before -> after the local fix", 'if clock() >= deadline then return nil end\n', 'if clock() >= deadline then return nil, "timeout" end\n')
-        comparison(question, "Regression test for the timeout error", 'assert.is_nil(request(url))\n', 'local result, err = request(url)\nassert.is_nil(result)\nassert.are.equal("timeout", err)\n')
-        post(question, "Will callers still receive partial results?")
-        vim.api.nvim_buf_set_lines(buf, 0, 0, false, {"-- Requests share one deadline across all attempts."})
-        _G.commentry_capture_claim = claim(question)
-        _G.commentry_capture_view = assert(require("commentry.inbox").open(nil, {thread = question}))
-        assert(vim.wait(3500, function() return commentry_capture_view.detail_thread == question end))
+        local question = create_thread({
+          project = capture.project,
+          body = "The timeout branch returns nil without explaining why. The parser wrapper and tests also need review.",
+          source = { kind = "text", lines = { "From our chat: retries share a ten second deadline." }, origin = "clipboard" },
+        })
+        local location = assert(Source.capture(buf, 3, 6))
+        local file_cap = assert(Evidence.capture(location.source))
+        local diff_cap = {
+          kind = "diff",
+          label = "Timeout result before -> after the local fix",
+          media_type = "text/x-diff",
+          encoding = "text",
+          data = table.concat({
+            "--- a/demo.lua",
+            "+++ b/demo.lua",
+            "@@ -1,2 +1,2 @@",
+            "-if clock() >= deadline then return nil end",
+            '+if clock() >= deadline then return nil, "timeout" end',
+          }, "\n") .. "\n",
+        }
+        capture_call("threads.reply", {
+          thread_id = question,
+          body = "Will callers still receive partial results?",
+          captures = { file_cap, diff_cap },
+        })
+        vim.api.nvim_buf_set_lines(buf, 0, 0, false, { "-- Requests share one deadline across all attempts." })
+        _G.commentry_capture_delivery = send_active(question)
+        _G.commentry_capture_view = assert(require("commentry.inbox").open(nil, { thread = question }))
+        assert(vim.wait(4000, function() return commentry_capture_view.detail_thread == question end))
         return true
       ]],
       {},
-    }, 5000)
+    }, 10000)
     bridge:wait_for_flush(5000)
     local snapshot = bridge.screen:snapshot("rpc-inbox")
     Bridge.write_snapshot_files(snapshot, bridge.screen, out_dir, "rpc-inbox")
     bridge:request("nvim_exec_lua", {
       [[
-      capture_call("requests.acknowledge", commentry_capture_claim)
+      capture_call("deliveries.ack", {
+        delivery_id = commentry_capture_delivery.delivery_id,
+        generation = commentry_capture_delivery.generation,
+      })
       local view = _G.commentry_capture_view
       for _, map in ipairs(vim.api.nvim_buf_get_keymap(view.list_buf, "n")) do
         if map.lhs == "R" then map.callback(); break end
       end
+      assert(vim.wait(4000, function()
+        local lines = vim.api.nvim_buf_get_lines(view.thread_buf, 0, -1, false)
+        return table.concat(lines, "\n"):find("Working", 1, true) ~= nil
+      end))
       return true
     ]],
       {},
@@ -237,7 +249,7 @@ local ok, err = xpcall(function()
     bridge:request("nvim_exec_lua", {
       [[
       local view = assert(require("commentry.inbox").open(nil, {thread = capture_general}))
-      assert(vim.wait(3500, function() return view.detail_thread == capture_general end))
+      assert(vim.wait(4000, function() return view.detail_thread == capture_general end))
       assert(not vim.api.nvim_win_is_valid(view.source_win))
       return true
     ]],
@@ -271,7 +283,7 @@ local ok, err = xpcall(function()
   bridge:wait_for_flush(5000)
 
   bridge:wait_until(5000, function()
-    local ok = bridge:request("nvim_exec_lua", {
+    local ok_ctx = bridge:request("nvim_exec_lua", {
       [[
         local diffview = require("commentry.diffview")
         local view = diffview.get_current_view()
@@ -292,7 +304,7 @@ local ok, err = xpcall(function()
       ]],
       {},
     }, 5000)
-    return ok == true
+    return ok_ctx == true
   end)
   bridge:wait_for_flush(5000)
 
@@ -326,24 +338,20 @@ local ok, err = xpcall(function()
       for _, map in ipairs(vim.api.nvim_buf_get_keymap(buf, "n")) do
         if map.lhs:lower() == "<c-s>" then map.callback(); break end
       end
+      assert(vim.wait(4000, function()
+        return vim.api.nvim_get_current_buf() == source_buf
+      end), "Composer did not close after async save")
       require("commentry.diffview").refresh()
       local context = assert(require("commentry.diffview").current_file_context())
-      local v2 = require("commentry.inbox.v2")
-      local scope = assert(v2.lookup(context.project))
-      local threads = assert(v2.call(scope, "threads.list", { project_id = scope.project_id, worktree_id = scope.worktree_id }))
-      assert(#threads.items == 1, "Expected one saved worktree thread")
       local ns = vim.api.nvim_create_namespace("commentry.inbox.locations")
-      assert(vim.wait(2000, function()
+      assert(vim.wait(4000, function()
         return #vim.api.nvim_buf_get_extmarks(context.bufnr, ns, 0, -1, {}) > 0
       end), "Missing inbox marker")
       vim.cmd.redraw()
       return true
-
     ]],
       {},
-    }, 5000)
-    -- Drain scheduled buffer-enter redraws after the composer closes before
-    -- recording the sign column. One earlier flush may still belong to it.
+    }, 10000)
     local flushes = bridge.screen.flushes
     bridge:request("nvim_command", { "redraw!" }, 5000)
     bridge:wait_until(5000, function()
@@ -355,6 +363,10 @@ local ok, err = xpcall(function()
       [[
       require("commentry.inbox.locations").open_at_cursor()
       assert(vim.api.nvim_buf_get_name(0) == "commentry://inbox", "Thread did not open")
+      local thread_buf = vim.fn.bufnr("commentry://thread")
+      assert(vim.wait(4000, function()
+        return thread_buf >= 0 and table.concat(vim.api.nvim_buf_get_lines(thread_buf, 0, -1, false), "\n"):find("Can this name explain", 1, true) ~= nil
+      end), "Thread did not hydrate")
       return true
     ]],
       {},
@@ -368,7 +380,7 @@ local ok, err = xpcall(function()
       for _, map in ipairs(vim.api.nvim_buf_get_keymap(buf, "n")) do
         if map.lhs == "ge" then map.callback(); break end
       end
-      assert(vim.api.nvim_get_current_buf() ~= buf, "Pending editor did not open")
+      assert(vim.api.nvim_get_current_buf() ~= buf, "Draft editor did not open")
       assert(vim.api.nvim_buf_get_lines(0, 0, 1, false)[1] == "Can this name explain the changed value?", "Missing saved body")
       return true
     ]],

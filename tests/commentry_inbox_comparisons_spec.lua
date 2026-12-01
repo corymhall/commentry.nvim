@@ -24,7 +24,7 @@ describe("file excerpts", function()
         lines = { lines[1000], lines[1001], lines[1002] },
         filetype = "lua",
       },
-      comparisons = {},
+      patches = {},
     }
     local ok, err = pcall(function()
       table.insert(lines, 1, "-- inserted above")
@@ -56,16 +56,19 @@ describe("file excerpts", function()
   end)
 end)
 
-describe("inbox comparison collection", function()
-  it("renders every attached diff with its label and independent line numbers", function()
-    local thread = { title = "Review these changes", source = { kind = "text", lines = {} }, comparisons = {} }
-    for index = 1, 10 do
-      thread.comparisons[index] = {
+describe("inbox diff captures", function()
+  it("renders attached diff captures with labels and independent line numbers", function()
+    local thread = { title = "Review these changes", source = { kind = "text", lines = {} }, patches = {} }
+    for index = 1, 5 do
+      thread.patches[index] = {
+        id = "patch-" .. index,
         label = "File " .. index,
-        author = "Agent",
-        at = "2026-10-19T12:00:00Z",
-        before = "old " .. index .. "\n",
-        after = "new " .. index .. "\n",
+        patch = ("--- a/file%d.lua\n+++ b/file%d.lua\n@@ -1 +1 @@\n-old %d\n+new %d\n"):format(
+          index,
+          index,
+          index,
+          index
+        ),
       }
     end
     local sections = Source.sections(thread)
@@ -75,13 +78,9 @@ describe("inbox comparison collection", function()
       Render.source({ source_buf = buf }, thread, sections)
       local contents = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
       local text = table.concat(contents, "\n")
-      assert.is_true(
-        text:find("Saved comparison / File 1\n", 1, true) < text:find("Supporting comparison / File 10", 1, true)
-      )
-      for index = 1, 10 do
-        assert.is_truthy(
-          text:find((index == 1 and "Saved comparison / File " or "Supporting comparison / File ") .. index, 1, true)
-        )
+      assert.is_true(text:find("File 1\n", 1, true) < text:find("File 5", 1, true))
+      for index = 1, 5 do
+        assert.is_truthy(text:find("File " .. index, 1, true))
         assert.is_truthy(text:find("-old " .. index .. "\n+new " .. index, 1, true))
       end
       local added = 0
@@ -93,52 +92,8 @@ describe("inbox comparison collection", function()
           assert.is_truthy(detail.virt_text[1][1]:find("1", 1, true))
         end
       end
-      assert.are.same(10, added)
+      assert.are.same(5, added)
     end)
-    vim.api.nvim_buf_delete(buf, { force = true })
-    assert.is_true(ok, tostring(err))
-  end)
-end)
-
-describe("review presentation", function()
-  local function comparison(id, label)
-    return { id = id, label = label, author = "Agent", at = "2026-10-20T10:00:00Z", before = "old\n", after = "new\n" }
-  end
-
-  it("keeps the chosen explanation visible while additional evidence starts folded", function()
-    local thread = {
-      id = "review-presentation",
-      source = { kind = "text", lines = { "Original context" } },
-      primary_comparison = "example",
-      comparisons = { comparison("implementation", "Parser implementation"), comparison("example", "Visible output") },
-    }
-    local buf = vim.api.nvim_create_buf(false, true)
-    local win = vim.api.nvim_get_current_win()
-    local previous = vim.api.nvim_win_get_buf(win)
-    vim.api.nvim_win_set_buf(win, buf)
-    local view = { source_buf = buf, source_win = win }
-    local ok, err = pcall(function()
-      Render.source(view, thread, Source.sections(thread))
-      assert.matches("Primary comparison / Visible output", vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1])
-      assert.are.same(-1, vim.fn.foldclosed(view.source_sections[1].first))
-      assert.are.same(view.source_sections[2].first, vim.fn.foldclosed(view.source_sections[2].first))
-      vim.api.nvim_win_set_cursor(win, { view.source_sections[2].first, 0 })
-      vim.cmd("normal! zo")
-      thread.comparisons[#thread.comparisons + 1] = comparison("tests", "Regression tests")
-      Render.source(view, thread, Source.sections(thread))
-      assert.are.same("comparison:example", view.source_sections[1].id)
-      assert.are.same(-1, vim.fn.foldclosed(view.source_sections[2].first))
-      assert.are.same(view.source_sections[3].first, vim.fn.foldclosed(view.source_sections[3].first))
-      thread.primary_comparison = "tests"
-      Render.source(view, thread, Source.sections(thread))
-      assert.are.same("comparison:tests", view.source_sections[1].id)
-      assert.are.same(-1, vim.fn.foldclosed(view.source_sections[1].first))
-      assert.are.same(view.source_sections[3].first, vim.fn.foldclosed(view.source_sections[3].first))
-    end)
-    vim.api.nvim_win_set_buf(
-      win,
-      vim.api.nvim_buf_is_valid(previous) and previous or vim.api.nvim_create_buf(false, true)
-    )
     vim.api.nvim_buf_delete(buf, { force = true })
     assert.is_true(ok, tostring(err))
   end)
@@ -170,7 +125,6 @@ describe("review presentation", function()
       assert.are.same(original.first, vim.fn.foldclosed(original.first))
       local reply = assert(contents:find("Does this affect Java?", 1, true))
       assert.is_true(reply < assert(contents:find("Reply /", 1, true)))
-      -- With no newer agent reply, the original finding is the latest agent message.
       table.remove(thread.messages)
       Render.conversation(view, thread)
       for row, line in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do
