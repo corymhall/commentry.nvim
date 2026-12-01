@@ -9,56 +9,70 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// NewRootCmd constructs a command tree for local capture and runtime actions.
+// NewRootCmd constructs the pure-local Commentry CLI command tree.
 func NewRootCmd() *cobra.Command {
 	var directory string
 	root := &cobra.Command{
-		Use: "commentry", Short: "Local capture and agent delivery for Commentry",
-		SilenceUsage: true, SilenceErrors: true,
-		RunE: func(command *cobra.Command, _ []string) error { return command.Help() },
+		Use:           "commentry",
+		Short:         "Pure-local checkout scope, agent delivery, and Executor bridge for Commentry",
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE:          func(command *cobra.Command, _ []string) error { return command.Help() },
 	}
-	root.PersistentFlags().StringVar(&directory, "directory", "", "Local Commentry data directory")
-	root.AddCommand(newContext(&directory), newScope(&directory), newCapture(&directory), newRex(&directory), newAgent(&directory), newExecutorClient())
+	root.PersistentFlags().StringVar(&directory, "directory", "", "Local Commentry state directory (defaults to $XDG_STATE_HOME/commentry)")
+	root.SetFlagErrorFunc(func(command *cobra.Command, err error) error {
+		if command.Name() == "executor-client" {
+			return err
+		}
+		return emit(command, nil, err)
+	})
+	root.AddCommand(newScope(&directory), newAgent(&directory), newExecutorClient())
 	return root
-}
-
-func newContext(directory *string) *cobra.Command {
-	var project string
-	command := &cobra.Command{Use: "context", Short: "Resolve the local project and data directory", Args: cobra.NoArgs}
-	command.Flags().StringVar(&project, "project", "", "Project directory, defaults to the current directory")
-	command.RunE = func(command *cobra.Command, _ []string) error {
-		canonical, err := inbox.Project(command.Context(), project)
-		if err != nil {
-			return emit(command, nil, err)
-		}
-		dir, err := resolveDirectory(*directory)
-		if err != nil {
-			return emit(command, nil, err)
-		}
-		return emit(command, map[string]string{"project": canonical, "directory": dir}, nil)
-	}
-	return command
 }
 
 func newScope(directory *string) *cobra.Command {
 	var project string
-	var provision bool
-	command := &cobra.Command{Use: "scope", Short: "Resolve the v2 destination of a local checkout", Args: cobra.NoArgs}
-	command.Flags().StringVar(&project, "project", "", "Checkout directory, defaults to the current directory")
-	command.Flags().BoolVar(&provision, "provision", false, "Create the default workspace if none exists")
-	command.RunE = func(command *cobra.Command, _ []string) error {
-		checkout, err := inbox.Project(command.Context(), project)
-		if err != nil {
-			return emit(command, nil, err)
-		}
-		dir, err := resolveDirectory(*directory)
-		if err != nil {
-			return emit(command, nil, err)
-		}
-		scope, err := inbox.ResolveWorkspace(command.Context(), checkout, dir, provision)
-		return emit(command, scope, err)
+	command := &cobra.Command{
+		Use:   "scope",
+		Short: "Resolve pure-local checkout keys, state directory, and overrides",
+		Args:  emitArgs(cobra.NoArgs),
+		RunE: func(command *cobra.Command, _ []string) error {
+			scope, err := inbox.ResolveScope(command.Context(), project, *directory)
+			return emit(command, scope, err)
+		},
 	}
+	command.PersistentFlags().StringVar(&project, "project", "", "Checkout directory, defaults to the current directory")
+	command.AddCommand(newScopeBind(directory, &project), newScopeUnbind(directory, &project))
 	return command
+}
+
+func newScopeBind(directory, project *string) *cobra.Command {
+	var override inbox.ProjectOverride
+	command := &cobra.Command{
+		Use:   "bind",
+		Short: "Persist an explicit project override for this checkout",
+		Args:  emitArgs(cobra.NoArgs),
+		RunE: func(command *cobra.Command, _ []string) error {
+			scope, err := inbox.BindScope(command.Context(), *project, *directory, override)
+			return emit(command, scope, err)
+		},
+	}
+	command.Flags().StringVar(&override.ProjectID, "project-id", "", "Explicit remote project ID to bind")
+	command.Flags().StringVar(&override.WorktreeID, "worktree-id", "", "Optional explicit remote worktree ID")
+	command.Flags().StringVar(&override.Name, "name", "", "Optional display label for the bound project")
+	return command
+}
+
+func newScopeUnbind(directory, project *string) *cobra.Command {
+	return &cobra.Command{
+		Use:   "unbind",
+		Short: "Remove any explicit project override for this checkout",
+		Args:  emitArgs(cobra.NoArgs),
+		RunE: func(command *cobra.Command, _ []string) error {
+			scope, err := inbox.UnbindScope(command.Context(), *project, *directory)
+			return emit(command, scope, err)
+		},
+	}
 }
 
 type response struct {
@@ -68,12 +82,23 @@ type response struct {
 }
 
 func emit(command *cobra.Command, result any, failure error) error {
-	output := response{OK: failure == nil, Result: result}
+	output := response{OK: failure == nil}
 	if failure != nil {
 		output.Error = failure.Error()
+	} else {
+		output.Result = result
 	}
 	if err := json.NewEncoder(command.OutOrStdout()).Encode(output); err != nil {
 		return errors.Join(failure, err)
 	}
 	return failure
+}
+
+func emitArgs(validate cobra.PositionalArgs) cobra.PositionalArgs {
+	return func(command *cobra.Command, args []string) error {
+		if err := validate(command, args); err != nil {
+			return emit(command, nil, err)
+		}
+		return nil
+	}
 }

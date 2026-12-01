@@ -1,3 +1,4 @@
+// Package executor serves the local stdio bridge to Executor MCP tools.
 package executor
 
 import (
@@ -12,6 +13,9 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+// App is the deployed app slug used in Executor tool paths.
+const App = "commentry"
 
 const maxFrame = 16 * 1024 * 1024
 
@@ -37,11 +41,10 @@ type frontendMessage struct {
 }
 
 type stdioClient struct {
-	ctx       context.Context
-	cancel    context.CancelFunc
-	stderr    io.Writer
-	directory string
-	work      sync.WaitGroup
+	ctx    context.Context
+	cancel context.CancelFunc
+	stderr io.Writer
+	work   sync.WaitGroup
 
 	output *json.Encoder
 	write  sync.Mutex
@@ -148,9 +151,18 @@ func (c *stdioClient) receive(req frontendRequest) error {
 	return nil
 }
 
+func validTool(name string) bool {
+	for _, prefix := range []string{"inbox.", "threads.", "deliveries."} {
+		if rest, ok := strings.CutPrefix(name, prefix); ok {
+			return rest != "" && !strings.ContainsAny(rest, " \t\r\n/")
+		}
+	}
+	return false
+}
+
 func (c *stdioClient) run(ctx context.Context, req frontendRequest) (json.RawMessage, error) {
-	if !strings.HasPrefix(req.Tool, "v2.") || req.Input == nil {
-		return nil, errors.New("expected a Commentry v2 tool and an input object")
+	if !validTool(req.Tool) || req.Input == nil {
+		return nil, errors.New("expected a Commentry tool in inbox.*, threads.*, or deliveries.* and an input object")
 	}
 	path := "tools." + App + "." + req.Tool
 	args := map[string]any{"calls": map[string]any{"path": path, "input": req.Input}}

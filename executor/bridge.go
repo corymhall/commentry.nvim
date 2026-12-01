@@ -72,9 +72,6 @@ func (c *stdioClient) connect(b *bridge) {
 	command := exec.CommandContext(ctx, "executor", "mcp")
 	command.Cancel = nil
 	command.Stderr = c.stderr
-	if c.directory != "" {
-		command.Env = append(command.Environ(), "COMMENTRY_INBOX_DIR="+c.directory)
-	}
 	transport := &mcp.CommandTransport{Command: command, TerminateDuration: 300 * time.Millisecond}
 	b.session, b.err = client.Connect(ctx, transport, &mcp.ClientSessionOptions{ProtocolVersion: "2025-06-18"})
 	cancel()
@@ -240,4 +237,18 @@ func (c *stdioClient) resumeArgs(ctx context.Context, b *bridge, r executorReply
 		return nil, fmt.Errorf("request %s is still pending in Executor; check it in the browser before retrying", r.RequestID)
 	}
 	return args, nil
+}
+
+func errorMessage(raw json.RawMessage) string {
+	var value struct {
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(raw, &value) == nil && value.Message != "" {
+		return value.Message
+	}
+	var message string
+	if json.Unmarshal(raw, &message) == nil {
+		return message
+	}
+	return string(raw)
 }

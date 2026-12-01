@@ -1,172 +1,169 @@
-// Package agent delivers inbox requests to existing agents through Rex.
 package agent
 
 import (
 	"context"
 	"fmt"
-	"os"
-	"os/exec"
-	"path/filepath"
-	"strings"
 
 	"github.com/corymhall/commentry.nvim/inbox"
-	"github.com/corymhall/commentry.nvim/rex"
 )
 
-// Discovery includes usable sessions and availability errors from each harness.
-type Discovery struct {
-	Sessions []inbox.Agent `json:"sessions"`
-	Errors   []string      `json:"errors"`
-}
-
-// Status reports the selected session without loading or starting it.
-type Status struct {
-	Agent inbox.Agent `json:"agent"`
-	State string      `json:"state"`
-	Error string      `json:"error,omitempty"`
-}
-
-type rexAgent struct {
-	ID      string `json:"id"`
-	Session string `json:"session"`
-	Block   string `json:"block"`
-	Harness string `json:"harness"`
-	Name    string `json:"name"`
-	CWD     string `json:"cwd"`
-	State   string `json:"state"`
-}
-
-// Discover finds existing agents through the configured Rex actions.
+// Discover lists live agent sessions for a checkout across harnesses.
 func Discover(ctx context.Context, project string) (Discovery, error) {
-	return discover(ctx, project, true)
+	return discoverWith(ctx, defaultHarnesses(), project, true)
 }
 
-func discover(ctx context.Context, project string, allowRelated bool) (Discovery, error) {
-	project, err := inbox.Project(ctx, project)
+func discoverWith(ctx context.Context, harnesses []Harness, project string, exactCheckout bool) (Discovery, error) {
+	canonical, err := inbox.Project(ctx, project)
 	if err != nil {
 		return Discovery{}, err
 	}
-	var found struct {
-		Agents []rexAgent `json:"agents"`
-		Errors []string   `json:"errors"`
-	}
-	if err = rex.Do(ctx, "agent_list", map[string]any{}, &found); err != nil {
-		return Discovery{}, err
-	}
-	result := Discovery{Sessions: []inbox.Agent{}, Errors: append([]string{}, found.Errors...)}
-	var fallback []inbox.Agent
-	for _, item := range found.Agents {
-		if item.CWD == "" {
+	combined := Discovery{Sessions: []Target{}, Errors: []string{}}
+	seen := map[string]struct{}{}
+	for _, h := range harnesses {
+		found, discoverErr := h.Discover(ctx, canonical, exactCheckout)
+		if discoverErr != nil {
+			combined.Errors = append(combined.Errors, discoverErr.Error())
 			continue
 		}
-		root, err := inbox.Project(ctx, item.CWD)
-		if err != nil {
+		for _, session := range found.Sessions {
+			if _, dup := seen[session.ID]; dup {
+				continue
+			}
+			seen[session.ID] = struct{}{}
+			combined.Sessions = append(combined.Sessions, session)
+		}
+		combined.Errors = append(combined.Errors, found.Errors...)
+	}
+	if len(combined.Sessions) == 0 && len(combined.Errors) > 0 && len(harnesses) == 1 {
+		return combined, fmt.Errorf("%s", combined.Errors[0])
+	}
+	return combined, nil
+}
+
+// StatusFor inspects the locally selected target for a checkout.
+func StatusFor(ctx context.Context, stateDir, project string) (Status, error) {
+	return statusWith(ctx, defaultHarnesses(), stateDir, project)
+}
+
+func statusWith(ctx context.Context, harnesses []Harness, stateDir, project string) (Status, error) {
+	canonical, dir, err := resolvePaths(ctx, stateDir, project)
+	if err != nil {
+		return Status{}, err
+	}
+	target, err := loadTarget(ctx, dir, canonical)
+	if err != nil {
+		return Status{}, err
+	}
+	if target == nil {
+		return Status{State: "detached"}, nil
+	}
+	h, err := selectHarness(harnesses, target.Harness)
+	if err != nil {
+		return Status{Agent: target, State: "offline", Error: err.Error()}, nil
+	}
+	return h.Inspect(ctx, *target, dir, true)
+}
+
+// Select verifies a live session in this checkout and saves it locally.
+func Select(ctx context.Context, stateDir, project, id string) (Target, error) {
+	return selectWith(ctx, defaultHarnesses(), stateDir, project, id)
+}
+
+func selectWith(ctx context.Context, harnesses []Harness, stateDir, project, id string) (Target, error) {
+	canonical, dir, err := resolvePaths(ctx, stateDir, project)
+	if err != nil {
+		return Target{}, err
+	}
+	found, err := discoverWith(ctx, harnesses, canonical, true)
+	if err != nil {
+		return Target{}, err
+	}
+	for _, choice := range found.Sessions {
+		if choice.ID != id {
 			continue
 		}
-		a := inbox.Agent{ID: item.ID, Project: project, Harness: item.Harness, Name: item.Name, RexSession: item.Session, RexBlock: item.Block}
-		if root == project {
-			result.Sessions = append(result.Sessions, a)
-		} else if allowRelated && sameRepository(ctx, root, project) {
-			fallback = append(fallback, a)
+		if err := saveTarget(ctx, dir, canonical, choice); err != nil {
+			return Target{}, err
 		}
+		return choice, nil
 	}
-	if len(result.Sessions) == 0 {
-		result.Sessions = append(result.Sessions, fallback...)
-	}
-	return result, nil
+	return Target{}, fmt.Errorf("session %q is not available in this checkout", id)
 }
 
-// commonGitDirectory identifies linked worktrees, excluding separate clones.
-func commonGitDirectory(ctx context.Context, directory string) string {
-	// #nosec G204 -- Git arguments are fixed; the directory is a separate argument.
-	output, err := exec.CommandContext(ctx, "git", "-C", directory, "rev-parse", "--path-format=absolute", "--git-common-dir").Output()
+// Detach removes the locally selected target for a checkout. If expectedID is
+// non-empty, detachment fails if another target is currently stored.
+func Detach(ctx context.Context, stateDir, project, expectedID string) error {
+	canonical, dir, err := resolvePaths(ctx, stateDir, project)
 	if err != nil {
-		return ""
-	}
-	path, err := filepath.EvalSymlinks(strings.TrimSpace(string(output)))
-	if err != nil {
-		return ""
-	}
-	return path
-}
-
-func sameRepository(ctx context.Context, first, second string) bool {
-	common := commonGitDirectory(ctx, first)
-	return common != "" && common == commonGitDirectory(ctx, second)
-}
-
-// Inspect checks the selected session without sending input.
-func Inspect(ctx context.Context, a inbox.Agent, exactCheckout bool) (Status, error) {
-	status := Status{Agent: a, State: "detached"}
-	if a.ID == "" {
-		return status, nil
-	}
-	state, err := sessionState(ctx, a, exactCheckout)
-	if err != nil {
-		status.State, status.Error = "offline", err.Error()
-		return status, nil
-	}
-	status.State = state
-	return status, nil
-}
-
-func sessionState(ctx context.Context, a inbox.Agent, exactCheckout bool) (string, error) {
-	var current rexAgent
-	if err := rex.Do(ctx, "agent_get", map[string]string{"target": a.ID}, &current); err != nil {
-		return "", err
-	}
-	project, err := inbox.Project(ctx, current.CWD)
-	if err != nil {
-		return "", err
-	}
-	if current.CWD == "" || current.ID != a.ID || current.Session != a.RexSession || current.Block != a.RexBlock || current.Harness != a.Harness {
-		return "", fmt.Errorf("selected Rex agent changed; select it again")
-	}
-	// Managed worktrees must not deliver to a sibling, even if the same
-	// process and pane are still running there.
-	if project != a.Project && (exactCheckout || !sameRepository(ctx, project, a.Project)) {
-		return "", fmt.Errorf("selected Rex agent changed; select it again")
-	}
-	return current.State, nil
-}
-
-func dataDirectory(directory string) (string, error) {
-	if directory == "" {
-		var err error
-		directory, err = inbox.DefaultDirectory()
-		if err != nil {
-			return "", err
-		}
-	}
-	return filepath.Abs(directory)
-}
-
-func nativePi(a inbox.Agent) bool {
-	return a.Harness == "pi" && os.Getenv("COMMENTRY_PI_TRANSPORT") != "rex"
-}
-
-func deliver(ctx context.Context, a inbox.Agent, prompt, mode string) error {
-	if mode != "queue" && mode != "steer" {
-		return fmt.Errorf("unknown delivery mode %q", mode)
-	}
-	var receipt struct {
-		Target    string `json:"target"`
-		Mode      string `json:"mode"`
-		Submitted bool   `json:"submitted"`
-	}
-	if err := rex.Do(ctx, "agent_"+mode, map[string]string{"target": a.ID, "text": prompt}, &receipt); err != nil {
 		return err
 	}
-	if !receipt.Submitted || receipt.Target != a.ID || receipt.Mode != mode {
-		return fmt.Errorf("submission receipt from Rex is missing or mismatched; inspect before retrying")
-	}
-	return nil
+	return clearTarget(ctx, dir, canonical, expectedID)
 }
 
-// Focus selects the existing agent's Rex pane through the shared action.
-func Focus(ctx context.Context, a inbox.Agent, exactCheckout bool) error {
-	if _, err := sessionState(ctx, a, exactCheckout); err != nil {
-		return err
+// Focus brings the locally selected target's UI or terminal pane to focus.
+func Focus(ctx context.Context, stateDir, project string) (Target, error) {
+	return focusWith(ctx, defaultHarnesses(), stateDir, project)
+}
+
+func focusWith(ctx context.Context, harnesses []Harness, stateDir, project string) (Target, error) {
+	canonical, dir, err := resolvePaths(ctx, stateDir, project)
+	if err != nil {
+		return Target{}, err
 	}
-	return rex.Do(ctx, "agent_focus", map[string]string{"target": a.ID}, nil)
+	target, err := loadTarget(ctx, dir, canonical)
+	if err != nil {
+		return Target{}, err
+	}
+	if target == nil {
+		return Target{}, fmt.Errorf("no agent selected for this checkout")
+	}
+	h, err := selectHarness(harnesses, target.Harness)
+	if err != nil {
+		return Target{}, err
+	}
+	if err := h.Focus(ctx, *target, true); err != nil {
+		return Target{}, err
+	}
+	return *target, nil
+}
+
+// Deliver submits a local notification payload to the checkout's selected
+// target through its harness adapter.
+func Deliver(ctx context.Context, stateDir, project string, req DeliveryRequest) (DeliveryResult, error) {
+	return deliverWith(ctx, defaultHarnesses(), stateDir, project, req)
+}
+
+func deliverWith(ctx context.Context, harnesses []Harness, stateDir, project string, req DeliveryRequest) (DeliveryResult, error) {
+	if err := validateDeliveryRequest(req); err != nil {
+		return DeliveryResult{}, err
+	}
+	canonical, dir, err := resolvePaths(ctx, stateDir, project)
+	if err != nil {
+		return DeliveryResult{}, err
+	}
+	target, err := loadTarget(ctx, dir, canonical)
+	if err != nil {
+		return DeliveryResult{}, err
+	}
+	if target == nil {
+		return DeliveryResult{}, fmt.Errorf("no agent selected for this checkout")
+	}
+	h, err := selectHarness(harnesses, target.Harness)
+	if err != nil {
+		return DeliveryResult{}, err
+	}
+	req.Directory = dir
+	return h.Deliver(ctx, *target, req)
+}
+
+func resolvePaths(ctx context.Context, stateDir, project string) (string, string, error) {
+	canonical, err := inbox.Project(ctx, project)
+	if err != nil {
+		return "", "", err
+	}
+	dir, err := inbox.StateDir(stateDir)
+	if err != nil {
+		return "", "", err
+	}
+	return canonical, dir, nil
 }

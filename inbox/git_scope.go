@@ -13,9 +13,9 @@ import (
 // GitScope identifies a repository and checkout without exposing local Git
 // paths or remote URLs.
 type GitScope struct {
-	RepositoryKey string `json:"repository_key"`
-	WorktreeKey   string `json:"worktree_key"`
-	Name          string `json:"name"`
+	RepoKey     string `json:"repo_key"`
+	WorktreeKey string `json:"worktree_key"`
+	Name        string `json:"name"`
 }
 
 // CheckoutGitScope reads local Git metadata without creating a project or
@@ -38,9 +38,9 @@ func CheckoutGitScope(ctx context.Context, checkout string) (*GitScope, error) {
 		repository, name = "remote:"+remote, path.Base(remote)
 	}
 	return &GitScope{
-		RepositoryKey: fmt.Sprintf("%x", sha256.Sum256([]byte(repository))),
-		WorktreeKey:   fmt.Sprintf("%x", sha256.Sum256([]byte(gitDir))),
-		Name:          name,
+		RepoKey:     fmt.Sprintf("%x", sha256.Sum256([]byte(repository))),
+		WorktreeKey: fmt.Sprintf("%x", sha256.Sum256([]byte(gitDir))),
+		Name:        name,
 	}, nil
 }
 

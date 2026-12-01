@@ -1,3 +1,4 @@
+// Package inbox resolves local checkout scopes and state paths.
 package inbox
 
 import (
@@ -8,24 +9,22 @@ import (
 	"strings"
 )
 
-// DefaultDirectory matches Neovim's default data directory on Unix systems.
-func DefaultDirectory() (string, error) {
-	if directory := os.Getenv("COMMENTRY_INBOX_DIR"); directory != "" {
-		return directory, nil
+// StateDir resolves the local Commentry state directory independent of
+// NVIM_APPNAME. An explicit override takes precedence; otherwise it uses
+// $XDG_STATE_HOME/commentry or ~/.local/state/commentry.
+func StateDir(override string) (string, error) {
+	if override != "" {
+		return filepath.Abs(override)
 	}
-	base := os.Getenv("XDG_DATA_HOME")
+	base := os.Getenv("XDG_STATE_HOME")
 	if base == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
 			return "", err
 		}
-		base = filepath.Join(home, ".local", "share")
+		base = filepath.Join(home, ".local", "state")
 	}
-	app := os.Getenv("NVIM_APPNAME")
-	if app == "" {
-		app = "nvim"
-	}
-	return filepath.Join(base, app, "commentry", "inbox"), nil
+	return filepath.Abs(filepath.Join(base, "commentry"))
 }
 
 // Project resolves a project directory to its Git root or canonical directory.

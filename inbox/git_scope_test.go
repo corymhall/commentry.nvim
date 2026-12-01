@@ -36,23 +36,23 @@ func TestCheckoutGitScope(t *testing.T) {
 	gitFixture(t, main, "worktree", "add", "--detach", worktree)
 	local := gitScope(t, main)
 	topic := gitScope(t, worktree)
-	if local.RepositoryKey != topic.RepositoryKey || local.WorktreeKey == topic.WorktreeKey {
+	if local.RepoKey != topic.RepoKey || local.WorktreeKey == topic.WorktreeKey {
 		t.Fatalf("linked worktrees must share a repo but have distinct scopes: main=%+v topic=%+v", local, topic)
 	}
 	gitFixture(t, main, "remote", "add", "origin", "git@EXAMPLE.invalid:team/repo.git")
 	remote := gitScope(t, main)
-	if remote.Name != "repo" || remote.WorktreeKey != local.WorktreeKey || remote.RepositoryKey == local.RepositoryKey {
+	if remote.Name != "repo" || remote.WorktreeKey != local.WorktreeKey || remote.RepoKey == local.RepoKey {
 		t.Fatalf("adding an origin should refine the repo identity only: local=%+v remote=%+v", local, remote)
 	}
 	clone := t.TempDir()
 	gitFixture(t, clone, "init")
 	gitFixture(t, clone, "remote", "add", "origin", "https://user:example@example.invalid/team/repo")
 	other := gitScope(t, clone)
-	if other.RepositoryKey != remote.RepositoryKey || other.WorktreeKey == remote.WorktreeKey {
+	if other.RepoKey != remote.RepoKey || other.WorktreeKey == remote.WorktreeKey {
 		t.Fatalf("clone spellings should match the same repo, not the same checkout: main=%+v other=%+v", remote, other)
 	}
 	gitFixture(t, clone, "remote", "set-url", "origin", "https://example.invalid/fork/repo")
-	if fork := gitScope(t, clone); fork.RepositoryKey == remote.RepositoryKey {
+	if fork := gitScope(t, clone); fork.RepoKey == remote.RepoKey {
 		t.Fatal("a fork with the same name must not inherit the upstream scope")
 	}
 }

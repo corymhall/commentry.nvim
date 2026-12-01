@@ -37,10 +37,11 @@ type receipt struct {
 	Error     string `json:"error"`
 }
 
-// Send probes session identity, then submits once through Pi's native API.
-// Errors must never cause an automatic terminal fallback: acceptance may be
-// uncertain even when the HTTP response was lost.
-func Send(ctx context.Context, target, project, directory, text, mode string) error {
+// Send probes session identity, then submits once through Pi's native API and
+// returns the confirmed Pi session ID. Errors must never cause an automatic
+// terminal fallback: acceptance may be uncertain even when the HTTP response
+// was lost.
+func Send(ctx context.Context, target, project, directory, text, mode string) (string, error) {
 	return send(ctx, target, project, directory, "", text, mode)
 }
 
@@ -53,10 +54,11 @@ func Session(ctx context.Context, target, project, directory string) (string, er
 	return session(ctx, client, target, project, directory)
 }
 
-// SendToSession requires the conversation selected before claiming.
-func SendToSession(ctx context.Context, target, project, directory, expected, text, mode string) error {
+// SendToSession requires the conversation selected before submitting and
+// returns the confirmed Pi session ID.
+func SendToSession(ctx context.Context, target, project, directory, expected, text, mode string) (string, error) {
 	if expected == "" {
-		return fmt.Errorf("no pinned Pi conversation; inspect delivery before recovering")
+		return "", fmt.Errorf("no pinned Pi conversation; inspect delivery before recovering")
 	}
 	return send(ctx, target, project, directory, expected, text, mode)
 }
@@ -84,28 +86,28 @@ func session(ctx context.Context, client *http.Client, target, project, director
 	return status.Session, nil
 }
 
-func send(ctx context.Context, target, project, directory, expected, text, mode string) error {
+func send(ctx context.Context, target, project, directory, expected, text, mode string) (string, error) {
 	client, err := receiver(target)
 	if err != nil {
-		return err
+		return "", err
 	}
 	active, err := session(ctx, client, target, project, directory)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if expected != "" && active != expected {
-		return fmt.Errorf("the Pi conversation changed; inspect delivery before recovering")
+		return "", fmt.Errorf("the Pi conversation changed; inspect delivery before recovering")
 	}
 	// The receiver checks this ID again when accepting the submission.
 	payload := map[string]string{"target": target, "session": active, "project": project, "directory": directory, "text": text, "mode": mode}
 	submitted, err := call(ctx, client, http.MethodPost, "/deliver", payload)
 	if err != nil {
-		return fmt.Errorf("pi submission failed or acceptance is unknown; inspect before notifying again: %w", err)
+		return "", fmt.Errorf("pi submission failed or acceptance is unknown; inspect before notifying again: %w", err)
 	}
 	if !submitted.Submitted || submitted.Target != target || submitted.Session != active || submitted.Mode != mode {
-		return fmt.Errorf("pi receipt missing or mismatched; inspect before notifying again")
+		return "", fmt.Errorf("pi receipt missing or mismatched; inspect before notifying again")
 	}
-	return nil
+	return active, nil
 }
 
 func call(ctx context.Context, client *http.Client, method, path string, input any) (receipt, error) {
