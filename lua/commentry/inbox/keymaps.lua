@@ -188,6 +188,9 @@ local function build_mappings(view, on_close)
     },
     s = {
       with_thread(function(thread)
+        if thread.foreign_worktree or not thread.project then
+          return Util.warn("Open the thread's worktree to deliver to its selected agent")
+        end
         if not Reply.unsaved(view, nil, thread.id) then
           Agent.send(thread.project, view.sync.scope, thread.id, view.delivery_mode, refresh_delivery)
         end
@@ -270,15 +273,14 @@ function M.attach(view, on_close)
               return
             end
             local thread = Layout.selected(view)
-            if
-              view.whole
-              and thread
-              and view.sync.worktree_id
-              and thread.worktree_id
-              and thread.worktree_id ~= view.sync.worktree_id
-              and key == "s"
-            then
-              return Util.warn("Open the thread's worktree to deliver to its selected agent")
+            local foreign = thread
+              and (
+                thread.foreign_worktree
+                or not thread.project
+                or (thread.worktree_id and thread.worktree_id ~= view.sync.worktree_id)
+              )
+            if view.whole and foreign and (key == "s" or key == "a") then
+              return Util.warn("Open the thread's worktree to deliver to or inspect its selected agent")
             end
             mapping[1]()
           end

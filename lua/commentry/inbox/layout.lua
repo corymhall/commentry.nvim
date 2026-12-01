@@ -165,9 +165,16 @@ function M.compose(title, initial, save, dispatch)
       return
     end
     submitting = true
+    vim.cmd.stopinsert()
+    if vim.api.nvim_buf_is_valid(buf) then
+      vim.bo[buf].modifiable = false
+    end
     save(body, function(result)
       submitting = false
       if not result then
+        if vim.api.nvim_buf_is_valid(buf) then
+          vim.bo[buf].modifiable = true
+        end
         return
       end
       vim.cmd.stopinsert()

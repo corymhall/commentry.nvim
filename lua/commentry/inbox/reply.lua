@@ -107,7 +107,10 @@ function M.save(view, done)
   if reply.saving then
     return
   end
-  local lines = vim.api.nvim_buf_get_lines(view.thread_buf, #reply.prefix, -1, false)
+  local buf = view.thread_buf
+  local buf_tick = vim.api.nvim_buf_get_changedtick(buf)
+  local submitted_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  local lines = vim.api.nvim_buf_get_lines(buf, #reply.prefix, -1, false)
   while #lines > 0 and not lines[#lines]:find("%S") do
     table.remove(lines)
   end
@@ -129,6 +132,25 @@ function M.save(view, done)
       Util.error(err or "Reply could not be saved")
       if done then
         done(false)
+      end
+      return
+    end
+    reply.body, reply.key = nil, nil
+    if view.reply == reply and vim.api.nvim_buf_is_valid(buf) then
+      if vim.api.nvim_buf_get_changedtick(buf) ~= buf_tick then
+        reply.lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+        drafts[reply.id] = reply
+        vim.bo[buf].modified = true
+        Util.info("Reply saved. Newer edits remain unsaved; press :write to save them.")
+        if done then
+          done(true, reply.id)
+        end
+        return
+      end
+    elseif drafts[reply.id] == reply and not vim.deep_equal(reply.lines, submitted_lines) then
+      Util.info("Reply saved. Newer edits remain unsaved; press :write to save them.")
+      if done then
+        done(true, reply.id)
       end
       return
     end

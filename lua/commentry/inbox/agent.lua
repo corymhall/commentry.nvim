@@ -4,14 +4,35 @@ local CLI = require("commentry.inbox.cli")
 local Util = require("commentry.util")
 local M = {}
 
-local function active_target(status)
+local function non_empty(value)
+  return type(value) == "string" and value ~= "" and value or nil
+end
+
+local function confirmed_recipient(status)
   if type(status) ~= "table" or type(status.agent) ~= "table" then
     return nil
   end
   if status.state == "detached" or status.state == "offline" then
     return nil
   end
-  return status.session or status.agent.id
+  local target_id = non_empty(status.agent.id)
+  if not target_id then
+    return nil
+  end
+  local session = non_empty(status.session)
+  if status.transport == "pi-native" then
+    if not session then
+      return nil
+    end
+    return { target = target_id, session = session }
+  end
+  if status.transport == "rex" then
+    return { target = target_id, session = session or target_id }
+  end
+  if not session then
+    return nil
+  end
+  return { target = target_id, session = session }
 end
 
 function M.format_batch(items)
@@ -32,11 +53,14 @@ function M.format_batch(items)
   }, "\n")
 end
 
-local function submit_notice(project, status, items, mode, done)
+local function submit_notice(project, recipient, items, mode, done)
   local notice = M.format_batch(items)
   local args = { "--mode", mode or "queue" }
-  if type(status.session) == "string" and status.session ~= "" then
-    vim.list_extend(args, { "--session", status.session })
+  if recipient.target then
+    vim.list_extend(args, { "--target", recipient.target })
+  end
+  if recipient.session then
+    vim.list_extend(args, { "--session", recipient.session })
   end
   CLI.agent("deliver", project, args, { stdin = notice, timeout = 120000 }, function(result, err)
     if result then
@@ -60,8 +84,8 @@ function M.send(project, scope, thread_id, mode, done)
       end
       return
     end
-    local target = active_target(status)
-    if mode == "steer" and not target then
+    local recipient = confirmed_recipient(status)
+    if mode == "steer" and not recipient then
       Util.warn("Attach an active agent before using steer mode.")
       if done then
         done()
@@ -71,7 +95,7 @@ function M.send(project, scope, thread_id, mode, done)
     local input = thread_id and { thread_id = thread_id } or Api.scope_filter(scope, false)
     input.key = Api.key()
     input.mode = mode
-    input.target_session = target
+    input.target_session = recipient and recipient.session or nil
     Api.call("deliveries.send", input, function(result, err)
       if not result then
         Util.warn((err or "Delivery not confirmed") .. ". Inspect the inbox before retrying.")
@@ -88,14 +112,14 @@ function M.send(project, scope, thread_id, mode, done)
         end
         return
       end
-      if not target then
+      if not recipient then
         Util.info(("%d saved for delivery. Press S to attach an agent."):format(#items))
         if done then
           done()
         end
         return
       end
-      submit_notice(project, status, items, mode, done)
+      submit_notice(project, recipient, items, mode, done)
     end)
   end)
 end
@@ -109,8 +133,8 @@ function M.deliver_queued(project, scope, done)
       end
       return
     end
-    local target = active_target(status)
-    if not target then
+    local recipient = confirmed_recipient(status)
+    if not recipient then
       Util.warn("No active agent attached. Press S to attach a running agent.")
       if done then
         done()
@@ -119,7 +143,7 @@ function M.deliver_queued(project, scope, done)
     end
     local input = Api.scope_filter(scope, false)
     input.key = Api.key()
-    input.target_session = target
+    input.target_session = recipient.session
     Api.call("deliveries.deliver_queued", input, function(result, err)
       if not result then
         Util.warn(err or "Unable to dispatch queued deliveries")
@@ -136,7 +160,7 @@ function M.deliver_queued(project, scope, done)
         end
         return
       end
-      submit_notice(project, status, items, items[1].mode or "queue", done)
+      submit_notice(project, recipient, items, items[1].mode or "queue", done)
     end)
   end)
 end
@@ -147,11 +171,19 @@ function M.cancel(thread, done)
     Util.info("Delivery is already " .. delivery.state .. ". Use s to resend or overwrite.")
     return
   end
-  Api.call("deliveries.cancel", {
+  local input = {
     key = Api.key(),
-    thread_id = thread.id,
     queued_only = true,
-  }, function(result, err)
+  }
+  if type(delivery) == "table" and type(delivery.id) == "string" and delivery.id ~= "" then
+    input.delivery_id = delivery.id
+    if type(delivery.generation) == "number" then
+      input.generation = delivery.generation
+    end
+  else
+    input.thread_id = thread.id
+  end
+  Api.call("deliveries.cancel", input, function(result, err)
     if result then
       Util.info("Queued delivery canceled.")
       if done then

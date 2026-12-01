@@ -42,13 +42,17 @@ local function ack_read(view, thread)
   if seen <= (sync.seen[thread.id] or 0) then
     return
   end
+  local previous_seen = sync.seen[thread.id]
   sync.seen[thread.id] = seen
-  Api.read_state(thread.id, { seen_seq = seen, key = ("seen-%s-%d"):format(thread.id, seen) }, function(result, err)
+  local key = ("seen-%s-%d"):format(thread.id, seen)
+  Api.read_state(thread.id, { seen_seq = seen, key = key }, function(result, err)
     if view.closed then
       return
     end
     if not report(result, err) then
-      sync.seen[thread.id] = sync.seen[thread.id] == seen and nil or sync.seen[thread.id]
+      if sync.seen[thread.id] == seen then
+        sync.seen[thread.id] = previous_seen
+      end
       return
     end
     for _, row in ipairs(view.location_threads or {}) do
@@ -264,14 +268,29 @@ local function handle_sync(view, select_id, opts, paths_after, result, err)
   elseif not editing and not result.unchanged then
     sync.error = nil
     sync.project_id = type(result.project) == "table" and result.project.id or sync.project_id
-    sync.worktree_id = type(result.worktree) == "table" and result.worktree.id or sync.worktree_id
+    local override = sync.scope and sync.scope.override
+    local override_wt = override
+        and type(override.worktree_id) == "string"
+        and override.worktree_id ~= ""
+        and override.worktree_id
+      or nil
+    local result_wt = type(result.worktree) == "table"
+        and type(result.worktree.id) == "string"
+        and result.worktree.id ~= ""
+        and result.worktree.id
+      or nil
+    sync.worktree_id = override_wt or result_wt
     sync.prefetched = type(result.thread) == "table" and result.thread or nil
     local saved = sync.cursor == nil and sync.saved.cursor
     sync.cursor = type(saved) == "number" and math.max(0, math.min(math.floor(saved), result.cursor)) or result.cursor
     local found = false
     local threads = vim.tbl_map(function(row)
       found = found or row.id == select_id
-      local summary = Api.summary(row, view.project, sync.scope)
+      local foreign = view.whole
+        and type(row.worktree_id) == "string"
+        and row.worktree_id ~= ""
+        and row.worktree_id ~= sync.worktree_id
+      local summary = Api.summary(row, view.project, sync.scope, { foreign_worktree = foreign })
       local history = sync.history[row.id]
       if history and history.version == summary.content_seq then
         apply_cached(summary, history)

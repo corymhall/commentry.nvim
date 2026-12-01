@@ -65,7 +65,14 @@ local function text(contents)
   return table.concat(contents, "\n") .. "\n"
 end
 
+local function is_foreign_worktree(thread)
+  return thread.foreign_worktree == true or type(thread.project) ~= "string" or thread.project == ""
+end
+
 local function current_lines(thread)
+  if is_foreign_worktree(thread) then
+    return nil
+  end
   local path = vim.fs.joinpath(thread.project, thread.source.path)
   local real = (vim.uv or vim.loop).fs_realpath(path)
   if real and not relative(thread.project, real) then
@@ -100,6 +107,9 @@ local function map_line(line, hunks, ending)
 end
 
 local function expand_excerpt(thread, source)
+  if is_foreign_worktree(thread) then
+    return source
+  end
   local original = Git.lines(thread.project, source.git and source.git.exact_blob)
   if not original then
     return source
@@ -119,6 +129,17 @@ local function compare_excerpt(thread, source, mode, context)
   local first = math.max(origin, source.first - context)
   local last = math.min(origin + #source.lines - 1, source.last + context)
   local before = slice(source.lines, first - origin + 1, last - origin + 1)
+  if is_foreign_worktree(thread) then
+    return {
+      lines = before,
+      first = first,
+      filetype = source.filetype or "text",
+      label = "Saved excerpt / " .. source.path .. ":" .. first .. "-" .. last,
+      outdated = false,
+      unavailable = false,
+      foreign = true,
+    }
+  end
   local current = current_lines(thread)
   local target = current and M.locate(thread)
   if mode == "original" or not target then
@@ -162,7 +183,19 @@ function M.compare(thread, mode, context)
     return compare_excerpt(thread, source, mode, context)
   end
   local first, last = math.max(1, source.first - context), math.min(#source.lines, source.last + context)
-  local before, current = slice(source.lines, first, last), current_lines(thread)
+  local before = slice(source.lines, first, last)
+  if is_foreign_worktree(thread) then
+    return {
+      lines = before,
+      label = "Original capture / " .. source.path .. ":" .. first .. "-" .. last,
+      filetype = source.filetype or "text",
+      outdated = false,
+      unavailable = false,
+      foreign = true,
+      first = first,
+    }
+  end
+  local current = current_lines(thread)
   if mode == "original" or not current then
     return {
       lines = before,
@@ -214,20 +247,28 @@ function M.sections(thread, context)
       collapsed = collapsed or false,
     }
   end
-  local locations = {}
+  local locations, excerpts = {}, {}
   if thread.source and thread.source.kind == "file" then
     locations[1] = { id = "original", label = "Original capture", source = thread.source }
   end
-  vim.list_extend(locations, thread.attachments or {})
+  for _, attachment in ipairs(thread.attachments or {}) do
+    if attachment.source and attachment.source.kind == "file" then
+      locations[#locations + 1] = attachment
+    elseif attachment.source and #(attachment.source.lines or {}) > 0 then
+      excerpts[#excerpts + 1] = attachment
+    end
+  end
   local original_shown = false
   for _, location in ipairs(locations) do
     local comparison = M.compare(vim.tbl_extend("force", thread, { source = location.source }), "since", context)
     local source, target = location.source, comparison.current_source
-    local title = comparison.unlocated and "Saved excerpt / "
+    local title = comparison.foreign and "Saved snapshot / "
+      or comparison.unlocated and "Saved excerpt / "
       or comparison.unavailable and "Saved snapshot / "
       or comparison.changed and "Changed locally since attached / "
       or "Current code / "
-    local detail = comparison.unlocated and "Location changed or ambiguous / "
+    local detail = comparison.foreign and "Captured in another worktree / "
+      or comparison.unlocated and "Location changed or ambiguous / "
       or comparison.unavailable and "File unavailable / "
       or comparison.changed and "Saved snapshot -> working tree / "
       or "Matches saved snapshot / "
@@ -250,6 +291,18 @@ function M.sections(thread, context)
       src.kind == "file" or #src.lines > 6
     )
   end
+  for index, attachment in ipairs(excerpts) do
+    local src = attachment.source
+    local detail = attachment.kind == "quote" and "Quoted excerpt" or "Captured text"
+    add(
+      "attachment:" .. (attachment.id or index),
+      attachment.label or detail,
+      detail,
+      { lines = src.lines, label = attachment.label or detail, filetype = "text", outdated = false },
+      src,
+      #sections > 0 and #src.lines > 6
+    )
+  end
   local had_sections = #sections > 0
   for index, event in ipairs(thread.patches or {}) do
     add(
@@ -270,7 +323,9 @@ end
 function M.locations(thread)
   local locations = {}
   for _, attachment in ipairs(thread.attachments or {}) do
-    locations[#locations + 1] = attachment
+    if attachment.source and attachment.source.kind == "file" then
+      locations[#locations + 1] = attachment
+    end
   end
   if thread.source and (thread.source.kind == "file" or #thread.source.lines > 0 or #locations == 0) then
     locations[#locations + 1] = { id = "original", label = "Original capture", source = thread.source }
@@ -304,6 +359,9 @@ end
 function M.locate(thread, contents)
   if thread.source.kind ~= "file" then
     return nil, "This item has no code location"
+  end
+  if not contents and is_foreign_worktree(thread) then
+    return nil, "Open the thread's worktree to jump to its code"
   end
   local current = contents or current_lines(thread)
   if not current then

@@ -208,6 +208,13 @@ function M.detail(captures)
           source = snapshot
         elseif snapshot.kind == "file" then
           attachments[#attachments + 1] = { id = capture.id, label = capture.label or snapshot.path, source = snapshot }
+        elseif #snapshot.lines > 0 then
+          attachments[#attachments + 1] = {
+            id = capture.id,
+            kind = capture.kind,
+            label = capture.label or (capture.kind == "quote" and "Quoted text" or "Captured text"),
+            source = snapshot,
+          }
         end
       end
     end
