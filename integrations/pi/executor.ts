@@ -33,6 +33,8 @@ export type CheckoutScope = {
   directory: string;
   checkout: Checkout;
   override?: ScopeOverride;
+  project_id?: string;
+  worktree_id?: string;
 };
 
 export function executable() {
@@ -118,6 +120,58 @@ export function isWorktreeScoped(scope: CheckoutScope) {
   return !scope.override?.project_id || Boolean(scope.override.worktree_id);
 }
 
+type ResolvedScopeIds = {
+  project_id: string | null;
+  worktree_id: string | null;
+  worktreeScoped: boolean;
+};
+
+async function resolveScopeIds(
+  call: ExecutorCall,
+  scope: CheckoutScope,
+  signal?: AbortSignal,
+): Promise<ResolvedScopeIds> {
+  if (scope.override?.project_id) {
+    return {
+      project_id: scope.override.project_id,
+      worktree_id: scope.override.worktree_id ?? null,
+      worktreeScoped: Boolean(scope.override.worktree_id),
+    };
+  }
+  if (scope.project_id && scope.worktree_id) {
+    return {
+      project_id: scope.project_id,
+      worktree_id: scope.worktree_id,
+      worktreeScoped: true,
+    };
+  }
+  const synced = await call<{
+    project?: { id: string } | null;
+    worktree?: { id: string } | null;
+  }>("inbox.sync", { ...scopeFilter(scope), limit: 1 }, signal);
+  return {
+    project_id: synced.project?.id ?? null,
+    worktree_id: synced.worktree?.id ?? null,
+    worktreeScoped: true,
+  };
+}
+
+function threadInScope(
+  thread: { project_id: string; worktree_id: string | null },
+  expected: ResolvedScopeIds,
+) {
+  if (!expected.project_id || thread.project_id !== expected.project_id) {
+    return false;
+  }
+  if (expected.worktreeScoped) {
+    return (
+      Boolean(expected.worktree_id) &&
+      thread.worktree_id === expected.worktree_id
+    );
+  }
+  return true;
+}
+
 // Checkout-scoped convenience adapter over the shared warm ExecutorClient.
 // Delivered work (COMMENTRY_BATCH) still uses deliveries.* directly through Executor.
 export async function callCommentry(
@@ -184,22 +238,31 @@ export async function callCommentry(
   if (typeof args.thread_id !== "string" || !args.thread_id) {
     throw new Error("A thread ID in the current checkout is required");
   }
-  const scoped = await call<{ thread?: { summary: { id: string } } }>(
-    "inbox.sync",
-    { ...scopeFilter(scope), thread_id: args.thread_id, limit: 1 },
-    signal,
-  );
-  if (!scoped.thread) {
+  if (action === "resolve" && typeof args.resolved !== "boolean") {
+    throw new Error("Specify resolved as a boolean");
+  }
+  const scopeIds = await resolveScopeIds(call, scope, signal);
+  if (
+    !scopeIds.project_id ||
+    (scopeIds.worktreeScoped && !scopeIds.worktree_id)
+  ) {
     throw new Error("Thread belongs to another project or worktree");
   }
-  const thread_id = scoped.thread.summary.id;
+  const threadInput: Input =
+    action === "read" && args.snapshot !== undefined
+      ? { thread_id: args.thread_id, snapshot: args.snapshot }
+      : { thread_id: args.thread_id };
+  const loaded = await call<{
+    thread: { id: string; project_id: string; worktree_id: string | null };
+  }>("inbox.thread", threadInput, signal);
+  if (!threadInScope(loaded.thread, scopeIds)) {
+    throw new Error("Thread belongs to another project or worktree");
+  }
+  if (action === "read") {
+    return loaded;
+  }
+  const thread_id = loaded.thread.id;
   switch (action) {
-    case "read":
-      return call(
-        "inbox.thread",
-        { thread_id, snapshot: args.snapshot },
-        signal,
-      );
     case "reply":
       return call(
         "threads.reply",
@@ -214,9 +277,6 @@ export async function callCommentry(
         signal,
       );
     case "resolve":
-      if (typeof args.resolved !== "boolean") {
-        throw new Error("Specify resolved as a boolean");
-      }
       return call(
         "threads.resolve",
         { thread_id, key: args.key, resolved: args.resolved },

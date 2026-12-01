@@ -205,6 +205,8 @@ export class ChatRenderer {
     actions.push(["n", "New"]);
     if (selectedThread && controller.eligible.includes(selectedThread)) {
       actions.push(["s", "Send"]);
+    } else if (selectedThread && controller.canResendSelected) {
+      actions.push(["s", "Resend"]);
     }
     if (selectedThread?.delivery?.state === "queued") {
       actions.push(["d", "Deliver queued"]);
