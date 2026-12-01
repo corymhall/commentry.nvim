@@ -35,6 +35,10 @@ sign in to the app's host:
 executor login --host https://YOUR_EXECUTOR
 ```
 
+Use the same hostname for tool and app-management commands. `executor apps
+login` authorizes app management only; Pi and Neovim still need the tool login
+above.
+
 In your checkout, open the worktree inbox with `:Commentry inbox`. The first
 save creates the project and registers the checkout if needed. Use
 `:Commentry inbox project` to see all worktrees in the repository, or

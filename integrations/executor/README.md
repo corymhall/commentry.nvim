@@ -20,6 +20,11 @@ Do not upload `node_modules`, credentials, test fixtures, or lockfiles. Do not
 edit applied migrations. Keep applied migrations in the deployment bundle when
 rolling back app code.
 
+When upgrading an existing v1 deployment, migration `0009` drops the original
+inbox tables. It does not migrate their history to v2. Back up or export any
+original inbox data you need before deploying the cutover. Rolling back app
+code does not restore dropped data.
+
 Use `executor search --namespace commentry.v2` to discover operations and their
 schemas. See the [Commentry skill](skills/commentry/SKILL.md) for request,
 evidence, and review workflows.

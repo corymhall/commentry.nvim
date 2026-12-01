@@ -138,6 +138,7 @@ const thread = object({
   project_id: nullableText,
   worktree_id: nullableText,
   actor_id: text,
+  agent: nullableText,
   resolved: boolean(),
   last_change: number(),
   content_change: optionalNumber,
@@ -337,6 +338,7 @@ const runtimeTarget = object({
   rex_session: text,
   rex_block: text,
 });
+const agentFields = { agent_runtime: optionalText };
 const threadFields = {
   title: text,
   project_id: optionalText,
@@ -605,6 +607,7 @@ export const v2 = router<Query, Mutation>({
           "Atomically save a conversation, its captured artifacts and immutable anchors; pass artifact bytes as input data.",
         input: writeInput({
           ...threadFields,
+          ...agentFields,
           pending: boolean().optional(),
           evidence: array(
             object({
@@ -662,8 +665,12 @@ export const v2 = router<Query, Mutation>({
     ),
     create: writeTool(
       "threads.create",
-      "Create a standalone or extracted thread with optional first message and evidence. Pending saves an editable draft until its first agent request.",
-      writeInput({ ...threadFields, pending: boolean().optional() }),
+      "Create a standalone or extracted thread with optional first message and evidence. Agent callers supply agent_runtime. Pending saves an editable draft until its first agent request.",
+      writeInput({
+        ...threadFields,
+        ...agentFields,
+        pending: boolean().optional(),
+      }),
       savedThread,
       store.threadCreate,
     ),
@@ -683,8 +690,11 @@ export const v2 = router<Query, Mutation>({
     ),
     publish: writeTool(
       "threads.publish",
-      "Publish 1 to 25 independently reviewable discussions in one transaction.",
-      writeInput({ items: array(object({ item_key: text, ...threadFields })) }),
+      "Create 1 to 25 threads in one transaction. Agent callers supply agent_runtime for the batch.",
+      writeInput({
+        ...agentFields,
+        items: array(object({ item_key: text, ...threadFields })),
+      }),
       object({
         items: array(object({ item_key: text, id: text, cursor: number() })),
         cursor: number(),
@@ -807,10 +817,11 @@ export const v2 = router<Query, Mutation>({
   messages: router({
     post: writeTool(
       "messages.post",
-      "Append a message with optional exact reply target and immutable anchors.",
-      writeInput({ thread_id: text, ...messageFields }),
+      "Append a message with optional exact reply target and immutable anchors. Agent callers supply agent_runtime.",
+      writeInput({ thread_id: text, ...messageFields, ...agentFields }),
       messageRef,
-      (ctx, input) => store.post(ctx, input.thread_id, input),
+      (ctx, input) =>
+        store.post(ctx, input.thread_id, input, input.agent_runtime),
     ),
     revise: writeTool(
       "messages.revise",

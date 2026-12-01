@@ -152,9 +152,11 @@ export async function callCommentry(
   }
   if (action !== "read" && (typeof args.key !== "string" || !args.key))
     throw new Error("Supply a durable v2 key for this write");
+  const agent_runtime = "pi";
   if (action === "create")
     return call("v2.threads.create", {
       ...destination,
+      agent_runtime,
       key: args.key,
       title: args.title,
       message: { body: args.body },
@@ -168,7 +170,7 @@ export async function callCommentry(
       anchors,
       ...destination,
     }));
-    return call("v2.threads.publish", { key: args.key, items });
+    return call("v2.threads.publish", { key: args.key, agent_runtime, items });
   }
   if (typeof args.thread_id !== "string" || !scope.project_id)
     throw new Error("A thread ID in the current checkout is required");
@@ -194,6 +196,7 @@ export async function callCommentry(
     case "reply":
       return call("v2.messages.post", {
         thread_id,
+        agent_runtime,
         key: args.key,
         body: args.body,
         reply_to: args.reply_to,

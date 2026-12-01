@@ -15,8 +15,9 @@ from the repository root. Use `mise run ci` for the full local gate and
 - Follow [Executor and client ownership](docs/backend-architecture.md).
 - Keep tests deterministic and offline-safe. Do not add network-dependent tests.
 - Never fall back to terminal paste after a native Pi submission error.
-- Use Commentry by default in skills and startup guidance. Plannotator is opt-in.
-- Keep agent inbox instructions in the Executor app skill. The local skill loads it.
+- Keep Commentry's bundled skills and startup guidance procedural. Users choose
+  when to use an inbox and what to publish. The local skill loads the Executor
+  API reference.
 - Keep documentation aligned with behavior. `mise run docs` validates manually
   maintained docs; it does not generate them.
 - Do not change public API or configuration compatibility without updating tests

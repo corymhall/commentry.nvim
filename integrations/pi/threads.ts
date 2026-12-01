@@ -1,11 +1,16 @@
 import { randomUUID } from "node:crypto";
-import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import {
+  type ExtensionContext,
+  getMarkdownTheme,
+  type Theme,
+} from "@earendil-works/pi-coding-agent";
 import {
   type Component,
   Editor,
   type EditorTheme,
   isKeyRelease,
   isKeyRepeat,
+  Markdown,
   matchesKey,
   type OverlayHandle,
   type OverlayOptions,
@@ -14,11 +19,11 @@ import {
   type TuiMouseEvent,
   truncateToWidth,
   visibleWidth,
-  wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import type { ThreadCache } from "./thread-cache.ts";
 import {
   type LocalThreads,
+  type Message,
   ready,
   type Thread,
   type ThreadHistory,
@@ -86,6 +91,8 @@ class ThreadsView {
     returnFocus?: Component;
   };
   private expanded = false;
+  private compactDetail = false;
+  private help = false;
   private animation?: ReturnType<typeof setInterval>;
   private dimensions = "";
 
@@ -366,6 +373,7 @@ class ThreadsView {
 
   private edit(id: string) {
     this.remember();
+    if (this.layout === "inbox") this.compactDetail = true;
     if (this.layout === "cards" && !this.detail) this.openDetail();
     this.editID = id;
     this.editor.setText(this.local.drafts.get(id)?.text ?? "");
@@ -446,21 +454,36 @@ class ThreadsView {
 
   handleInput(data: string) {
     if (this.editID) {
-      if (matchesKey(data, "escape") || matchesKey(data, "tab"))
+      if (matchesKey(data, "escape") || matchesKey(data, "tab")) {
+        const id = this.editID;
         this.remember();
-      else if (!this.saving) this.editor.handleInput(data);
+        if (this.local.drafts.has(id))
+          this.report("Draft kept in this session");
+      } else if (!this.saving) this.editor.handleInput(data);
       this.draw();
       return;
     }
     if (matchesKey(data, "escape")) {
-      if (this.detail && this.expanded && this.canDock()) this.zoom(false);
+      if (this.help) this.help = false;
+      else if (this.detail && this.expanded && this.canDock()) this.zoom(false);
       else if (this.detail) this.closeDetail();
+      else if (this.compact && this.compactDetail) this.compactDetail = false;
       else this.dispose();
+      this.draw();
       return;
     }
     if (this.saving) return;
     const selected = this.selected;
-    if (matchesKey(data, "up") || matchesKey(data, "down")) {
+    if (data === "?") this.help = !this.help;
+    else if (this.compact && matchesKey(data, "left"))
+      this.compactDetail = false;
+    else if (
+      this.compact &&
+      selected &&
+      (matchesKey(data, "return") || matchesKey(data, "right"))
+    )
+      this.compactDetail = true;
+    else if (matchesKey(data, "up") || matchesKey(data, "down")) {
       const rows = this.visible;
       const at = rows.indexOf(selected!);
       const next =
@@ -534,24 +557,83 @@ class ThreadsView {
     }
   }
 
-  private status(thread: Thread) {
-    if (this.local.drafts.has(thread.id)) return "Draft";
-    if (thread.resolved) return "Resolved";
-    if (thread.pending) return "Saved draft";
-    if (thread.unsent) return thread.unread ? "Ready · unread" : "Ready";
-    if (thread.unread) return "New reply";
+  private get compact() {
+    return this.layout === "inbox" && this.tui.terminal.columns < 76;
+  }
+
+  private state(
+    thread: Thread,
+  ): [string, "muted" | "accent" | "warning" | "success"] {
     switch (thread.delivery) {
-      case "awaiting_answer":
-        return "Acknowledged";
-      case "not_fetched":
-        return "Claimed · not acknowledged";
       case "needs_attention":
-        return "Needs attention";
+        return ["Needs attention", "warning"];
+      case "awaiting_answer":
+        return ["Picked up", "accent"];
+      case "not_fetched":
+        return ["Claimed · not picked up", "accent"];
       case "queued":
-        return "Queued";
-      default:
-        return "Open";
+        return ["Queued", "muted"];
     }
+    if (this.local.drafts.has(thread.id)) return ["Draft", "warning"];
+    if (thread.resolved) return ["Resolved", "muted"];
+    if (thread.pending) return ["Saved draft", "warning"];
+    if (ready(thread)) return ["Ready to send", "success"];
+    return ["Open", "muted"];
+  }
+
+  private author(message: Message) {
+    return message.agent
+      ? oneLine(message.agent)
+      : message.actor_id === this.viewer
+        ? "You"
+        : `Member ${oneLine(message.actor_id).slice(0, 6)}`;
+  }
+
+  private preview(thread: Thread) {
+    const history = this.dep.cache.history(thread.id);
+    if (
+      (history?.content ?? history?.cursor) !==
+      (thread.content_change ?? thread.last_change)
+    )
+      return "";
+    const message = history?.messages.at(-1);
+    return message
+      ? `${this.author(message)}: ${oneLine(message.body).trim()}`
+      : "";
+  }
+
+  private badges(thread: Thread) {
+    const [label, color] = this.state(thread);
+    return [
+      this.theme.fg(color, label),
+      ...(thread.unread ? [this.theme.fg("accent", "● Unread")] : []),
+      ...(thread.resolved && label !== "Resolved"
+        ? [this.theme.fg("muted", "Resolved")]
+        : []),
+      ...(this.local.drafts.has(thread.id) && label !== "Draft"
+        ? [this.theme.fg("warning", "Draft")]
+        : []),
+    ].join(this.theme.fg("dim", " · "));
+  }
+
+  private shortcuts(
+    actions: readonly (readonly [string, string])[],
+    width: number,
+    limit = 2,
+  ) {
+    const lines: string[] = [];
+    let row = " ";
+    for (const [key, label] of actions) {
+      const action = `${this.theme.fg("accent", key)} ${this.theme.fg("muted", label)}`;
+      const sep = row === " " ? "" : "   ";
+      if (visibleWidth(row + sep + action) > width && row !== " ") {
+        lines.push(row);
+        if (lines.length >= limit) return lines;
+        row = ` ${action}`;
+      } else row += sep + action;
+    }
+    if (row !== " ") lines.push(row);
+    return lines;
   }
 
   private cardThreads(count: number) {
@@ -617,10 +699,26 @@ class ThreadsView {
             if (!row || width < 4) return [];
             const fg = row.id === this.local.selected ? "accent" : "border";
             const border = this.theme.fg(fg, "│");
+            const badge = truncateToWidth(` ${this.badges(row)} `, width - 3);
+            const marker =
+              row.id === this.local.selected
+                ? this.theme.fg("accent", "›")
+                : " ";
+            const title = this.theme.bold(oneLine(row.title));
+            const open =
+              row.id === this.local.selected &&
+              this.detail &&
+              !this.detail.handle.isHidden();
+            const preview = open ? "Conversation open" : this.preview(row);
             return [
-              this.theme.fg(fg, `╭${"─".repeat(width - 2)}╮`),
-              `${border}${pad(` ${oneLine(row.title)}`, width - 2)}${border}`,
-              `${border}${pad(this.theme.fg("muted", ` ${this.status(row)}${row.id === this.local.selected ? " · selected" : ""}`), width - 2)}${border}`,
+              this.theme.fg(fg, "╭") +
+                badge +
+                this.theme.fg(
+                  fg,
+                  `${"─".repeat(width - 2 - visibleWidth(badge))}╮`,
+                ),
+              `${border}${pad(` ${marker} ${title}`, width - 2)}${border}`,
+              `${border}${pad(this.theme.fg("muted", preview ? `   ${preview}` : "   Open conversation"), width - 2)}${border}`,
               this.theme.fg(fg, `╰${"─".repeat(width - 2)}╯`),
             ];
           },
@@ -798,7 +896,9 @@ class ThreadsView {
         : thread
           ? oneLine(thread.title)
           : "No selected thread";
-    const top = [this.theme.fg("accent", ` ${heading}`)];
+    const top = [this.theme.bold(this.theme.fg("accent", ` ${heading}`))];
+    if (thread && edit !== NEW) top.push(` ${this.badges(thread)}`);
+    top.push(this.theme.fg("border", "─".repeat(width)));
     let messages: string[] = [];
     if (thread && edit !== NEW && this.history?.id === thread.id) {
       if (
@@ -810,21 +910,56 @@ class ThreadsView {
         this.timeline?.history !== this.history ||
         this.timeline.width !== width
       ) {
-        const rows = this.history.messages.flatMap(
-          ({ agent, actor_id, body }) => [
+        const markdown = getMarkdownTheme();
+        const rows = this.history.messages.flatMap((message) => {
+          const author = this.theme.bold(
             this.theme.fg(
-              "muted",
-              ` ${agent ? oneLine(agent) : actor_id === this.viewer ? "You" : `Member ${oneLine(actor_id).slice(0, 6)}`}`,
+              message.agent ? "accent" : "text",
+              this.author(message),
             ),
-            ...wrapTextWithAnsi(safe(body), width - 3).map((l) => `  ${l}`),
+          );
+          const date = new Date(message.at);
+          const time = Number.isFinite(date.getTime())
+            ? `  ${date.toISOString().slice(0, 16).replace("T", " ")} UTC`
+            : "";
+          const body = new Markdown(safe(message.body), 0, 0, markdown).render(
+            width - 4,
+          );
+          return [
+            " " + author + this.theme.fg("muted", time),
+            ...body.map((line) => `  ${this.theme.fg("border", "│")} ${line}`),
             "",
-          ],
-        );
+          ];
+        });
         this.timeline = { history: this.history, width, rows };
       }
-      messages = this.timeline.rows;
-    } else if (thread && edit !== NEW) messages = [" Loading conversation…"];
-    const draft = thread && this.local.drafts.get(thread.id);
+      messages = this.timeline.rows.length
+        ? this.timeline.rows
+        : [" No messages yet."];
+    } else if (thread && edit !== NEW)
+      messages = [this.theme.fg("muted", " Loading conversation…")];
+    else if (edit !== NEW)
+      messages = [
+        this.theme.fg("muted", " Select a thread or start a new one."),
+      ];
+    const draft = this.local.drafts.get(
+      edit === NEW || !thread ? NEW : thread.id,
+    );
+    const actions: [string, string][] = [
+      ...(thread && !thread.pending
+        ? [["r", draft ? "Resume draft" : "Reply"] as [string, string]]
+        : []),
+      ["n", "New"],
+      ...(thread && this.eligible.includes(thread)
+        ? [["s", "Send"] as [string, string]]
+        : []),
+      ...(thread?.delivery === "queued"
+        ? [["d", "Deliver saved"] as [string, string]]
+        : []),
+      ...(thread?.unread ? [["m", "Mark read"] as [string, string]] : []),
+      ["?", "Keys"],
+      ["Esc", this.compact ? "Back to list" : "Back"],
+    ];
     const footer = edit
       ? [
           this.theme.fg(
@@ -838,21 +973,17 @@ class ThreadsView {
             .map((line) => ` ${line}`),
         ]
       : [
-          draft
-            ? this.theme.fg("accent", ` Draft: ${oneLine(draft.text)}  [r]`)
-            : width < 55
-              ? " r Reply · n New · s Send"
-              : " r Reply · n New · s Send · S Send All Ready",
-          ...(width < 55
-            ? [
-                " S Send All Ready · t Steer",
-                " d Deliver · m Read whole thread · x Resolve",
-              ]
-            : [" t Steer · d Deliver · m Read whole thread · x Resolve"]),
-          this.layout === "cards"
-            ? " ↑↓ Thread · z Zoom · p Scope · Esc Back"
-            : " ↑↓ Thread · p Scope · PgUp/PgDn Scroll · Esc Close",
+          ...(draft
+            ? [this.theme.fg("warning", ` Draft: ${oneLine(draft.text)}`)]
+            : []),
+          ...this.shortcuts(actions, width, 3),
         ];
+    if (this.help && !edit)
+      messages = [
+        " Keyboard shortcuts",
+        "",
+        ...this.shortcuts(this.keys(), width, Infinity),
+      ];
     if (this.statusMessage)
       footer.push(
         this.theme.fg(
@@ -863,13 +994,17 @@ class ThreadsView {
         ),
       );
     const room = Math.max(0, height - top.length - footer.length);
-    const offset = thread
-      ? Math.min(
-          this.local.offsets.get(thread.id) ?? 0,
-          Math.max(0, messages.length - room),
-        )
-      : 0;
-    const end = messages.length - offset;
+    const offset =
+      thread && !this.help
+        ? Math.min(
+            this.local.offsets.get(thread.id) ?? 0,
+            Math.max(0, messages.length - room),
+          )
+        : 0;
+    const end =
+      this.help && !edit
+        ? Math.min(room, messages.length)
+        : messages.length - offset;
     return [
       ...top,
       ...messages.slice(Math.max(0, end - room), end),
@@ -878,56 +1013,168 @@ class ThreadsView {
     ];
   }
 
-  render(width: number) {
-    this.sized();
-    const label = this.local.project ? "Project" : "This session";
-    const status = `${this.dep.ctx.isIdle() ? "Pi idle" : "Pi working"} · ${this.eligible.length} ready`;
-    if (this.layout === "cards") {
-      const focus = this.detail?.handle.isFocused() ? "Main" : "Cards";
-      return [
-        this.theme.fg("accent", pad(` Commentry Cards · F8 ${focus}`, width)),
-        pad(` ${label} · ${this.statusMessage || status}`, width),
-      ];
-    }
-    const h = this.tui.terminal.rows;
-    const w = width - 2;
-    if (w < 36 || h < 10)
-      return this.frame(
-        [" Enlarge terminal for Commentry. Esc closes."],
-        width,
-        h,
-      );
-    const left = Math.max(15, Math.min(32, Math.floor(w * 0.28)));
-    const available = h - 4;
+  private keys(): [string, string][] {
+    return [
+      ["↑↓", "Select thread"],
+      ["PgUp/PgDn", "Scroll"],
+      ["n", "New thread"],
+      ["r", "Reply / resume draft"],
+      ["s", "Send selected"],
+      ["S", "Send all ready"],
+      ["t", "Steer"],
+      ["d", "Deliver saved"],
+      ["p", "Change scope"],
+      ["f", "Refresh"],
+      ["m", "Mark whole thread read"],
+      ["x", "Resolve / reopen"],
+      ...(this.layout === "cards" ? [["z", "Zoom"] as [string, string]] : []),
+      ["? / Esc", "Close keys"],
+    ];
+  }
+
+  private catalogRows(height: number, width: number) {
     const catalog = this.visible;
     const index = Math.max(
       0,
       catalog.findIndex((t) => t.id === this.local.selected),
     );
-    const count = Math.max(1, Math.floor((available - 1) / 2));
+    const count = Math.max(1, Math.floor(height / 2));
     const start = Math.min(
       Math.max(0, index - count + 1),
       Math.max(0, catalog.length - count),
     );
-    const rows = catalog
-      .slice(start, start + count)
-      .flatMap((t) => [
+    if (!catalog.length)
+      return [
         this.theme.fg(
-          t.id === this.local.selected ? "accent" : "text",
-          `${t.id === this.local.selected ? " › " : "   "}${oneLine(t.title)}`,
+          "muted",
+          this.catalogError
+            ? " Could not load threads · f Retry"
+            : this.dep.cache.catalog
+              ? " No threads in this scope"
+              : " Loading threads…",
         ),
-        this.theme.fg("muted", `   ${this.status(t)}`),
-      ]);
-    if (!rows.length) rows.push(" No threads · p Scope");
+      ];
+    return catalog.slice(start, start + count).flatMap((t) => {
+      const selected = t.id === this.local.selected;
+      const title = pad(
+        `${selected ? " › " : "   "}${oneLine(t.title)}`,
+        width,
+      );
+      return [
+        selected
+          ? this.theme.style(title, {
+              fg: "accent",
+              bg: "selectedBg",
+              bold: true,
+            })
+          : title,
+        `   ${this.badges(t)}`,
+      ];
+    });
+  }
+
+  render(width: number) {
+    this.sized();
+    const label = this.local.project
+      ? this.dep.workspace.scope.worktree_id
+        ? "This worktree"
+        : "Project"
+      : "This session";
+    const unread = this.visible.filter((t) => t.unread).length;
+    const attention = this.visible.filter(
+      (t) => t.delivery === "needs_attention",
+    ).length;
+    const counts = [
+      ...(attention
+        ? [this.theme.fg("warning", `${attention} need attention`)]
+        : []),
+      `${unread} unread`,
+      `${this.eligible.length} ready`,
+    ].join(this.theme.fg("dim", " · "));
+    if (this.layout === "cards") {
+      const focus = this.detail?.handle.isFocused() ? "Main" : "Cards";
+      return [
+        pad(
+          this.theme.bold(
+            this.theme.fg("accent", ` Commentry Cards · F8 ${focus}`),
+          ),
+          width,
+        ),
+        pad(` ${label} · ${this.statusMessage || counts}`, width),
+      ];
+    }
+    const h = this.tui.terminal.rows;
+    const w = width - 2;
+    if (w < 28 || h < 12)
+      return this.frame(
+        [" Enlarge terminal for Commentry. Esc closes."],
+        width,
+        h,
+      );
+    const header = [
+      this.theme.bold(this.theme.fg("accent", " Commentry Inbox")) +
+        this.theme.fg("muted", `  /  ${label}`),
+      ` ${counts}`,
+      this.theme.fg("border", "─".repeat(w)),
+    ];
+    const available = h - header.length - 2;
+    if (this.compact) {
+      const menu = this.shortcuts(
+        [
+          ["↑↓", "Select"],
+          ["Enter", "Open"],
+          ["n", "New"],
+          ["p", "Scope"],
+          ["?", "Keys"],
+          ["Esc", "Close"],
+        ],
+        w,
+        3,
+      );
+      const footer = this.statusMessage
+        ? [
+            this.theme.fg(
+              this.warning || this.catalogError ? "warning" : "muted",
+              ` ${this.statusMessage}`,
+            ),
+            ...menu,
+          ]
+        : menu;
+      const room = Math.max(0, available - footer.length);
+      const rows = this.help
+        ? [
+            " Keyboard shortcuts",
+            "",
+            ...this.shortcuts(this.keys(), w, Infinity),
+          ].slice(0, room)
+        : this.catalogRows(room, w);
+      const body =
+        this.editID || this.compactDetail
+          ? this.chat(w, available)
+          : [
+              ...rows,
+              ...Array(Math.max(0, room - rows.length)).fill(""),
+              ...footer,
+            ];
+      return this.frame([...header, ...body], width, h);
+    }
+    const left = Math.max(23, Math.min(37, Math.floor(w * 0.3)));
+    const rows = this.catalogRows(available - 2, left);
+    const sidebar = [
+      this.theme.bold(
+        this.theme.fg("muted", ` Threads (${this.visible.length})`),
+      ),
+      ...rows,
+      " p  Change scope",
+    ];
     const chat = this.chat(w - left - 1, available);
     return this.frame(
       [
-        this.theme.fg("accent", ` Commentry Inbox · ${label} · ${status}`),
-        "",
+        ...header,
         ...Array.from(
           { length: available },
           (_, i) =>
-            `${pad(rows[i] ?? "", left)}${this.theme.fg("border", "│")}${chat[i] ?? ""}`,
+            `${pad(sidebar[i] ?? "", left)}${this.theme.fg("border", "│")}${chat[i] ?? ""}`,
         ),
       ],
       width,

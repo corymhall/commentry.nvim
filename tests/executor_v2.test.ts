@@ -120,6 +120,97 @@ async function fixture(t: TestContext, filename = ":memory:") {
   };
 }
 
+test("agent authorship is visible without changing workspace identity", async (t) => {
+  const { api, actor_id, member } = await fixture(t);
+  const { id: project_id } = await api("projects.create", { name: "Review" });
+  const { id: thread_id } = await api("threads.capture", {
+    project_id,
+    title: "Codex finding",
+    agent_runtime: "codex",
+    message: { body: "Captured by Codex" },
+    evidence: [
+      {
+        artifact: {
+          media_type: "text/plain",
+          encoding: "text",
+          data: "example",
+          name: "Example",
+          path: "example.txt",
+        },
+      },
+    ],
+  });
+  const { thread } = await api("threads.get", { thread_id });
+  assert.equal(thread.actor_id, actor_id);
+  assert.equal(thread.agent, "codex");
+  const locations = () => api("threads.locations", { project_id });
+  assert.equal((await locations()).items[0].latest.author, "codex");
+  const human = await api("messages.post", { thread_id, body: "Human reply" });
+  assert.equal((await locations()).items[0].latest.author, "You");
+  const input = {
+    thread_id,
+    agent_runtime: "pi",
+    body: "Pi reply",
+    reply_to: human.id,
+    key: "pi-reply",
+  };
+  const reply = await api("messages.post", input);
+  assert.deepEqual(await api("messages.post", input), reply);
+  await assert.rejects(
+    api("messages.post", { ...input, agent_runtime: "codex" }),
+    /write key already used/,
+  );
+  await assert.rejects(
+    api("messages.post", {
+      thread_id,
+      body: "Bad label",
+      agent_runtime: "Pi bot",
+    }),
+    /invalid agent_runtime/,
+  );
+  assert.equal((await locations()).items[0].latest.author, "pi");
+
+  const revise = {
+    message_id: reply.id,
+    expected_revision: reply.revision_id,
+    body: "Revised Pi reply",
+  };
+  const other = await member("Another member");
+  await assert.rejects(
+    other.api("messages.revise", revise),
+    /message author required/,
+  );
+  await api("messages.revise", revise);
+  const { items } = await api("messages.list", { thread_id });
+  assert.deepEqual(
+    items.map(({ agent, actor_id: actor }) => [agent, actor]),
+    [
+      ["codex", actor_id],
+      [null, actor_id],
+      ["pi", actor_id],
+    ],
+  );
+
+  const publication = await api("threads.publish", {
+    agent_runtime: "pi",
+    items: ["one", "two"].map((item_key) => ({
+      item_key,
+      title: item_key,
+      message: { body: item_key },
+    })),
+  });
+  for (const { id } of publication.items) {
+    assert.equal(
+      (await api("threads.get", { thread_id: id })).thread.agent,
+      "pi",
+    );
+    assert.equal(
+      (await api("messages.list", { thread_id: id })).items[0].agent,
+      "pi",
+    );
+  }
+});
+
 test("checkouts provision on save, share a repo project, and isolate worktree inboxes", async (t) => {
   const { api } = await fixture(t);
   const checkout = {

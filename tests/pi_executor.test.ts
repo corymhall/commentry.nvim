@@ -69,6 +69,12 @@ console.log(JSON.stringify({status:'completed',execution:{ok:true,value:{path,ok
     key: "create",
     project_id: "wrong",
   });
+  await callCommentry(directory, { ...scope, checkout }, "publish", {
+    key: "publish",
+    items: [
+      { item_key: "topic", title: "Finding", message: { body: "First" } },
+    ],
+  });
   const calls = (await readFile(join(directory, "calls"), "utf8"))
     .trim()
     .split("\n")
@@ -83,17 +89,26 @@ console.log(JSON.stringify({status:'completed',execution:{ok:true,value:{path,ok
     calls
       .filter(({ action }) => action === "v2.messages.post")
       .map(({ input }) => input),
-    [{ ...reply, workspace: "work", identity: "user" }],
+    [{ ...reply, workspace: "work", identity: "user", agent_runtime: "pi" }],
   );
-  assert.deepEqual(calls.at(-1), {
-    action: "v2.threads.create",
-    input: {
-      checkout,
-      title: "Title",
-      message: { body: "First" },
-      key: "create",
-      workspace: "work",
-      identity: "user",
+  assert.deepEqual(
+    calls.find(({ action }) => action === "v2.threads.create"),
+    {
+      action: "v2.threads.create",
+      input: {
+        checkout,
+        title: "Title",
+        message: { body: "First" },
+        key: "create",
+        workspace: "work",
+        identity: "user",
+        agent_runtime: "pi",
+      },
     },
-  });
+  );
+  assert.equal(
+    calls.find(({ action }) => action === "v2.threads.publish")?.input
+      .agent_runtime,
+    "pi",
+  );
 });

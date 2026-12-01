@@ -1,6 +1,6 @@
 ---
 name: commentry
-description: Load the Executor skill for Commentry decisions, handoffs, conversations, reviews, and COMMENTRY_BATCH_V2 deliveries.
+description: Load the Executor reference for the Commentry v2 API and COMMENTRY_BATCH_V2 deliveries.
 ---
 
 # Commentry

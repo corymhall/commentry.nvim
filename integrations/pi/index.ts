@@ -24,7 +24,7 @@ import {
 } from "./executor.ts";
 
 const briefing =
-  "Commentry is the default project inbox. Use commentry for decisions only the user can make and substantial finished-work handoffs, then continue independent work. Read the Commentry skill before publishing review topics. Answer delivered requests in their original thread with finish, not only terminal chat. Fetch requests even when a preview is sufficient. Use the deployed Commentry skill and a durable write key. Keep captures, human read state and resolution unchanged. Plannotator is opt-in; do not duplicate reports into both inboxes.";
+  "The Commentry tool is available for this checkout. The deployed Commentry skill documents the v2 API and the protocol for COMMENTRY_BATCH_V2 deliveries.";
 
 function executable() {
   const installed = join(homedir(), ".local/bin/commentry");
@@ -145,7 +145,7 @@ export default function commentry(pi: ExtensionAPI) {
     name: "commentry",
     label: "Commentry",
     description:
-      "Use the current Commentry worktree inbox for decisions, handoffs and replies. List accepts after_id and limit; read accepts thread_id and paged message history; pass history.snapshot and history.cursor as snapshot and after for the next page. Create uses title/body/key; reply uses thread_id/body/key. Use a durable key for writes. For publication and evidence, read the Commentry skill. For delivered requests always use the supplied workspace and attempt through Executor, including fetch, acknowledgement and finish.",
+      "Read and write conversations in the current Commentry worktree. List accepts after_id and limit; read accepts thread_id and paged message history; pass history.snapshot and history.cursor as snapshot and after for the next page. Create uses title/body/key; reply uses thread_id/body/key. Use a durable key for writes. For publication and evidence, read the Commentry skill. For delivered requests always use the supplied workspace and attempt through Executor, including fetch, acknowledgement and finish.",
     defaultActive: false,
     parameters: Type.Object({
       action: Type.Union(operations.map((value) => Type.Literal(value))),

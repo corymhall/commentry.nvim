@@ -14,6 +14,7 @@ type Thread = {
   project_id: string | null;
   worktree_id: string | null;
   actor_id: string;
+  agent: string | null;
   resolved: number;
   last_change: number;
   draft_state: string;
@@ -776,6 +777,14 @@ function registerCheckout(ctx: Scope, input: Checkout) {
   return { project_id: project, worktree_id: input.worktree_key };
 }
 
+function agentRuntime(value?: string) {
+  requireThat(
+    value === undefined || /^[a-z][a-z0-9_-]{0,31}$/.test(value),
+    "invalid agent_runtime: expected a lowercase harness slug (e.g. pi or codex)",
+  );
+  return asNull(value);
+}
+
 type ThreadInput = {
   title: string;
   project_id?: string;
@@ -785,8 +794,10 @@ type ThreadInput = {
   anchors?: readonly string[];
   collection_ids?: readonly string[];
   pending?: boolean;
+  agent_runtime?: string;
 };
 export function threadCreate(ctx: Scope, input: ThreadInput) {
+  const agent = agentRuntime(input.agent_runtime);
   boundedText(input.title, 512, "title");
   if (input.pending)
     requireThat(input.message, "a pending draft needs a message");
@@ -798,13 +809,14 @@ export function threadCreate(ctx: Scope, input: ThreadInput) {
   const checkout = input.checkout && registerCheckout(ctx, input.checkout);
   const id = identifier();
   ctx.sql.exec(
-    "INSERT INTO v2_threads(workspace_id,id,project_id,worktree_id,actor_id,title,last_change) VALUES (?,?,?,?,?,?,0)",
+    "INSERT INTO v2_threads(workspace_id,id,project_id,worktree_id,actor_id,title,last_change,agent_runtime) VALUES (?,?,?,?,?,?,0,?)",
     ctx.workspace,
     id,
     asNull(checkout?.project_id ?? input.project_id),
     asNull(checkout?.worktree_id),
     ctx.actor,
     input.title,
+    agent,
   );
   change(ctx, "thread.created", id, id, true);
   if (input.origin)
@@ -818,7 +830,7 @@ export function threadCreate(ctx: Scope, input: ThreadInput) {
     attachThread(ctx, { thread_id: id, anchor_id });
   for (const collection_id of distinctIds(input.collection_ids, "collections"))
     collect(ctx, { thread_id: id, collection_id, present: true });
-  if (input.message) post(ctx, id, input.message);
+  if (input.message) post(ctx, id, input.message, input.agent_runtime);
   if (input.pending)
     ctx.sql.exec(
       "UPDATE v2_threads SET draft_state='pending' WHERE workspace_id=? AND id=?",
@@ -887,7 +899,10 @@ export function discardDraft(
 
 export function publish(
   ctx: Scope,
-  input: { items: readonly (ThreadInput & { item_key: string })[] },
+  input: {
+    agent_runtime?: string;
+    items: readonly (ThreadInput & { item_key: string })[];
+  },
 ) {
   requireThat(
     input.items.length >= 1 && input.items.length <= 25,
@@ -900,7 +915,10 @@ export function publish(
   );
   const items = input.items.map((item) => {
     boundedText(item.item_key, 160, "item key");
-    return { item_key: item.item_key, ...threadCreate(ctx, item) };
+    return {
+      item_key: item.item_key,
+      ...threadCreate(ctx, { ...item, agent_runtime: input.agent_runtime }),
+    };
   });
   return { items, cursor: head(ctx) };
 }
@@ -1005,7 +1023,7 @@ const messageAndAnchorChanges =
   "'thread.created','message.posted','message.revised','thread.attached'";
 const contentChanges = `${messageAndAnchorChanges},'comparison.created'`;
 const cardChanges = `${messageAndAnchorChanges},'thread.resolved','thread.reopened','thread.discarded','request.created'`;
-const threadProjection = `t.id,t.title,t.project_id,t.worktree_id,t.actor_id,t.resolved,t.last_change,
+const threadProjection = `t.id,t.title,t.project_id,t.worktree_id,t.actor_id,t.resolved,t.last_change,t.agent_runtime AS agent,
   coalesce((SELECT c.seq FROM v2_changes c
     WHERE (c.workspace_id,c.thread_id)=(t.workspace_id,t.id) AND c.kind IN (${contentChanges})
     ORDER BY c.seq DESC LIMIT 1),0) AS content_change,
@@ -1404,7 +1422,13 @@ function addRevision(
   return revision_id;
 }
 
-export function post(ctx: Scope, thread: string, input: MessageInput) {
+export function post(
+  ctx: Scope,
+  thread: string,
+  input: MessageInput,
+  runtime?: string,
+) {
+  const agent = agentRuntime(runtime);
   requireThat(
     visibleThread(ctx, thread).draft_state === "published",
     "send or edit the pending draft before replying",
@@ -1413,13 +1437,14 @@ export function post(ctx: Scope, thread: string, input: MessageInput) {
   const id = identifier();
   const cursor = change(ctx, "message.posted", id, thread, true);
   ctx.sql.exec(
-    "INSERT INTO v2_messages VALUES (?,?,?,?,?,?)",
+    "INSERT INTO v2_messages(workspace_id,id,thread_id,actor_id,reply_to,position,agent_runtime) VALUES (?,?,?,?,?,?,?)",
     ctx.workspace,
     id,
     thread,
     ctx.actor,
     asNull(input.reply_to),
     cursor,
+    agent,
   );
   const revision_id = addRevision(
     ctx,
@@ -1433,10 +1458,10 @@ export function post(ctx: Scope, thread: string, input: MessageInput) {
 
 const messageProjection = `m.id,m.thread_id,m.actor_id,m.reply_to,m.position,r.id AS revision_id,r.seq AS revision_cursor,r.body,
   (SELECT c.at FROM v2_changes c WHERE c.seq=m.position) AS at,
-  (SELECT coalesce(s.runtime,'Agent') FROM v2_requests q
+  coalesce(m.agent_runtime,(SELECT coalesce(s.runtime,'Agent') FROM v2_requests q
     LEFT JOIN v2_attempts a ON (a.workspace_id,a.request_id)=(q.workspace_id,q.id) AND a.status='finished'
     LEFT JOIN v2_sessions s ON (s.workspace_id,s.id)=(a.workspace_id,a.session_id)
-    WHERE (q.workspace_id,q.result_message_id)=(m.workspace_id,m.id)) AS agent`;
+    WHERE (q.workspace_id,q.result_message_id)=(m.workspace_id,m.id))) AS agent`;
 
 export function messageRevision(ctx: Scope, revision: string) {
   const message = ctx.sql

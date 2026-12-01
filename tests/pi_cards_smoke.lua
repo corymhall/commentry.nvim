@@ -83,7 +83,10 @@ local function run()
   end
   bind(scope)
   local ids = {}
-  for _, row in ipairs({ { "Alpha Card", "Review the alpha plan" }, { "Beta Card", "Review the beta plan" } }) do
+  for _, row in ipairs({
+    { "Alpha Card", "Review the alpha plan" },
+    { "Beta Card", "**Review the beta plan**\n\n- Confirm the dependencies." },
+  }) do
     local result = fixture(
       { "call", "tools.commentry.v2.threads.create" },
       vim.tbl_extend("error", scope, {
@@ -269,6 +272,8 @@ export default function (pi) {
   local lists, histories = calls("v2.inbox.open", false), calls("v2.messages.recent")
   send(click("Beta Card"))
   visible("Review the beta plan")
+  visible("Confirm the dependencies.")
+  assert(not column("**Review the beta plan**"), "The conversation did not render Markdown")
   assert(calls("v2.inbox.open", false) == lists, "Opening a known thread reloaded the catalog")
   assert(calls("v2.messages.recent") == histories + 1, "Uncached navigation did not fetch just its history")
   visible("Alpha Card")
@@ -279,6 +284,7 @@ export default function (pi) {
   end, 20), "Returning to a cached thread issued another read")
   send(f8)
   visible("F8 Cards")
+  visible("You: Review the alpha plan")
   send("/threads close\r")
   wait("Expected /threads close to hide Cards", function()
     return not column("Commentry Cards")
@@ -412,13 +418,31 @@ export default function (pi) {
   send("/threads inbox\r")
   visible("Commentry Inbox")
   send("n")
+  visible("Enter save")
   visible(fullscreen_draft .. " intact")
   send(esc)
-  wait("Expected Escape to park the restored draft", function()
-    return not column("Enter save")
-  end)
+  visible("Draft kept in this session")
   send(esc)
   wait("Expected Escape to close the inbox", function()
+    return not column("Commentry Inbox")
+  end)
+  vim.o.columns, vim.o.lines = 56, 26
+  assert(vim.fn.jobresize(job, 56, 24) == 1, "Could not resize to a narrow pane")
+  send("/threads inbox\r")
+  visible("Commentry Inbox")
+  visible("Enter Open")
+  assert(not column("UTC"), "The compact catalog should not display conversation history")
+  send("\r")
+  visible("Back to list")
+  visible("UTC")
+  send("?")
+  visible("Keyboard shortcuts")
+  send(esc)
+  visible("UTC")
+  send(esc)
+  visible("Enter Open")
+  send(esc)
+  wait("Expected Escape to close the narrow inbox", function()
     return not column("Commentry Inbox")
   end)
   send("\004")

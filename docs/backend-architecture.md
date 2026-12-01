@@ -19,6 +19,10 @@ UI and agents can present different workflows over the same durable records.
 - Store session references and durable activity so another client can find the
   same conversation and identify the runtime that can continue its work.
   A session reference identifies a harness, host and session when available.
+- Keep authorship labels separate from access control. Agent callers declare
+  their harness on new conversations and ordinary replies. Assigned answers
+  use the attempt's session. The harness label is display metadata, not a
+  credential, and does not change the authenticated workspace member.
 
 ## Clients and runtime hosts
 

@@ -158,9 +158,15 @@ For Pi, install the local Commentry CLI and the extension: >
     pi install /absolute/path/to/commentry.nvim/integrations/pi
 <
 Restart Pi or run /reload. Pi 1.7+ can open the current worktree with /threads
-inbox or /threads cards. Use /threads close to hide the view. The native
-commentry tool and the standalone Rex clipboard composer use the same v2
-destination as Neovim. Pi shows the 25 most recent messages in its view; use
+inbox or /threads cards. Inbox shows scope, unread and ready counts, and a
+Markdown conversation. In a narrow pane, press Enter to open a thread and
+Esc or Left to go back to the list. Cards show delivery state separately from
+unread status and preview conversations already loaded in this session. F8
+switches focus between Cards and Pi. Press ? in either view for shortcuts or
+use /threads close to hide the view. Viewing a preview does not mark it read.
+
+The native commentry tool and the standalone Rex clipboard composer use the
+same v2 destination as Neovim. Pi shows the 25 most recent messages; use
 Neovim for older messages and saved evidence. For an empty worktree, save
 the first thread from Neovim or use the native commentry tool to create it.
 

@@ -87,7 +87,7 @@ export function ready(thread: Thread) {
 function notice(scope: Scope, items: Item[]) {
   return `COMMENTRY_BATCH_V2
 Use the Commentry skill and discover the Commentry v2 request tools through Executor. For every item, fetch requests.get with the given workspace, identity if supplied, and request_id even if you already know the discussion. Only continue for an open request with the matching active, unexpired attempt_id. Read the submitted revisions using requests.history, and fetch saved evidence with anchors.evidence. Acknowledge the active attempt before acting. A repeated notice is not new work. For a later attempt generation, check for prior work before repeating actions. Renew the lease if needed.
-Consider related discussions together in this same Pi session, but save each answer in its original thread with requests.finish, the matching attempt_id, and a durable key. Leave human read state, resolution and captures unchanged. Put only shared progress in Main.
+Complete each request with requests.finish, the matching attempt_id, answer body, and a durable key. Completion saves the answer in the request's thread without changing its read state, resolution, or captures.
 ${JSON.stringify({ workspace: scope.workspace, identity: scope.identity, items })}`;
 }
 
