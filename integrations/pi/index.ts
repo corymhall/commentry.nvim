@@ -19,7 +19,16 @@ import { localThreads, Workspace } from "./workspace.ts";
 const briefing =
   "The Commentry tool is available for this checkout. The deployed Commentry skill documents the Commentry API and the protocol for COMMENTRY_BATCH deliveries.";
 
-type Location = { project: string; directory: string };
+type Location = {
+  project: string;
+  directory: string;
+  checkout?: {
+    repo_key: string;
+    worktree_key: string;
+    project_id: string;
+    worktree_id: string;
+  };
+};
 
 export default function commentry(pi: ExtensionAPI) {
   let current: ExtensionContext | undefined;
@@ -36,6 +45,8 @@ export default function commentry(pi: ExtensionAPI) {
   let tracked = new Set<string>();
   const reviews = new Map<string, ReturnType<typeof localThreads>>();
   const threadEntry = "commentry-pi-thread";
+
+  const activeSessionId = () => current?.sessionManager.getSessionId();
 
   const submitToPi = (text: string, mode: "queue" | "steer") =>
     pi.sendUserMessage(text, {
@@ -78,18 +89,28 @@ export default function commentry(pi: ExtensionAPI) {
       input: Type.Record(Type.String(), Type.Unknown()),
     }),
     async execute(_id, params, signal, _update, ctx) {
-      if (
-        !location ||
-        current?.sessionManager.getSessionId() !==
-          ctx.sessionManager.getSessionId()
-      ) {
+      const sessionId = ctx.sessionManager.getSessionId();
+      if (!location || !sessionId || activeSessionId() !== sessionId) {
         throw new Error("Commentry is not connected for this session");
       }
       const scope = await checkoutScope(ctx.cwd, location.project, signal);
-      if (current !== ctx) throw new Error("The active Pi session changed");
+      if (!location || activeSessionId() !== sessionId) {
+        throw new Error("The active Pi session changed");
+      }
+      const resolvedScope =
+        !scope.override?.project_id &&
+        location.checkout &&
+        location.checkout.repo_key === scope.checkout.repo_key &&
+        location.checkout.worktree_key === scope.checkout.worktree_key
+          ? {
+              ...scope,
+              project_id: location.checkout.project_id,
+              worktree_id: location.checkout.worktree_id,
+            }
+          : scope;
       const result = await callCommentry(
         getExecutor(ctx).call,
-        scope,
+        resolvedScope,
         params.action,
         params.input,
         signal,
@@ -162,12 +183,29 @@ export default function commentry(pi: ExtensionAPI) {
           notifyWarning(error);
         }
       }
-      await getExecutor(ctx).call("inbox.sync", {
+      const synced = await getExecutor(ctx).call<{
+        project?: { id: string } | null;
+        worktree?: { id: string } | null;
+      }>("inbox.sync", {
         ...scopeFilter(local),
         limit: 1,
       });
       if (current !== ctx) return;
-      location = { project: local.project, directory: local.directory };
+      location = {
+        project: local.project,
+        directory: local.directory,
+        checkout:
+          !local.override?.project_id &&
+          synced.project?.id &&
+          synced.worktree?.id
+            ? {
+                repo_key: local.checkout.repo_key,
+                worktree_key: local.checkout.worktree_key,
+                project_id: synced.project.id,
+                worktree_id: synced.worktree.id,
+              }
+            : undefined,
+      };
       pi.setActiveTools([...new Set([...pi.getActiveTools(), "commentry"])]);
       ctx.ui.setStatus(
         "commentry",

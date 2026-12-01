@@ -37,6 +37,7 @@ const thread = (id: string, values: Partial<Thread> = {}): Thread => ({
 
 function fixture(failThread = "") {
   const calls: { tool: string; input: Record<string, unknown> }[] = [];
+  const generations = new Map<string, number>();
   const call: ExecutorCall = async <T>(
     tool: string,
     input: Record<string, unknown>,
@@ -45,18 +46,25 @@ function fixture(failThread = "") {
     assert.equal(input.repo_key, scope.checkout.repo_key);
     assert.equal(input.worktree_key, scope.checkout.worktree_key);
     if (tool === "deliveries.send") {
-      const ids = input.thread_ids as string[];
+      const ids =
+        typeof input.thread_id === "string"
+          ? [input.thread_id]
+          : (input.thread_ids as string[]);
       if (ids.includes(failThread)) throw new Error("send failed");
       const items = ids
         .filter((id) => id !== "skipped")
-        .map((id) => ({
-          thread_id: id,
-          delivery_id: `del-${id}`,
-          generation: 1,
-          state: "sent",
-          mode: input.mode,
-          target_session: input.target_session,
-        }));
+        .map((id) => {
+          const generation = (generations.get(id) ?? 0) + 1;
+          generations.set(id, generation);
+          return {
+            thread_id: id,
+            delivery_id: `del-${id}`,
+            generation,
+            state: "sent",
+            mode: input.mode,
+            target_session: input.target_session,
+          };
+        });
       const skipped_thread_ids = ids.filter((id) => id === "skipped");
       return { items, skipped_thread_ids, cursor: 50 } as T;
     }
@@ -314,6 +322,198 @@ test("cache keeps newer history and advances cursors without lease deadlines", (
   cache.remember({ id: "selected", cursor: 13, content: 13, messages: [] });
   assert.equal(cache.history("selected"), latest);
   assert.deepEqual(cache.versions(), { selected: 15 });
+});
+
+test("recovers a sent delivery after a failed local submit without letting bulk send resend in-flight threads", async () => {
+  const { workspace, calls } = fixture();
+  const submitted: { prompt: string; mode: string }[] = [];
+  const tracked: string[] = [];
+
+  await assert.rejects(
+    () =>
+      workspace.send([thread("stuck")], "queue", () => {
+        throw new Error("local submit failed");
+      }),
+    /Submission uncertain/,
+  );
+  assert.equal(calls.length, 1);
+
+  const sentThread = thread("stuck", {
+    unsent: false,
+    delivery: {
+      id: "del-stuck",
+      state: "sent",
+      generation: 1,
+      mode: "queue",
+      target_session: "pi-session-1",
+    },
+  });
+
+  // Bulk send (S) stays restricted to ready threads and never re-sends in-flight deliveries.
+  assert.equal(
+    await workspace.send([sentThread], "queue", () =>
+      assert.fail("bulk send must not resend sent threads"),
+    ),
+    0,
+  );
+  assert.equal(calls.length, 1);
+
+  // Single-thread resend (s/t) calls deliveries.send with explicit thread_id, bumps generation, and submits cleanly.
+  const resent = await workspace.resend(
+    sentThread,
+    "steer",
+    (prompt, mode) => submitted.push({ prompt, mode }),
+    (id) => tracked.push(id),
+  );
+  assert.equal(resent, 1);
+  assert.deepEqual(tracked, ["stuck"]);
+  assert.equal(calls[1]?.tool, "deliveries.send");
+  assert.equal(calls[1]?.input.thread_id, "stuck");
+  assert.equal(calls[1]?.input.thread_ids, undefined);
+  assert.equal(calls[1]?.input.mode, "steer");
+  assert.equal(submitted[0]?.mode, "steer");
+  assert.deepEqual(JSON.parse(submitted[0]!.prompt.split("\n").at(-1)!), {
+    items: [
+      {
+        thread_id: "stuck",
+        delivery_id: "del-stuck",
+        generation: 2,
+      },
+    ],
+  });
+
+  // deliverSaved (d) also recovers a sent delivery using its saved mode and delegates queued deliveries.
+  const recovered = await workspace.deliverSaved(
+    sentThread,
+    (prompt, mode) => submitted.push({ prompt, mode }),
+    (id) => tracked.push(id),
+  );
+  assert.equal(recovered, 1);
+  assert.equal(calls[2]?.tool, "deliveries.send");
+  assert.equal(calls[2]?.input.thread_id, "stuck");
+  assert.equal(calls[2]?.input.mode, "queue");
+  assert.deepEqual(JSON.parse(submitted[1]!.prompt.split("\n").at(-1)!), {
+    items: [
+      {
+        thread_id: "stuck",
+        delivery_id: "del-stuck",
+        generation: 3,
+      },
+    ],
+  });
+
+  const queuedDelivered = await workspace.deliverSaved(
+    thread("queued-thread", {
+      unsent: false,
+      delivery: {
+        id: "del-queued",
+        state: "queued",
+        generation: 1,
+        mode: "queue",
+        target_session: null,
+      },
+    }),
+    (prompt, mode) => submitted.push({ prompt, mode }),
+  );
+  assert.equal(queuedDelivered, 1);
+  assert.equal(calls[3]?.tool, "deliveries.deliver_queued");
+
+  // Working, resolved, or draft threads cannot be resent.
+  const callsBeforeIneligible = calls.length;
+  assert.equal(
+    await workspace.resend(
+      thread("working", {
+        unsent: false,
+        delivery: {
+          id: "del-w",
+          state: "working",
+          generation: 1,
+          mode: "queue",
+          target_session: "pi-session-1",
+        },
+      }),
+      "queue",
+      () => assert.fail("working delivery must not resend"),
+    ),
+    0,
+  );
+  assert.equal(calls.length, callsBeforeIneligible);
+});
+
+test("workspace.thread reads the latest coherent snapshot without poisoning ThreadCache", async () => {
+  const calls: { tool: string; input: Record<string, unknown> }[] = [];
+  let reads = 0;
+  const workspace = new Workspace(
+    scope,
+    "pi-session-1",
+    async <T>(tool: string, input: Record<string, unknown>) => {
+      calls.push({ tool, input });
+      assert.equal(tool, "inbox.thread");
+      assert.equal(
+        Object.hasOwn(input, "snapshot"),
+        false,
+        "workspace.thread must not send a stale snapshot cutoff",
+      );
+      reads += 1;
+      if (reads === 1) {
+        // Simulate a defensive truncated snapshot response where snapshot < content_seq.
+        return {
+          thread: thread("t1", { last_seq: 20, content_seq: 20 }),
+          messages: [{ id: "m1", body: "First" }],
+          snapshot: 13,
+        } as T;
+      }
+      return {
+        thread: thread("t1", { last_seq: 20, content_seq: 20 }),
+        messages: [
+          { id: "m1", body: "First" },
+          { id: "m2", body: "Second" },
+        ],
+        snapshot: 20,
+      } as T;
+    },
+  );
+
+  const cache = new ThreadCache();
+  const staleSummary = thread("t1", { last_seq: 13, content_seq: 13 });
+
+  const first = await workspace.thread(staleSummary);
+  assert.deepEqual(calls[0], {
+    tool: "inbox.thread",
+    input: { thread_id: "t1" },
+  });
+  assert.equal(first.content, 13);
+  cache.remember(first);
+
+  // Because content was not poisoned to 20, the later coherent read replaces it.
+  const second = await workspace.thread(
+    thread("t1", { last_seq: 20, content_seq: 20 }),
+  );
+  assert.equal(second.content, 20);
+  assert.equal(second.messages.length, 2);
+  cache.remember(second);
+  assert.equal(cache.history("t1")?.messages.length, 2);
+  assert.equal(cache.history("t1")?.content, 20);
+
+  // Even at the same content_seq, ThreadCache accepts a strictly newer snapshot cursor and ignores older ones.
+  const cache2 = new ThreadCache();
+  const olderSnapshot = {
+    id: "t2",
+    cursor: 13,
+    content: 20,
+    messages: [{ id: "m1" }] as never[],
+  };
+  const newerSnapshot = {
+    id: "t2",
+    cursor: 20,
+    content: 20,
+    messages: [{ id: "m1" }, { id: "m2" }] as never[],
+  };
+  cache2.remember(olderSnapshot);
+  cache2.remember(newerSnapshot);
+  assert.equal(cache2.history("t2"), newerSnapshot);
+  cache2.remember(olderSnapshot);
+  assert.equal(cache2.history("t2"), newerSnapshot);
 });
 
 test("COMMENTRY_BATCH notice matches the Commentry Executor skill contract", () => {

@@ -11,6 +11,7 @@ import {
   type ViewHost,
 } from "./threads.ts";
 import {
+  canResend,
   type LocalThreads,
   type Mode,
   ready,
@@ -109,6 +110,18 @@ export class ThreadsController {
         !this.local.drafts.has(thread.id) &&
         this.editingThreadId !== thread.id,
     );
+  }
+
+  private canResendThread(thread: Thread) {
+    return (
+      canResend(thread) &&
+      !this.local.drafts.has(thread.id) &&
+      this.editingThreadId !== thread.id
+    );
+  }
+
+  get canResendSelected() {
+    return this.selected !== undefined && this.canResendThread(this.selected);
   }
 
   draw = () => {
@@ -373,6 +386,21 @@ export class ThreadsController {
 
   private send(sendAll: boolean, mode: Mode) {
     const selected = this.selected;
+    if (!sendAll && selected && this.canResendThread(selected)) {
+      const { workspace, submit } = this.dependencies;
+      void this.mutate(async () => {
+        const submittedCount = await workspace.resend(
+          selected,
+          mode,
+          submit,
+          this.trackThread,
+        );
+        return submittedCount
+          ? `${submittedCount} resent to this Pi session; waiting for acknowledgement`
+          : "Nothing submitted. Use d for queued deliveries.";
+      });
+      return;
+    }
     const selectedIsEligible =
       selected !== undefined && this.eligible.includes(selected);
     const targets = sendAll
@@ -515,14 +543,14 @@ export class ThreadsController {
     }
     if (key === "d") {
       void this.mutate(async () => {
-        const submittedCount = await workspace.deliverQueued(
+        const submittedCount = await workspace.deliverSaved(
           selected,
           submit,
           this.trackThread,
         );
         return submittedCount
           ? "1 submitted to this Pi session"
-          : "No queued work for this thread";
+          : "No queued or sent delivery for this thread";
       });
       return;
     }

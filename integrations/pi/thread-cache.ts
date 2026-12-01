@@ -24,7 +24,14 @@ export class ThreadCache {
 
   remember(history: ThreadHistory) {
     const previous = this.histories.get(history.id);
-    if (previous && previous.content >= history.content) return;
+    if (
+      previous &&
+      (previous.content > history.content ||
+        (previous.content === history.content &&
+          previous.cursor >= history.cursor))
+    ) {
+      return;
+    }
     this.histories.delete(history.id);
     this.histories.set(history.id, history);
     if (this.histories.size > historyLimit) {

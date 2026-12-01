@@ -89,6 +89,10 @@ export function ready(thread: Thread) {
   return thread.unsent && thread.status === "open";
 }
 
+export function canResend(thread: Thread) {
+  return thread.status === "open" && thread.delivery?.state === "sent";
+}
+
 type Input = Record<string, unknown>;
 type Submit = (prompt: string, mode: Mode) => unknown;
 type BatchItem = {
@@ -211,15 +215,11 @@ export class Workspace {
       thread: Thread;
       messages: Message[];
       snapshot: number;
-    }>(
-      "inbox.thread",
-      { thread_id: thread.id, snapshot: thread.last_seq },
-      signal,
-    );
+    }>("inbox.thread", { thread_id: thread.id }, signal);
     return {
-      id: thread.id,
+      id: result.thread.id,
       cursor: result.snapshot,
-      content: result.thread.content_seq,
+      content: Math.min(result.thread.content_seq, result.snapshot),
       messages: result.messages,
     };
   }
@@ -320,6 +320,28 @@ export class Workspace {
     return submittedCount;
   }
 
+  async resend(
+    thread: Thread,
+    mode: Mode,
+    submit: Submit,
+    onSubmitted?: (id: string) => void,
+  ) {
+    if (!canResend(thread)) {
+      return 0;
+    }
+    const { items } = await this.write<{ items: DeliveryResult[] }>(
+      "deliveries.send",
+      {
+        ...scopeFilter(this.scope),
+        thread_id: thread.id,
+        include_drafts: false,
+        mode,
+        target_session: this.sessionID,
+      },
+    );
+    return this.notify(items, mode, submit, onSubmitted);
+  }
+
   async deliverQueued(
     thread: Thread,
     submit: Submit,
@@ -335,5 +357,16 @@ export class Workspace {
     );
     if (!items.length) return 0;
     return this.notify(items, items[0]!.mode, submit, onSubmitted);
+  }
+
+  async deliverSaved(
+    thread: Thread,
+    submit: Submit,
+    onSubmitted?: (id: string) => void,
+  ) {
+    if (thread.status === "open" && thread.delivery?.state === "sent") {
+      return this.resend(thread, thread.delivery.mode, submit, onSubmitted);
+    }
+    return this.deliverQueued(thread, submit, onSubmitted);
   }
 }
