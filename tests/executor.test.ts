@@ -1145,3 +1145,665 @@ test("deliveries.send scope batch reaches unsent thread past >25 already-sent op
     h.close();
   }
 });
+
+test("migration 0013 backfills snapshot_seq and deliveries.get keeps pinned inputs fixed across ack, cancel, and finish", async () => {
+  // Verify migration 0013 backfills snapshot_seq from updated_seq on pre-existing deliveries.
+  const migratedDb = database();
+  try {
+    migratedDb.sql.exec("PRAGMA foreign_keys=ON");
+    for (const file of loadMigrations((n) => n < "0013_")) {
+      migratedDb.sql.exec(file.content);
+    }
+    migratedDb.sql.exec("INSERT INTO projects VALUES ('p1','rk1','Proj',1000)");
+    migratedDb.sql.exec(
+      "INSERT INTO worktrees VALUES ('w1','p1','wk1','main',1000)",
+    );
+    migratedDb.sql.exec(
+      "INSERT INTO threads(id,project_id,worktree_id,title,status,author_kind,created_at) VALUES ('t1','p1','w1','Title','open','human',1000)",
+    );
+    migratedDb.sql.exec(
+      "INSERT INTO deliveries(id,thread_id,instructions,mode,state,generation,created_seq,updated_seq) VALUES ('d1','t1','Do work','queue','sent',1,4,7)",
+    );
+    for (const file of loadMigrations((n) => n >= "0013_")) {
+      migratedDb.sql.exec(file.content);
+    }
+    const backfilled = migratedDb.sql
+      .exec<{ snapshot_seq: number }>(
+        "SELECT snapshot_seq FROM deliveries WHERE id='d1'",
+      )
+      .one();
+    assert.equal(backfilled.snapshot_seq, 7);
+  } finally {
+    migratedDb.close();
+  }
+
+  const h = await setupHarness();
+  try {
+    const created = await h.call("threads.create", {
+      key: "snap-create",
+      checkout: checkoutA1,
+      title: "Pinned delivery",
+      body: "Initial instructions",
+      captures: [
+        { kind: "file", label: "a.ts", path: "src/a.ts", data: "const a = 1;" },
+      ],
+    });
+    const tid = created.thread.id;
+
+    // Dispatch delivery generation 1.
+    const sent = await h.call("deliveries.send", {
+      key: "snap-send-1",
+      thread_id: tid,
+      target_session: "pi:s1",
+    });
+    const deliveryId = sent.items[0].delivery_id;
+    const sendSeq = sent.cursor;
+
+    // Add a later human reply and capture AFTER send.
+    const laterReply = await h.call("threads.reply", {
+      key: "snap-later-reply",
+      thread_id: tid,
+      body: "Follow-up after send",
+      captures: [
+        { kind: "file", label: "b.ts", path: "src/b.ts", data: "const b = 2;" },
+      ],
+    });
+
+    const beforeAck = await h.call("deliveries.get", {
+      delivery_id: deliveryId,
+    });
+    assert.equal(beforeAck.delivery.snapshot_seq, sendSeq);
+    assert.equal(beforeAck.messages.length, 1);
+    assert.equal(beforeAck.captures.length, 1);
+
+    // Ack advances updated_seq, but MUST keep snapshot_seq and pinned inputs fixed!
+    const acked = await h.call("deliveries.ack", {
+      key: "snap-ack-1",
+      delivery_id: deliveryId,
+      generation: 1,
+    });
+    assert.ok(acked.cursor > laterReply.cursor);
+
+    const afterAck = await h.call("deliveries.get", {
+      delivery_id: deliveryId,
+    });
+    assert.equal(afterAck.delivery.updated_seq, acked.cursor);
+    assert.equal(afterAck.delivery.snapshot_seq, sendSeq);
+    assert.equal(afterAck.messages.length, 1);
+    assert.equal(afterAck.captures.length, 1);
+    assert.ok(
+      afterAck.messages.every(
+        (m: { id: string }) => m.id !== laterReply.message.id,
+      ),
+    );
+
+    // Finish advances updated_seq, but MUST keep snapshot_seq fixed!
+    const finished = await h.call("deliveries.finish", {
+      key: "snap-finish-1",
+      delivery_id: deliveryId,
+      generation: 1,
+      body: "Done with initial instructions",
+    });
+    const afterFinish = await h.call("deliveries.get", {
+      delivery_id: deliveryId,
+    });
+    assert.equal(afterFinish.delivery.updated_seq, finished.cursor);
+    assert.equal(afterFinish.delivery.snapshot_seq, sendSeq);
+    assert.equal(afterFinish.messages.length, 1);
+    assert.equal(afterFinish.captures.length, 1);
+
+    // Queue a new delivery, add a reply, then deliver_queued advances snapshot_seq;
+    // cancel afterwards keeps snapshot_seq fixed.
+    const queued = await h.call("deliveries.send", {
+      key: "snap-queue-2",
+      thread_id: tid,
+    });
+    const delivery2Id = queued.items[0].delivery_id;
+    await h.call("threads.reply", {
+      key: "snap-before-deliver-queued",
+      thread_id: tid,
+      body: "Added while queued",
+    });
+    const delivered = await h.call("deliveries.deliver_queued", {
+      key: "snap-deliver-queued",
+      delivery_id: delivery2Id,
+      target_session: "pi:s2",
+    });
+    const dispatch2Seq = delivered.cursor;
+    await h.call("threads.reply", {
+      key: "snap-after-deliver-queued",
+      thread_id: tid,
+      body: "Added after deliver_queued",
+    });
+    const canceled = await h.call("deliveries.cancel", {
+      key: "snap-cancel-2",
+      delivery_id: delivery2Id,
+    });
+    const afterCancel = await h.call("deliveries.get", {
+      delivery_id: delivery2Id,
+    });
+    assert.equal(afterCancel.delivery.updated_seq, canceled.cursor);
+    assert.equal(afterCancel.delivery.snapshot_seq, dispatch2Seq);
+    assert.equal(afterCancel.messages.length, 4);
+  } finally {
+    h.close();
+  }
+});
+
+test("inbox.thread returns snapshot-coherent content_seq and last_seq for older snapshots", async () => {
+  const h = await setupHarness();
+  try {
+    const created = await h.call("threads.create", {
+      key: "coherent-create",
+      checkout: checkoutA1,
+      title: "Coherent history",
+      body: "Message 1",
+    });
+    const tid = created.thread.id;
+    const seqAfterCreate = created.cursor;
+
+    const readChange = await h.call("threads.read_state", {
+      key: "coherent-unread",
+      thread_id: tid,
+      unread: true,
+    });
+    const seqAfterReadState = readChange.cursor;
+
+    const reply2 = await h.call("threads.reply", {
+      key: "coherent-reply-2",
+      thread_id: tid,
+      body: "Message 2",
+      captures: [{ kind: "text", label: "note", data: "extra" }],
+    });
+    const seqAfterReply2 = reply2.cursor;
+
+    // Older snapshot at create time returns 1 message and content_seq/last_seq from <= snapshot.
+    const snap1 = await h.call("inbox.thread", {
+      thread_id: tid,
+      snapshot: seqAfterCreate,
+    });
+    assert.equal(snap1.snapshot, seqAfterCreate);
+    assert.equal(snap1.messages.length, 1);
+    assert.equal(snap1.captures.length, 0);
+    assert.equal(snap1.thread.content_seq, seqAfterCreate);
+    assert.equal(snap1.thread.last_seq, seqAfterCreate);
+
+    // Snapshot after non-content read_state advances last_seq but keeps content_seq at Message 1.
+    const snap2 = await h.call("inbox.thread", {
+      thread_id: tid,
+      snapshot: seqAfterReadState,
+    });
+    assert.equal(snap2.messages.length, 1);
+    assert.equal(snap2.thread.content_seq, seqAfterCreate);
+    assert.equal(snap2.thread.last_seq, seqAfterReadState);
+
+    // Latest read returns both messages, capture, and the latest content_seq.
+    const latest = await h.call("inbox.thread", { thread_id: tid });
+    assert.equal(latest.messages.length, 2);
+    assert.equal(latest.captures.length, 1);
+    assert.equal(latest.thread.content_seq, seqAfterReply2);
+    assert.equal(latest.thread.last_seq, seqAfterReply2);
+  } finally {
+    h.close();
+  }
+});
+
+test("inbox.sync project scope returns worktree metadata when worktree_key is passed without filtering threads", async () => {
+  const h = await setupHarness();
+  try {
+    const tA1 = await h.call("threads.create", {
+      key: "proj-wt-a1",
+      checkout: checkoutA1,
+      title: "Alpha main thread",
+      body: "In main",
+    });
+    const tA2 = await h.call("threads.create", {
+      key: "proj-wt-a2",
+      checkout: checkoutA2,
+      title: "Alpha feat thread",
+      body: "In feat",
+    });
+
+    // scope: "project" with repo_key + worktree_key returns both threads AND worktree metadata.
+    const byRepo = await h.call("inbox.sync", {
+      scope: "project",
+      repo_key: checkoutA1.repo_key,
+      worktree_key: checkoutA1.worktree_key,
+    });
+    assert.equal(byRepo.project.id, tA1.project_id);
+    assert.equal(byRepo.worktree.id, tA1.worktree_id);
+    assert.equal(byRepo.worktree.worktree_key, checkoutA1.worktree_key);
+    assert.equal(byRepo.worktree.name, checkoutA1.worktree_name);
+    assert.deepEqual(
+      byRepo.threads.map((t: { id: string }) => t.id).sort(),
+      [tA1.thread.id, tA2.thread.id].sort(),
+    );
+
+    // scope: "project" with project_id + worktree_key also returns worktree metadata.
+    const byProjectId = await h.call("inbox.sync", {
+      scope: "project",
+      project_id: tA1.project_id,
+      worktree_key: checkoutA2.worktree_key,
+    });
+    assert.equal(byProjectId.worktree.id, tA2.worktree_id);
+    assert.equal(byProjectId.threads.length, 2);
+
+    // Unknown worktree_key in an existing project returns worktree: null and still lists all project threads.
+    const missingWorktree = await h.call("inbox.sync", {
+      scope: "project",
+      repo_key: checkoutA1.repo_key,
+      worktree_key: "wt-unprovisioned",
+    });
+    assert.equal(missingWorktree.project.id, tA1.project_id);
+    assert.equal(missingWorktree.worktree, null);
+    assert.equal(missingWorktree.threads.length, 2);
+  } finally {
+    h.close();
+  }
+});
+
+test("scope validation on worktree_id and explicit IDs, include_drafts on explicit sends, and explicit resend recovery", async () => {
+  const h = await setupHarness();
+  try {
+    const tA1 = await h.call("threads.create", {
+      key: "scope-a1",
+      checkout: checkoutA1,
+      title: "Alpha main",
+      body: "Check main",
+    });
+    const tA2 = await h.call("threads.create", {
+      key: "scope-a2",
+      checkout: checkoutA2,
+      title: "Alpha feat",
+      body: "Check feat",
+    });
+    const tB1 = await h.call("threads.create", {
+      key: "scope-b1",
+      checkout: checkoutB1,
+      title: "Beta main",
+      body: "Check beta",
+    });
+    const draftA1 = await h.call("threads.create", {
+      key: "scope-draft-a1",
+      checkout: checkoutA1,
+      title: "Alpha draft",
+      body: "Draft text",
+      draft: true,
+    });
+
+    // resolveScope rejects mismatched worktree_id with repo_key or project_id.
+    await assert.rejects(
+      h.call("inbox.sync", {
+        repo_key: checkoutA1.repo_key,
+        worktree_id: tB1.worktree_id,
+      }),
+      /worktree does not belong to project/,
+    );
+    await assert.rejects(
+      h.call("inbox.sync", {
+        project_id: tA1.project_id,
+        worktree_id: tB1.worktree_id,
+      }),
+      /worktree does not belong to project/,
+    );
+
+    // deliveries.send rejects out-of-scope explicit thread_id and thread_ids atomically.
+    await assert.rejects(
+      h.call("deliveries.send", {
+        key: "send-oos-single",
+        repo_key: checkoutA1.repo_key,
+        worktree_key: checkoutA1.worktree_key,
+        thread_id: tB1.thread.id,
+        target_session: "pi:s1",
+      }),
+      /outside scope/,
+    );
+    await assert.rejects(
+      h.call("deliveries.send", {
+        key: "send-oos-sibling",
+        repo_key: checkoutA1.repo_key,
+        worktree_key: checkoutA1.worktree_key,
+        thread_id: tA2.thread.id,
+        target_session: "pi:s1",
+      }),
+      /outside scope/,
+    );
+    await assert.rejects(
+      h.call("deliveries.send", {
+        key: "send-oos-batch",
+        repo_key: checkoutA1.repo_key,
+        worktree_key: checkoutA1.worktree_key,
+        thread_ids: [tA1.thread.id, tB1.thread.id],
+        target_session: "pi:s1",
+      }),
+      /outside scope/,
+    );
+    // Atomic rollback: tA1 was NOT dispatched when tB1 failed scope check.
+    const tA1AfterRejectedBatch = await h.call("inbox.thread", {
+      thread_id: tA1.thread.id,
+    });
+    assert.equal(tA1AfterRejectedBatch.thread.delivery, null);
+
+    // include_drafts: false skips explicit draft thread_id and thread_ids without promoting draft.
+    const skippedSingleDraft = await h.call("deliveries.send", {
+      key: "send-skip-draft-single",
+      repo_key: checkoutA1.repo_key,
+      worktree_key: checkoutA1.worktree_key,
+      thread_id: draftA1.thread.id,
+      include_drafts: false,
+      target_session: "pi:s1",
+    });
+    assert.deepEqual(skippedSingleDraft.items, []);
+    assert.deepEqual(skippedSingleDraft.skipped_thread_ids, [
+      draftA1.thread.id,
+    ]);
+    assert.equal(
+      (await h.call("inbox.thread", { thread_id: draftA1.thread.id })).thread
+        .status,
+      "draft",
+    );
+
+    const skippedBatchDraft = await h.call("deliveries.send", {
+      key: "send-skip-draft-batch",
+      repo_key: checkoutA1.repo_key,
+      worktree_key: checkoutA1.worktree_key,
+      thread_ids: [tA1.thread.id, draftA1.thread.id],
+      include_drafts: false,
+      target_session: "pi:s1",
+    });
+    assert.equal(skippedBatchDraft.items.length, 1);
+    assert.equal(skippedBatchDraft.items[0].thread_id, tA1.thread.id);
+    assert.equal(skippedBatchDraft.items[0].generation, 1);
+    assert.deepEqual(skippedBatchDraft.skipped_thread_ids, [draftA1.thread.id]);
+    assert.equal(
+      (await h.call("inbox.thread", { thread_id: draftA1.thread.id })).thread
+        .status,
+      "draft",
+    );
+
+    // Explicit resend of open thread with active sent delivery (unsent === false) bumps generation.
+    const tA1Sent = await h.call("inbox.thread", { thread_id: tA1.thread.id });
+    assert.equal(tA1Sent.thread.unsent, false);
+    assert.equal(tA1Sent.thread.delivery.state, "sent");
+
+    // Scope-wide implicit send still skips already-sent threads (unsent = 0).
+    const implicitSend = await h.call("deliveries.send", {
+      key: "implicit-send-none",
+      repo_key: checkoutA1.repo_key,
+      worktree_key: checkoutA1.worktree_key,
+      include_drafts: false,
+      target_session: "pi:s1",
+    });
+    assert.deepEqual(implicitSend.items, []);
+
+    // Explicit thread_id resend recovers from failed local submission.
+    const resentSent = await h.call("deliveries.send", {
+      key: "explicit-resend-sent",
+      repo_key: checkoutA1.repo_key,
+      worktree_key: checkoutA1.worktree_key,
+      thread_id: tA1.thread.id,
+      target_session: "pi:s2",
+      mode: "steer",
+    });
+    assert.equal(resentSent.items.length, 1);
+    assert.equal(
+      resentSent.items[0].delivery_id,
+      skippedBatchDraft.items[0].delivery_id,
+    );
+    assert.equal(resentSent.items[0].generation, 2);
+    assert.equal(resentSent.items[0].state, "sent");
+    assert.equal(resentSent.items[0].mode, "steer");
+    assert.equal(resentSent.items[0].target_session, "pi:s2");
+
+    // Ack -> working, then explicit thread_ids resend also bumps generation and updates snapshot_seq.
+    await h.call("deliveries.ack", {
+      key: "ack-before-resend",
+      delivery_id: resentSent.items[0].delivery_id,
+      generation: 2,
+    });
+    const resentWorking = await h.call("deliveries.send", {
+      key: "explicit-resend-working",
+      repo_key: checkoutA1.repo_key,
+      worktree_key: checkoutA1.worktree_key,
+      thread_ids: [tA1.thread.id],
+      target_session: "pi:s3",
+    });
+    assert.equal(resentWorking.items.length, 1);
+    assert.equal(resentWorking.items[0].generation, 3);
+    assert.equal(resentWorking.items[0].state, "sent");
+    const afterResendGet = await h.call("deliveries.get", {
+      delivery_id: resentWorking.items[0].delivery_id,
+    });
+    assert.equal(afterResendGet.delivery.snapshot_seq, resentWorking.cursor);
+
+    // deliveries.deliver_queued rejects out-of-scope explicit thread_id and delivery_id.
+    const queuedB = await h.call("deliveries.send", {
+      key: "queue-b1",
+      thread_id: tB1.thread.id,
+    });
+    await assert.rejects(
+      h.call("deliveries.deliver_queued", {
+        key: "dq-oos-thread",
+        repo_key: checkoutA1.repo_key,
+        worktree_key: checkoutA1.worktree_key,
+        thread_id: tB1.thread.id,
+        target_session: "pi:s1",
+      }),
+      /outside scope/,
+    );
+    await assert.rejects(
+      h.call("deliveries.deliver_queued", {
+        key: "dq-oos-delivery",
+        repo_key: checkoutA1.repo_key,
+        worktree_key: checkoutA1.worktree_key,
+        delivery_id: queuedB.items[0].delivery_id,
+        target_session: "pi:s1",
+      }),
+      /outside scope/,
+    );
+    // In-scope deliver_queued succeeds.
+    const deliveredB = await h.call("deliveries.deliver_queued", {
+      key: "dq-in-scope",
+      repo_key: checkoutB1.repo_key,
+      worktree_key: checkoutB1.worktree_key,
+      delivery_id: queuedB.items[0].delivery_id,
+      target_session: "pi:beta",
+    });
+    assert.equal(deliveredB.items.length, 1);
+    assert.equal(deliveredB.items[0].generation, 2);
+  } finally {
+    h.close();
+  }
+});
+
+test("deliveries.cancel enforces optional generation fence", async () => {
+  const h = await setupHarness();
+  try {
+    const created = await h.call("threads.create", {
+      key: "cancel-fence-create",
+      checkout: checkoutA1,
+      title: "Cancel fence",
+      body: "Queue me",
+    });
+    const tid = created.thread.id;
+
+    // Queue generation 1, then overwrite with generation 2 (still queued).
+    const q1 = await h.call("deliveries.send", {
+      key: "cancel-fence-q1",
+      thread_id: tid,
+    });
+    const q2 = await h.call("deliveries.send", {
+      key: "cancel-fence-q2",
+      thread_id: tid,
+    });
+    assert.equal(q1.items[0].delivery_id, q2.items[0].delivery_id);
+    assert.equal(q2.items[0].generation, 2);
+
+    // Stale generation 1 cancel is rejected for both delivery_id and thread_id.
+    await assert.rejects(
+      h.call("deliveries.cancel", {
+        key: "cancel-stale-by-delivery",
+        delivery_id: q1.items[0].delivery_id,
+        generation: 1,
+        queued_only: true,
+      }),
+      /stale delivery generation/,
+    );
+    await assert.rejects(
+      h.call("deliveries.cancel", {
+        key: "cancel-stale-by-thread",
+        thread_id: tid,
+        generation: 1,
+        queued_only: true,
+      }),
+      /stale delivery generation/,
+    );
+
+    // Matching generation 2 cancel succeeds.
+    const canceled = await h.call("deliveries.cancel", {
+      key: "cancel-current",
+      delivery_id: q2.items[0].delivery_id,
+      generation: 2,
+      queued_only: true,
+    });
+    assert.equal(canceled.delivery_id, q2.items[0].delivery_id);
+    assert.equal(
+      (await h.call("inbox.thread", { thread_id: tid })).thread.delivery,
+      null,
+    );
+  } finally {
+    h.close();
+  }
+});
+
+test("capture provenance rejects non-object JSON values on write and reads back cleanly", async () => {
+  const h = await setupHarness();
+  try {
+    const invalidProvenances: unknown[] = [
+      ["value"],
+      "origin",
+      42,
+      true,
+      false,
+      null,
+    ];
+    for (let i = 0; i < invalidProvenances.length; i++) {
+      await assert.rejects(
+        h.call("threads.create", {
+          key: `bad-prov-create-${i}`,
+          checkout: checkoutA1,
+          title: "Bad provenance",
+          captures: [
+            {
+              kind: "text",
+              label: "note",
+              data: "hello",
+              provenance: invalidProvenances[i],
+            },
+          ],
+        }),
+      );
+    }
+
+    const valid = await h.call("threads.create", {
+      key: "good-prov-create",
+      checkout: checkoutA1,
+      title: "Good provenance",
+      body: "Inspect",
+      captures: [
+        {
+          kind: "file",
+          label: "src/x.ts",
+          path: "src/x.ts",
+          data: "export const x = 1;",
+          provenance: {},
+        },
+      ],
+    });
+    await assert.rejects(
+      h.call("threads.reply", {
+        key: "bad-prov-reply",
+        thread_id: valid.thread.id,
+        body: "Reply with bad provenance",
+        captures: [
+          { kind: "text", label: "bad", data: "hi", provenance: ["arr"] },
+        ],
+      }),
+    );
+
+    const loaded = await h.call("inbox.thread", { thread_id: valid.thread.id });
+    assert.deepEqual(loaded.captures[0].provenance, {});
+  } finally {
+    h.close();
+  }
+});
+
+test("per-thread capture byte cap enforces 4 MiB limit across existing and incoming captures", async () => {
+  const h = await setupHarness();
+  try {
+    const chunk256KiB = "a".repeat(256 * 1024);
+    // 15 captures * 256 KiB = 3.75 MiB succeeds on create.
+    const created = await h.call("threads.create", {
+      key: "cap-limit-create",
+      checkout: checkoutA1,
+      title: "Large captures",
+      body: "Initial batch",
+      captures: Array.from({ length: 15 }, (_, index) => ({
+        kind: "text" as const,
+        label: `chunk-${index}`,
+        data: chunk256KiB,
+      })),
+    });
+    const tid = created.thread.id;
+
+    // Reply adding 2 * 256 KiB (= 4.25 MiB total) is rejected atomically.
+    await assert.rejects(
+      h.call("threads.reply", {
+        key: "cap-limit-over-2",
+        thread_id: tid,
+        body: "Too many captures",
+        captures: [
+          { kind: "text", label: "over-1", data: chunk256KiB },
+          { kind: "text", label: "over-2", data: chunk256KiB },
+        ],
+      }),
+      /4 MiB limit/,
+    );
+    // Verify rollback: rejected reply left message and capture counts unchanged.
+    const afterReject = await h.call("inbox.thread", { thread_id: tid });
+    assert.equal(afterReject.messages.length, 1);
+    assert.equal(afterReject.captures.length, 15);
+
+    // Reply adding 1 * 256 KiB reaches exact 4 MiB cap and succeeds.
+    await h.call("threads.reply", {
+      key: "cap-limit-exact",
+      thread_id: tid,
+      body: "Exactly 4 MiB",
+      captures: [{ kind: "text", label: "chunk-15", data: chunk256KiB }],
+    });
+
+    // Adding even 1 more byte of capture data fails.
+    await assert.rejects(
+      h.call("threads.reply", {
+        key: "cap-limit-plus-1",
+        thread_id: tid,
+        body: "One byte over",
+        captures: [{ kind: "text", label: "tiny", data: "x" }],
+      }),
+      /4 MiB limit/,
+    );
+
+    // Plain text reply without captures still succeeds on a thread at the 4 MiB capture cap.
+    const textOnlyReply = await h.call("threads.reply", {
+      key: "cap-limit-text-only",
+      thread_id: tid,
+      body: "No capture reply still works",
+    });
+    assert.equal(textOnlyReply.message.body, "No capture reply still works");
+    const finalRead = await h.call("inbox.thread", { thread_id: tid });
+    assert.equal(finalRead.captures.length, 16);
+    assert.equal(finalRead.messages.length, 3);
+  } finally {
+    h.close();
+  }
+});

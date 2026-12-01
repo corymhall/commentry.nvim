@@ -19,12 +19,25 @@ function sendSingleDelivery(
   targetSession: string | null,
   instructionsOverride?: string,
 ) {
+  const openDelivery = core.queryFirst<{
+    id: string;
+    generation: number;
+    instructions: string;
+    trigger_message_id: string | null;
+  }>(
+    tx,
+    "SELECT id,generation,instructions,trigger_message_id FROM deliveries WHERE thread_id=? AND state IN ('queued','sent','working') LIMIT 1",
+    thread.id,
+  );
   const latestHumanMessage = core.queryFirst<{ id: string; body: string }>(
     tx,
     "SELECT id,body FROM messages WHERE thread_id=? AND author_kind='human' ORDER BY seq DESC LIMIT 1",
     thread.id,
   );
-  const instructions = instructionsOverride ?? latestHumanMessage?.body;
+  const instructions =
+    instructionsOverride ??
+    latestHumanMessage?.body ??
+    openDelivery?.instructions;
   if (!instructions) {
     return null;
   }
@@ -35,12 +48,6 @@ function sendSingleDelivery(
   }
 
   const nextState = targetSession ? ("sent" as const) : ("queued" as const);
-  const openDelivery = core.queryFirst<{ id: string; generation: number }>(
-    tx,
-    "SELECT id,generation FROM deliveries WHERE thread_id=? AND state IN ('queued','sent','working') LIMIT 1",
-    thread.id,
-  );
-
   const deliveryId = openDelivery?.id ?? core.generateId();
   const seq = core.appendChange(
     tx,
@@ -61,19 +68,24 @@ function sendSingleDelivery(
     nextGeneration = (previousMax?.max_generation ?? 0) + 1;
   }
 
+  const triggerMessageId =
+    latestHumanMessage?.id ?? openDelivery?.trigger_message_id ?? null;
+
   tx.exec(
-    `INSERT INTO deliveries(id,thread_id,trigger_message_id,instructions,mode,state,generation,target_session,created_seq,updated_seq)
-     VALUES (?,?,?,?,?,?,?,?,?,?)
+    `INSERT INTO deliveries(id,thread_id,trigger_message_id,instructions,mode,state,generation,target_session,created_seq,updated_seq,snapshot_seq)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?)
      ON CONFLICT(id) DO UPDATE SET trigger_message_id=excluded.trigger_message_id,instructions=excluded.instructions,
-       mode=excluded.mode,state=excluded.state,generation=excluded.generation,target_session=excluded.target_session,updated_seq=excluded.updated_seq`,
+       mode=excluded.mode,state=excluded.state,generation=excluded.generation,target_session=excluded.target_session,
+       updated_seq=excluded.updated_seq,snapshot_seq=excluded.snapshot_seq`,
     deliveryId,
     thread.id,
-    latestHumanMessage?.id ?? null,
+    triggerMessageId,
     instructions,
     mode,
     nextState,
     nextGeneration,
     targetSession,
+    seq,
     seq,
     seq,
   );
@@ -139,13 +151,26 @@ export async function deliveriesSend(sql: Sql, input: ToolInput<"send">) {
   );
 
   return core.runIdempotentWrite(sql, "deliveries.send", input, (tx) => {
+    const scope = core.resolveScope(tx, input);
     const items: NonNullable<ReturnType<typeof sendSingleDelivery>>[] = [];
     const skippedThreadIds: string[] = [];
 
     if (input.thread_id) {
+      const thread = core.requireThread(tx, input.thread_id);
+      core.assertCondition(
+        core.matchesScope(scope, thread),
+        "thread is outside scope",
+      );
+      if (input.include_drafts === false && thread.status === "draft") {
+        return {
+          items,
+          skipped_thread_ids: [thread.id],
+          cursor: core.currentChangeSeq(tx),
+        };
+      }
       const sentDelivery = sendSingleDelivery(
         tx,
-        core.requireThread(tx, input.thread_id),
+        thread,
         mode,
         targetSession,
         input.instructions,
@@ -158,7 +183,7 @@ export async function deliveriesSend(sql: Sql, input: ToolInput<"send">) {
       };
     }
 
-    let threadIds: readonly string[];
+    let threads: core.ThreadSummary[];
     if (input.thread_ids) {
       const uniqueThreadIds = new Set(input.thread_ids);
       core.assertCondition(
@@ -167,15 +192,21 @@ export async function deliveriesSend(sql: Sql, input: ToolInput<"send">) {
           uniqueThreadIds.size === input.thread_ids.length,
         "thread_ids requires 1 to 25 distinct IDs",
       );
-      threadIds = input.thread_ids;
+      threads = input.thread_ids.map((threadId) => {
+        const thread = core.requireThread(tx, threadId);
+        core.assertCondition(
+          core.matchesScope(scope, thread),
+          "thread is outside scope",
+        );
+        return thread;
+      });
     } else {
-      const scope = core.resolveScope(tx, input);
       const statusFilter =
         input.include_drafts === false
           ? "t.status='open'"
           : "t.status IN ('open','draft')";
 
-      threadIds = scope.empty
+      threads = scope.empty
         ? []
         : core
             .queryAll<{ id: string }>(
@@ -183,20 +214,19 @@ export async function deliveriesSend(sql: Sql, input: ToolInput<"send">) {
               `SELECT t.id FROM (${core.THREAD_SELECT_SQL}) t WHERE ${statusFilter}${scope.where("t")} AND t.unsent=1 ORDER BY t.created_at ASC, t.id ASC LIMIT 25`,
               ...scope.args,
             )
-            .map((row) => row.id);
+            .map((row) => core.requireThread(tx, row.id));
     }
 
-    for (const threadId of threadIds) {
-      const sentDelivery = sendSingleDelivery(
-        tx,
-        core.requireThread(tx, threadId),
-        mode,
-        targetSession,
-      );
+    for (const thread of threads) {
+      if (input.include_drafts === false && thread.status === "draft") {
+        skippedThreadIds.push(thread.id);
+        continue;
+      }
+      const sentDelivery = sendSingleDelivery(tx, thread, mode, targetSession);
       if (sentDelivery) {
         items.push(sentDelivery);
       } else {
-        skippedThreadIds.push(threadId);
+        skippedThreadIds.push(thread.id);
       }
     }
 
@@ -220,25 +250,62 @@ export async function deliveriesDeliverQueued(
   if (input.mode !== undefined) {
     parseDeliveryMode(input.mode);
   }
+  core.assertCondition(
+    !(input.delivery_id && input.thread_id),
+    "specify delivery_id or thread_id, not both",
+  );
 
   return core.runIdempotentWrite(
     sql,
     "deliveries.deliver_queued",
     input,
     (tx) => {
-      let whereClause = "d.state='queued' AND t.status<>'discarded'";
-      const queryParams: string[] = [];
+      const scope = core.resolveScope(tx, input);
+
+      if (input.delivery_id) {
+        const candidate = core.queryFirst<{
+          id: string;
+          project_id: string;
+          worktree_id: string | null;
+        }>(
+          tx,
+          "SELECT t.id,t.project_id,t.worktree_id FROM deliveries d JOIN threads t ON t.id=d.thread_id WHERE d.id=? AND t.status<>'discarded'",
+          input.delivery_id,
+        );
+        if (candidate) {
+          core.assertCondition(
+            core.matchesScope(scope, candidate),
+            "delivery is outside scope",
+          );
+        }
+      } else if (input.thread_id) {
+        const candidate = core.queryFirst<{
+          id: string;
+          project_id: string;
+          worktree_id: string | null;
+        }>(
+          tx,
+          "SELECT id,project_id,worktree_id FROM threads WHERE id=? AND status<>'discarded'",
+          input.thread_id,
+        );
+        if (candidate) {
+          core.assertCondition(
+            core.matchesScope(scope, candidate),
+            "thread is outside scope",
+          );
+        }
+      }
+
+      if (scope.empty) {
+        return { items: [], cursor: core.currentChangeSeq(tx) };
+      }
+
+      let whereClause = `d.state='queued' AND t.status<>'discarded'${scope.where("t")}`;
+      const queryParams: string[] = [...scope.args];
 
       if (input.delivery_id || input.thread_id) {
         whereClause += input.delivery_id ? " AND d.id=?" : " AND d.thread_id=?";
         queryParams.push((input.delivery_id ?? input.thread_id)!);
-      } else {
-        const scope = core.resolveScope(tx, input);
-        if (scope.empty) {
-          return { items: [], cursor: core.currentChangeSeq(tx) };
-        }
-        whereClause += scope.where("t");
-        queryParams.push(...scope.args);
       }
 
       const queuedDeliveries = core.queryAll(
@@ -260,10 +327,11 @@ export async function deliveriesDeliverQueued(
         });
 
         tx.exec(
-          "UPDATE deliveries SET state='sent',generation=?,mode=?,target_session=?,updated_seq=? WHERE id=?",
+          "UPDATE deliveries SET state='sent',generation=?,mode=?,target_session=?,updated_seq=?,snapshot_seq=? WHERE id=?",
           nextGeneration,
           mode,
           targetSession,
+          seq,
           seq,
           deliveryId,
         );
@@ -288,6 +356,14 @@ export async function deliveriesCancel(sql: Sql, input: ToolInput<"cancel">) {
     Boolean(input.delivery_id) !== Boolean(input.thread_id),
     "specify delivery_id or thread_id",
   );
+  if (input.generation !== undefined) {
+    core.requireInteger(
+      input.generation,
+      1,
+      Number.MAX_SAFE_INTEGER,
+      "generation",
+    );
+  }
 
   return core.runIdempotentWrite(sql, "deliveries.cancel", input, (tx) => {
     const delivery = core.queryFirst(
@@ -304,6 +380,13 @@ export async function deliveriesCancel(sql: Sql, input: ToolInput<"cancel">) {
         delivery.state === "working",
       "delivery is not open",
     );
+
+    if (input.generation !== undefined) {
+      core.assertCondition(
+        delivery.generation === input.generation,
+        "stale delivery generation",
+      );
+    }
 
     if (input.queued_only) {
       core.assertCondition(
@@ -340,10 +423,10 @@ export function deliveriesGet(sql: SqlReader, input: ToolInput<"get">) {
   core.assertCondition(delivery, "unknown delivery");
 
   const thread = core.requireThread(sql, delivery.thread_id as string);
-  const snapshotSeq = delivery.updated_seq as number;
+  const snapshotSeq = (delivery.snapshot_seq ?? delivery.updated_seq) as number;
 
   return {
-    delivery,
+    delivery: { ...delivery, snapshot_seq: snapshotSeq },
     thread,
     messages: core.readThreadMessages(sql, thread.id, snapshotSeq),
     captures: captures.readThreadCaptures(sql, thread.id, snapshotSeq),

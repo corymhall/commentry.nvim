@@ -6,6 +6,9 @@ import * as core from "./core.js";
 const PATH_CHANGE_KINDS =
   "'thread.created','thread.edited','thread.discarded','thread.resolved','thread.reopened','message.created','capture.created','delivery.queued','delivery.sent','delivery.working','delivery.completed','delivery.canceled'";
 
+const CONTENT_CHANGE_KINDS =
+  "'thread.created','thread.edited','message.created','capture.created','delivery.completed'";
+
 export function inboxSync(sql: SqlReader, input: ToolInput<"sync">) {
   const scope = core.resolveScope(sql, input);
   const currentSeq = core.currentChangeSeq(sql);
@@ -106,7 +109,12 @@ export function inboxSync(sql: SqlReader, input: ToolInput<"sync">) {
 
   const scopePayload =
     scope.kind === "project"
-      ? { project: scope.project }
+      ? {
+          project: scope.project,
+          ...(input.worktree_key !== undefined
+            ? { worktree: scope.worktree }
+            : {}),
+        }
       : scope.kind === "worktree"
         ? { project: scope.project, worktree: scope.worktree }
         : {
@@ -135,12 +143,38 @@ export function inboxThread(sql: SqlReader, input: ToolInput<"thread">) {
     currentSeq,
     "snapshot",
   );
-  const thread = core.requireThread(sql, input.thread_id);
+  let thread = core.requireThread(sql, input.thread_id);
+  const messages = core.readThreadMessages(sql, thread.id, snapshotSeq);
+  const threadCaptures = captures.readThreadCaptures(
+    sql,
+    thread.id,
+    snapshotSeq,
+  );
+
+  if (snapshotSeq < currentSeq) {
+    const snapshotSeqs = core.queryFirst<{
+      last_seq: number | null;
+      content_seq: number | null;
+    }>(
+      sql,
+      `SELECT MAX(seq) AS last_seq,
+         MAX(CASE WHEN kind IN (${CONTENT_CHANGE_KINDS}) THEN seq ELSE NULL END) AS content_seq
+       FROM changes
+       WHERE thread_id=? AND seq<=?`,
+      thread.id,
+      snapshotSeq,
+    );
+    thread = {
+      ...thread,
+      last_seq: snapshotSeqs?.last_seq ?? 0,
+      content_seq: snapshotSeqs?.content_seq ?? 0,
+    };
+  }
 
   return {
     thread,
-    messages: core.readThreadMessages(sql, thread.id, snapshotSeq),
-    captures: captures.readThreadCaptures(sql, thread.id, snapshotSeq),
+    messages,
+    captures: threadCaptures,
     snapshot: snapshotSeq,
   };
 }

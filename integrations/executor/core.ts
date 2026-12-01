@@ -47,6 +47,10 @@ function utf8Bytes(value: string) {
   return new TextEncoder().encode(value);
 }
 
+export function utf8ByteLength(value: string): number {
+  return utf8Bytes(value).length;
+}
+
 export function generateId(): string {
   return crypto.randomUUID();
 }
@@ -328,20 +332,28 @@ export function resolveScope(sql: SqlReader, input: ScopeInput): ResolvedScope {
         "SELECT * FROM worktrees WHERE id=?",
         input.worktree_id,
       ) ?? null;
-    assertCondition(
-      worktree &&
-        (!input.project_id || worktree.project_id === input.project_id),
-      "unknown worktree",
-    );
+    assertCondition(worktree, "unknown worktree");
     project = queryFirst(
       sql,
       "SELECT * FROM projects WHERE id=?",
       worktree.project_id as string,
     )!;
+    if (input.project_id) {
+      assertCondition(
+        project.id === input.project_id,
+        "worktree does not belong to project",
+      );
+    }
+    if (input.repo_key) {
+      assertCondition(
+        project.repo_key === input.repo_key,
+        "worktree does not belong to project",
+      );
+    }
   } else {
     assertCondition(
       hasProjectFilter &&
-        (kind === "project" ? !hasWorktreeFilter : Boolean(input.worktree_key)),
+        (kind === "project" ? !input.worktree_id : Boolean(input.worktree_key)),
       "invalid scope filters",
     );
     project =
@@ -357,13 +369,13 @@ export function resolveScope(sql: SqlReader, input: ScopeInput): ResolvedScope {
       assertCondition(project, "unknown project");
     }
 
-    if (kind === "worktree" && project) {
+    if (project && input.worktree_key) {
       worktree =
         queryFirst(
           sql,
           "SELECT * FROM worktrees WHERE project_id=? AND worktree_key=?",
           project.id as string,
-          input.worktree_key!,
+          input.worktree_key,
         ) ?? null;
     }
   }
@@ -388,6 +400,22 @@ export function resolveScope(sql: SqlReader, input: ScopeInput): ResolvedScope {
         ? ` AND ${tableAlias}.project_id=?`
         : ` AND ${tableAlias}.project_id=? AND ${tableAlias}.worktree_id=?`,
   };
+}
+
+export function matchesScope(scope: ResolvedScope, thread: ThreadRef): boolean {
+  if (scope.kind === "all") {
+    return true;
+  }
+  if (scope.empty || !scope.project) {
+    return false;
+  }
+  if (thread.project_id !== scope.project.id) {
+    return false;
+  }
+  if (scope.kind === "worktree") {
+    return Boolean(scope.worktree && thread.worktree_id === scope.worktree.id);
+  }
+  return true;
 }
 
 export function insertMessage(

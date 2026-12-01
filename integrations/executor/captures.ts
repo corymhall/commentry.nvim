@@ -5,11 +5,15 @@ import {
   assertCondition,
   generateId,
   queryAll,
+  queryFirst,
   requireInteger,
   requireText,
   sha256Hex,
+  utf8ByteLength,
   type ThreadRef,
 } from "./core.js";
+
+export const MAX_THREAD_CAPTURE_BYTES = 4 * 1024 * 1024;
 
 export type PreparedCapture = Awaited<
   ReturnType<typeof prepareCaptures>
@@ -91,15 +95,27 @@ export async function prepareCaptures(captures: readonly CaptureInput[] = []) {
         );
       }
 
-      const provenanceJson = capture.provenance
-        ? requireText(JSON.stringify(capture.provenance), 4096, "provenance")
-        : null;
+      let provenanceJson: string | null = null;
+      if (capture.provenance !== undefined) {
+        assertCondition(
+          typeof capture.provenance === "object" &&
+            capture.provenance !== null &&
+            !Array.isArray(capture.provenance),
+          "invalid provenance",
+        );
+        provenanceJson = requireText(
+          JSON.stringify(capture.provenance),
+          4096,
+          "provenance",
+        );
+      }
 
       return {
         ...capture,
         label,
         media_type: mediaType,
         encoding,
+        byte_length: utf8ByteLength(capture.data),
         digest: await sha256Hex(`${encoding}\0${capture.data}`),
         provenance_json: provenanceJson,
       };
@@ -113,6 +129,27 @@ export function insertCaptures(
   captures: readonly PreparedCapture[],
   timestamp: number,
 ): string[] {
+  if (captures.length === 0) {
+    return [];
+  }
+
+  const existingBytes =
+    queryFirst<{ total_bytes: number }>(
+      tx,
+      "SELECT COALESCE(SUM(length(CAST(b.data AS BLOB))), 0) AS total_bytes FROM captures c JOIN blobs b ON b.digest=c.digest WHERE c.thread_id=?",
+      thread.id,
+    )?.total_bytes ?? 0;
+
+  let incomingBytes = 0;
+  for (const capture of captures) {
+    incomingBytes += capture.byte_length;
+  }
+
+  assertCondition(
+    existingBytes + incomingBytes <= MAX_THREAD_CAPTURE_BYTES,
+    "thread captures exceed 4 MiB limit",
+  );
+
   return captures.map((capture) => {
     tx.exec(
       "INSERT INTO blobs VALUES (?,?,?) ON CONFLICT(digest) DO NOTHING",
