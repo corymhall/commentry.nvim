@@ -1,0 +1,1087 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { createAppHandler, hostContext } from "apps/host";
+import app from "../integrations/executor/index.ts";
+import { database } from "./executor_sql.ts";
+
+const migrationsDir = new URL(
+  "../integrations/executor/migrations/",
+  import.meta.url,
+);
+
+function loadMigrations(filter?: (name: string) => boolean) {
+  return readdirSync(migrationsDir)
+    .filter((name) => name.endsWith(".sql") && (!filter || filter(name)))
+    .sort()
+    .map((name) => ({
+      path: "migrations/" + name,
+      content: readFileSync(new URL(name, migrationsDir), "utf8"),
+    }));
+}
+
+async function setupHarness() {
+  const db = database();
+  db.sql.exec("PRAGMA foreign_keys=ON");
+  const files = loadMigrations();
+  const dispatch = createAppHandler(app);
+  async function invoke(input: unknown) {
+    const response = await dispatch(
+      new Request("https://executor.invalid/", {
+        method: "POST",
+        body: JSON.stringify(input),
+      }),
+      { ...hostContext({ app: {}, user: {} }), storage: db.storage, files },
+    );
+    const body = await response.json();
+    if (!response.ok || !body.ok) {
+      throw new Error(body.error?.message || JSON.stringify(body));
+    }
+    return body.value;
+  }
+  await invoke({ operation: "migrate" });
+  const call = (tool: string, input: Record<string, unknown> = {}) =>
+    invoke({ operation: "call", tool, input });
+  return { db, invoke, call, close: () => db.close() };
+}
+
+const checkoutA1 = {
+  repo_key: "repo-alpha-hash",
+  worktree_key: "wt-alpha-main",
+  name: "alpha",
+  worktree_name: "main",
+};
+const checkoutA2 = {
+  repo_key: "repo-alpha-hash",
+  worktree_key: "wt-alpha-feat",
+  name: "alpha",
+  worktree_name: "feat",
+};
+const checkoutB1 = {
+  repo_key: "repo-beta-hash",
+  worktree_key: "wt-beta-main",
+  name: "beta",
+};
+
+test("migration 0012 drops all v2 tables with populated rows and creates 9 STRICT tables", () => {
+  const db = database();
+  try {
+    db.sql.exec("PRAGMA foreign_keys=ON");
+    for (const file of loadMigrations((n) => n < "0012_")) {
+      db.sql.exec(file.content);
+    }
+    db.sql.exec("INSERT INTO v2_workspaces VALUES ('ws1','Legacy')");
+    db.sql.exec(
+      "INSERT INTO v2_members VALUES ('ws1','m1','fp1','Owner','person','owner',1)",
+    );
+    db.sql.exec("INSERT INTO v2_projects VALUES ('ws1','p1','Legacy Proj')");
+    db.sql.exec("INSERT INTO v2_repo_projects VALUES ('ws1','rk1','p1')");
+    db.sql.exec("INSERT INTO v2_worktrees VALUES ('ws1','p1','wt1')");
+    db.sql.exec(
+      "INSERT INTO v2_threads(workspace_id,id,project_id,worktree_id,actor_id,title,resolved,last_change) VALUES ('ws1','t1','p1','wt1','m1','Old',0,1)",
+    );
+    db.sql.exec(
+      "INSERT INTO v2_changes(workspace_id,actor_id,kind,record_id,thread_id,attention,at) VALUES ('ws1','m1','thread.created','t1','t1',1,1000)",
+    );
+    db.sql.exec(
+      "INSERT INTO v2_receipts VALUES ('ws1','m1','k1','h1','{}',9999999999999)",
+    );
+
+    for (const file of loadMigrations((n) => n >= "0012_")) {
+      db.sql.exec(file.content);
+    }
+
+    const tables = db.sql
+      .exec<{ name: string; sql: string }>(
+        "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+      )
+      .toArray();
+    assert.deepEqual(
+      tables.map((t) => t.name),
+      [
+        "blobs",
+        "captures",
+        "changes",
+        "deliveries",
+        "messages",
+        "projects",
+        "receipts",
+        "threads",
+        "worktrees",
+      ],
+    );
+    for (const table of tables) {
+      assert.match(
+        table.sql,
+        /\bSTRICT\b/,
+        `table ${table.name} must be STRICT`,
+      );
+      assert.ok(!table.name.startsWith("v2_"));
+    }
+  } finally {
+    db.close();
+  }
+});
+
+test("app exposes single-owner requirements and exact 16 unversioned tools", async () => {
+  const h = await setupHarness();
+  try {
+    const reqs = await h.invoke({ operation: "requirements" });
+    assert.deepEqual(reqs.accounts?.user ?? {}, {});
+    const catalog = await h.invoke({ operation: "inspect" });
+    const names = (catalog.tools as { name: string }[])
+      .map((t) => t.name)
+      .sort();
+    assert.deepEqual(names, [
+      "deliveries.ack",
+      "deliveries.cancel",
+      "deliveries.deliver_queued",
+      "deliveries.finish",
+      "deliveries.get",
+      "deliveries.send",
+      "inbox.changes",
+      "inbox.locations",
+      "inbox.sync",
+      "inbox.thread",
+      "threads.create",
+      "threads.discard_draft",
+      "threads.edit_draft",
+      "threads.read_state",
+      "threads.reply",
+      "threads.resolve",
+    ]);
+    assert.ok(names.every((n) => !n.includes("v2")));
+  } finally {
+    h.close();
+  }
+});
+
+test("auto-provisioned checkouts, drafts vs immutable sent messages, and batch creation", async () => {
+  const h = await setupHarness();
+  try {
+    // Unprovisioned checkout returns clean empty sync without error.
+    const emptySync = await h.call("inbox.sync", {
+      repo_key: checkoutA1.repo_key,
+      worktree_key: checkoutA1.worktree_key,
+    });
+    assert.equal(emptySync.unchanged, false);
+    assert.equal(emptySync.project, null);
+    assert.equal(emptySync.worktree, null);
+    assert.deepEqual(emptySync.threads, []);
+
+    // Create a draft thread with inline captures (auto-provisions project + worktree).
+    const draft = await h.call("threads.create", {
+      key: "create-draft-1",
+      checkout: checkoutA1,
+      title: "Initial draft",
+      body: "Draft body",
+      draft: true,
+      captures: [
+        {
+          kind: "file",
+          label: "src/app.ts:10",
+          path: "src/app.ts",
+          first_line: 10,
+          data: "const x = 1;\n",
+          start_offset: 0,
+          end_offset: 5,
+          provenance: { origin: "neovim", git: { exact_commit: "abc123" } },
+        },
+      ],
+    });
+    assert.equal(draft.thread.status, "draft");
+    assert.equal(draft.thread.author_kind, "human");
+    assert.equal(draft.thread.unread, false);
+    assert.equal(draft.thread.unsent, true);
+    assert.equal(draft.capture_ids.length, 1);
+
+    // Draft cannot be replied to or resolved directly.
+    await assert.rejects(
+      h.call("threads.reply", {
+        key: "reply-draft-fail",
+        thread_id: draft.thread.id,
+        body: "nope",
+      }),
+      /unsent draft/,
+    );
+    await assert.rejects(
+      h.call("threads.resolve", {
+        key: "resolve-draft-fail",
+        thread_id: draft.thread.id,
+        resolved: true,
+      }),
+      /unsent draft/,
+    );
+
+    // Edit draft updates title and opening body in place.
+    const edited = await h.call("threads.edit_draft", {
+      key: "edit-draft-1",
+      thread_id: draft.thread.id,
+      title: "Refined draft",
+      body: "Updated draft body",
+    });
+    assert.equal(edited.thread.title, "Refined draft");
+    assert.equal(edited.thread.last_seq, edited.cursor);
+    assert.equal(edited.thread.content_seq, edited.cursor);
+    const detail = await h.call("inbox.thread", {
+      thread_id: draft.thread.id,
+    });
+    assert.equal(detail.messages.length, 1);
+    assert.equal(detail.messages[0].body, "Updated draft body");
+    assert.ok(detail.messages[0].edited_at !== null);
+
+    // Create a second draft and discard it; blobs and captures stay intact in SQLite.
+    const draft2 = await h.call("threads.create", {
+      key: "create-draft-2",
+      checkout: checkoutA1,
+      title: "Disposable draft",
+      body: "Discard me",
+      draft: true,
+      captures: [
+        {
+          kind: "text",
+          label: "shared blob",
+          data: "const x = 1;\n",
+        },
+      ],
+    });
+    assert.equal(draft2.project_id, draft.project_id);
+    assert.equal(draft2.worktree_id, draft.worktree_id);
+    await h.call("threads.discard_draft", {
+      key: "discard-draft-2",
+      thread_id: draft2.thread.id,
+    });
+    await assert.rejects(
+      h.call("inbox.thread", { thread_id: draft2.thread.id }),
+      /unknown thread/,
+    );
+    // Blobs deduplicated and capture row preserved after discard.
+    assert.equal(
+      h.db.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM blobs").one().n,
+      1,
+    );
+    assert.equal(
+      h.db.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM captures").one()
+        .n,
+      2,
+    );
+
+    // Sending draft promotes it to open; afterwards edit_draft and discard_draft fail.
+    const sent = await h.call("deliveries.send", {
+      key: "send-draft-1",
+      thread_id: draft.thread.id,
+      target_session: "pi:session-1",
+    });
+    assert.equal(sent.items.length, 1);
+    assert.equal(sent.items[0].state, "sent");
+    const afterSend = await h.call("inbox.thread", {
+      thread_id: draft.thread.id,
+    });
+    assert.equal(afterSend.thread.status, "open");
+    assert.equal(afterSend.thread.unsent, false);
+    await assert.rejects(
+      h.call("threads.edit_draft", {
+        key: "edit-open-fail",
+        thread_id: draft.thread.id,
+        title: "Mutable?",
+        body: "No",
+      }),
+      /only draft threads/,
+    );
+    await assert.rejects(
+      h.call("threads.discard_draft", {
+        key: "discard-open-fail",
+        thread_id: draft.thread.id,
+      }),
+      /only draft threads/,
+    );
+
+    // Batch-create threads in one transaction with top-level checkout + per-item overrides.
+    const batch = await h.call("threads.create", {
+      key: "batch-publish-1",
+      checkout: checkoutA2,
+      agent_runtime: "codex",
+      items: [
+        {
+          item_key: "finding-1",
+          title: "Finding one",
+          body: "Check null deref",
+          captures: [
+            {
+              kind: "diff",
+              label: "patch",
+              path: "src/lib.ts",
+              data: "@@ -1 +1 @@\n-a\n+b\n",
+            },
+          ],
+        },
+        {
+          item_key: "finding-2",
+          title: "Finding two",
+          body: "Check race",
+          origin_thread_id: draft.thread.id,
+        },
+      ],
+    });
+    assert.equal(batch.items.length, 2);
+    assert.equal(batch.items[0].item_key, "finding-1");
+    assert.equal(batch.items[0].project_id, draft.project_id);
+    assert.notEqual(batch.items[0].worktree_id, draft.worktree_id);
+    assert.equal(batch.items[0].thread.author_kind, "agent");
+    assert.equal(batch.items[0].thread.author_label, "codex");
+    assert.equal(batch.items[0].thread.unread, true);
+    assert.equal(batch.items[0].thread.unsent, false);
+    assert.equal(batch.items[1].thread.origin_thread_id, draft.thread.id);
+  } finally {
+    h.close();
+  }
+});
+
+test("captures validation, base64 blobs, unicode offsets, and inbox.locations filtering", async () => {
+  const h = await setupHarness();
+  try {
+    // Reject invalid relative paths and bad offsets.
+    await assert.rejects(
+      h.call("threads.create", {
+        key: "bad-path",
+        checkout: checkoutA1,
+        title: "Bad path",
+        captures: [
+          { kind: "file", label: "x", path: "../etc/passwd", data: "hi" },
+        ],
+      }),
+      /invalid relative capture path/,
+    );
+    await assert.rejects(
+      h.call("threads.create", {
+        key: "bad-b64",
+        checkout: checkoutA1,
+        title: "Bad b64",
+        captures: [
+          { kind: "text", label: "x", encoding: "base64", data: "not!base64" },
+        ],
+      }),
+      /invalid base64 data/,
+    );
+    await assert.rejects(
+      h.call("threads.create", {
+        key: "bad-offset-b64",
+        checkout: checkoutA1,
+        title: "Bad offset",
+        captures: [
+          {
+            kind: "text",
+            label: "x",
+            encoding: "base64",
+            data: "aGVsbG8=",
+            start_offset: 0,
+            end_offset: 2,
+          },
+        ],
+      }),
+      /requires text encoding/,
+    );
+
+    // Valid Unicode code-point offsets + base64 capture + file captures across 2 paths.
+    const c1 = await h.call("threads.create", {
+      key: "cap-ok-1",
+      checkout: checkoutA1,
+      title: "Unicode & base64",
+      body: "Inspect both",
+      captures: [
+        {
+          kind: "file",
+          label: "emoji line",
+          path: "src/a.ts",
+          first_line: 3,
+          data: "😀hi",
+          start_offset: 0,
+          end_offset: 2,
+          provenance: { origin: "neovim", filetype: "typescript" },
+        },
+        {
+          kind: "quote",
+          label: "binary note",
+          encoding: "base64",
+          media_type: "application/octet-stream",
+          data: "aGVsbG8=",
+        },
+      ],
+    });
+    await h.call("threads.reply", {
+      key: "cap-reply-1",
+      thread_id: c1.thread.id,
+      body: "Follow-up file",
+      captures: [
+        {
+          kind: "diff",
+          label: "diffview patch",
+          path: "src/b.ts",
+          data: "@@ -1 +1 @@\n-old\n+new\n",
+          provenance: { origin: "diffview:patch" },
+        },
+      ],
+    });
+
+    const allLocs = await h.call("inbox.locations", {
+      repo_key: checkoutA1.repo_key,
+      worktree_key: checkoutA1.worktree_key,
+    });
+    // Only file-backed (non-null path) captures appear in inbox.locations.
+    assert.equal(allLocs.items.length, 2);
+    assert.equal(allLocs.items[0].capture.path, "src/a.ts");
+    assert.equal(allLocs.items[0].capture.first_line, 3);
+    assert.equal(allLocs.items[0].capture.start_offset, 0);
+    assert.equal(allLocs.items[0].capture.end_offset, 2);
+    assert.equal(allLocs.items[0].latest_message.body, "Follow-up file");
+    assert.equal(allLocs.items[1].capture.path, "src/b.ts");
+    assert.equal(allLocs.items[1].capture.media_type, "text/x-diff");
+
+    // Filter by path and paginate.
+    const onlyB = await h.call("inbox.locations", {
+      project_id: c1.project_id,
+      path: "src/b.ts",
+    });
+    assert.equal(onlyB.items.length, 1);
+    assert.equal(onlyB.items[0].capture.label, "diffview patch");
+    const page1 = await h.call("inbox.locations", {
+      project_id: c1.project_id,
+      limit: 1,
+    });
+    assert.equal(page1.items.length, 1);
+    assert.equal(page1.has_more, true);
+    const page2 = await h.call("inbox.locations", {
+      project_id: c1.project_id,
+      after: page1.cursor,
+      limit: 1,
+    });
+    assert.equal(page2.items.length, 1);
+    assert.equal(page2.has_more, false);
+  } finally {
+    h.close();
+  }
+});
+
+test("agent attribution on unread, unsent, read_state, resolve, and batch send", async () => {
+  const h = await setupHarness();
+  try {
+    const humanThread = await h.call("threads.create", {
+      key: "human-1",
+      checkout: checkoutA1,
+      title: "Human question",
+      body: "Please check this",
+    });
+    assert.equal(humanThread.thread.unread, false);
+    assert.equal(humanThread.thread.unsent, true);
+
+    const agentThread = await h.call("threads.create", {
+      key: "agent-1",
+      checkout: checkoutA1,
+      agent_runtime: "pi",
+      title: "Agent note",
+      body: "I noticed a warning",
+    });
+    assert.equal(agentThread.thread.unread, true);
+    assert.equal(agentThread.thread.unsent, false);
+
+    // Batch send in worktree sends only the unsent human thread (unsent=1 filtered in SQL).
+    const batchSend = await h.call("deliveries.send", {
+      key: "batch-send-1",
+      repo_key: checkoutA1.repo_key,
+      worktree_key: checkoutA1.worktree_key,
+      target_session: "pi:s1",
+    });
+    assert.deepEqual(
+      batchSend.items.map((i: { thread_id: string }) => i.thread_id),
+      [humanThread.thread.id],
+    );
+    assert.deepEqual(batchSend.skipped_thread_ids, []);
+    // Explicit thread_ids reports unsendable (agent-only) threads in skipped_thread_ids.
+    const explicitAgentSend = await h.call("deliveries.send", {
+      key: "explicit-agent-send",
+      thread_ids: [agentThread.thread.id],
+      target_session: "pi:s1",
+    });
+    assert.deepEqual(explicitAgentSend.items, []);
+    assert.deepEqual(explicitAgentSend.skipped_thread_ids, [
+      agentThread.thread.id,
+    ]);
+
+    // Agent reply marks human thread unread without flipping unsent to true.
+    const agentReply = await h.call("threads.reply", {
+      key: "agent-reply-1",
+      thread_id: humanThread.thread.id,
+      body: "Looking into it",
+      agent_runtime: "pi",
+    });
+    assert.equal(agentReply.thread.unread, true);
+    assert.equal(agentReply.thread.unsent, false);
+    assert.equal(agentReply.message.author_kind, "agent");
+    assert.equal(agentReply.message.author_label, "pi");
+
+    // Marking seen clears unread; explicit unread toggle sets it back; unread: false clears it.
+    const seen = await h.call("threads.read_state", {
+      key: "seen-1",
+      thread_id: humanThread.thread.id,
+      seen_seq: agentReply.cursor,
+    });
+    assert.equal(seen.thread.unread, false);
+    const forced = await h.call("threads.read_state", {
+      key: "unread-on",
+      thread_id: humanThread.thread.id,
+      unread: true,
+    });
+    assert.equal(forced.thread.unread, true);
+    const cleared = await h.call("threads.read_state", {
+      key: "unread-off",
+      thread_id: humanThread.thread.id,
+      unread: false,
+    });
+    assert.equal(cleared.thread.unread, false);
+
+    // Human follow-up reply sets unsent = true again.
+    const followUp = await h.call("threads.reply", {
+      key: "human-followup",
+      thread_id: humanThread.thread.id,
+      body: "Also check edge case",
+      reply_to_id: agentReply.message.id,
+    });
+    assert.equal(followUp.thread.unsent, true);
+    assert.equal(followUp.message.reply_to_id, agentReply.message.id);
+
+    // Resolve and reopen.
+    const resolved = await h.call("threads.resolve", {
+      key: "resolve-1",
+      thread_id: humanThread.thread.id,
+      resolved: true,
+    });
+    assert.equal(resolved.thread.status, "resolved");
+    const reopened = await h.call("threads.resolve", {
+      key: "reopen-1",
+      thread_id: humanThread.thread.id,
+      resolved: false,
+    });
+    assert.equal(reopened.thread.status, "open");
+  } finally {
+    h.close();
+  }
+});
+
+test("deliveries lifecycle: queue, cancel, deliver_queued, generation fencing, overwrite-on-resend, ack, finish", async () => {
+  const h = await setupHarness();
+  try {
+    const created = await h.call("threads.create", {
+      key: "deliv-t1",
+      checkout: checkoutA1,
+      title: "Fix build",
+      body: "Build fails on step 2",
+      captures: [
+        { kind: "file", label: "build.ts", path: "build.ts", data: "fail()" },
+      ],
+    });
+    const tid = created.thread.id;
+
+    // Steer requires target_session.
+    await assert.rejects(
+      h.call("deliveries.send", {
+        key: "steer-no-target",
+        thread_id: tid,
+        mode: "steer",
+      }),
+      /steer mode requires target_session/,
+    );
+
+    // Send without target queues delivery (generation 1), then cancel restores unsent.
+    const queued1 = await h.call("deliveries.send", {
+      key: "queue-1",
+      thread_id: tid,
+    });
+    assert.equal(queued1.items[0].state, "queued");
+    assert.equal(queued1.items[0].generation, 1);
+    await h.call("deliveries.cancel", {
+      key: "cancel-1",
+      delivery_id: queued1.items[0].delivery_id,
+      queued_only: true,
+    });
+    const afterCancel = await h.call("inbox.thread", { thread_id: tid });
+    assert.equal(afterCancel.thread.unsent, true);
+    assert.equal(afterCancel.thread.delivery, null);
+
+    // Queue again (generation 2, monotonic per thread!), then deliver_queued -> sent (generation 3).
+    const queued2 = await h.call("deliveries.send", {
+      key: "queue-2",
+      thread_id: tid,
+    });
+    assert.equal(queued2.items[0].generation, 2);
+    const delivered = await h.call("deliveries.deliver_queued", {
+      key: "deliver-queued-1",
+      repo_key: checkoutA1.repo_key,
+      worktree_key: checkoutA1.worktree_key,
+      target_session: "pi:session-a",
+      mode: "steer",
+    });
+    assert.equal(delivered.items.length, 1);
+    const d1 = delivered.items[0];
+    assert.equal(d1.delivery_id, queued2.items[0].delivery_id);
+    assert.equal(d1.state, "sent");
+    assert.equal(d1.generation, 3);
+    assert.equal(d1.mode, "steer");
+
+    // queued_only cancel rejects already-sent delivery.
+    await assert.rejects(
+      h.call("deliveries.cancel", {
+        key: "cancel-sent-queued-only",
+        delivery_id: d1.delivery_id,
+        queued_only: true,
+      }),
+      /no longer queued/,
+    );
+
+    // Agent acks generation 3 -> working.
+    const acked = await h.call("deliveries.ack", {
+      key: "ack-gen-3",
+      delivery_id: d1.delivery_id,
+      generation: 3,
+    });
+    assert.equal(acked.state, "working");
+    assert.equal(acked.generation, 3);
+
+    // Human replies and resends (overwrite-on-resend!) -> same delivery_id, generation 4, state sent.
+    await h.call("threads.reply", {
+      key: "human-add-detail",
+      thread_id: tid,
+      body: "Also check step 3",
+    });
+    const resent = await h.call("deliveries.send", {
+      key: "resend-1",
+      thread_id: tid,
+      target_session: "pi:session-b",
+      mode: "queue",
+    });
+    assert.equal(resent.items[0].delivery_id, d1.delivery_id);
+    assert.equal(resent.items[0].generation, 4);
+    assert.equal(resent.items[0].state, "sent");
+    assert.equal(resent.items[0].target_session, "pi:session-b");
+
+    // Stale agent with generation 3 is fenced on both ack and finish!
+    await assert.rejects(
+      h.call("deliveries.ack", {
+        key: "stale-ack",
+        delivery_id: d1.delivery_id,
+        generation: 3,
+      }),
+      /stale delivery generation/,
+    );
+    await assert.rejects(
+      h.call("deliveries.finish", {
+        key: "stale-finish",
+        delivery_id: d1.delivery_id,
+        generation: 3,
+        body: "Old answer",
+      }),
+      /stale delivery generation/,
+    );
+
+    // Add a later message after send to confirm deliveries.get returns pinned messages.
+    const later = await h.call("threads.reply", {
+      key: "later-msg",
+      thread_id: tid,
+      body: "After send note",
+    });
+    const pickup = await h.call("deliveries.get", {
+      delivery_id: d1.delivery_id,
+    });
+    assert.equal(pickup.delivery.generation, 4);
+    assert.equal(pickup.delivery.instructions, "Also check step 3");
+    assert.equal(pickup.messages.length, 2);
+    assert.ok(
+      pickup.messages.every((m: { id: string }) => m.id !== later.message.id),
+    );
+    assert.equal(pickup.captures.length, 1);
+
+    // Fresh agent acks and finishes generation 4.
+    await h.call("deliveries.ack", {
+      key: "ack-gen-4",
+      delivery_id: d1.delivery_id,
+      generation: 4,
+    });
+    const finished = await h.call("deliveries.finish", {
+      key: "finish-gen-4",
+      delivery_id: d1.delivery_id,
+      generation: 4,
+      body: "Fixed steps 2 and 3",
+      harness: "pi",
+    });
+    assert.equal(finished.state, "completed");
+    assert.equal(finished.message.author_kind, "agent");
+    assert.equal(finished.message.author_label, "pi");
+    assert.equal(finished.message.delivery_id, d1.delivery_id);
+
+    // Thread is now unread, still open (not auto-resolved), and delivery is cleared.
+    const finalThread = await h.call("inbox.thread", { thread_id: tid });
+    assert.equal(finalThread.thread.status, "open");
+    assert.equal(finalThread.thread.unread, true);
+    assert.equal(finalThread.thread.delivery, null);
+    // Double finish rejected.
+    await assert.rejects(
+      h.call("deliveries.finish", {
+        key: "double-finish",
+        delivery_id: d1.delivery_id,
+        generation: 4,
+        body: "Again",
+      }),
+      /not active/,
+    );
+  } finally {
+    h.close();
+  }
+});
+
+test("inbox.sync scopes (worktree/project/all), after short-circuit, changed_paths, prefetch, and inbox.changes", async () => {
+  const h = await setupHarness();
+  try {
+    const tA1 = await h.call("threads.create", {
+      key: "sync-a1",
+      checkout: checkoutA1,
+      title: "Alpha main",
+      body: "One",
+      captures: [
+        { kind: "file", label: "a.ts", path: "src/a.ts", data: "a\n" },
+      ],
+    });
+    const tA2 = await h.call("threads.create", {
+      key: "sync-a2",
+      checkout: checkoutA2,
+      title: "Alpha feat",
+      body: "Two",
+      captures: [
+        { kind: "file", label: "b.ts", path: "src/b.ts", data: "b\n" },
+      ],
+    });
+    const tB1 = await h.call("threads.create", {
+      key: "sync-b1",
+      checkout: checkoutB1,
+      title: "Beta main",
+      body: "Three",
+      captures: [
+        { kind: "file", label: "c.ts", path: "src/c.ts", data: "c\n" },
+      ],
+    });
+
+    // Worktree scope returns only tA1.
+    const wtSync = await h.call("inbox.sync", {
+      repo_key: checkoutA1.repo_key,
+      worktree_key: checkoutA1.worktree_key,
+      thread_id: tA1.thread.id,
+    });
+    assert.equal(wtSync.unchanged, false);
+    assert.equal(wtSync.threads.length, 1);
+    assert.equal(wtSync.threads[0].id, tA1.thread.id);
+    assert.equal(wtSync.thread.summary.id, tA1.thread.id);
+    assert.equal(wtSync.thread.messages.length, 1);
+    assert.equal(wtSync.thread.captures.length, 1);
+
+    // Project scope returns both worktrees of alpha (tA1 + tA2).
+    const projSync = await h.call("inbox.sync", {
+      project_id: tA1.project_id,
+    });
+    assert.equal(projSync.threads.length, 2);
+    assert.equal(projSync.project.id, tA1.project_id);
+
+    // All scope returns all 3 threads and both projects.
+    const allSync = await h.call("inbox.sync", { scope: "all" });
+    assert.equal(allSync.threads.length, 3);
+    assert.equal(allSync.projects.length, 2);
+
+    // Quiet-poll short-circuit when unchanged globally.
+    const quietGlobal = await h.call("inbox.sync", {
+      repo_key: checkoutA1.repo_key,
+      worktree_key: checkoutA1.worktree_key,
+      after: wtSync.cursor,
+    });
+    assert.deepEqual(quietGlobal, { unchanged: true, cursor: wtSync.cursor });
+
+    // Mutation in beta does NOT wake alpha worktree sync!
+    const betaReply = await h.call("threads.reply", {
+      key: "beta-reply",
+      thread_id: tB1.thread.id,
+      body: "Beta update",
+    });
+    const quietCrossProject = await h.call("inbox.sync", {
+      repo_key: checkoutA1.repo_key,
+      worktree_key: checkoutA1.worktree_key,
+      after: wtSync.cursor,
+    });
+    assert.deepEqual(quietCrossProject, {
+      unchanged: true,
+      cursor: betaReply.cursor,
+    });
+
+    // Non-content change (read_state) wakes sync, but known_content_seq skips thread prefetch!
+    const readUpdate = await h.call("threads.read_state", {
+      key: "sync-read",
+      thread_id: tA1.thread.id,
+      unread: true,
+    });
+    const skippedPrefetch = await h.call("inbox.sync", {
+      repo_key: checkoutA1.repo_key,
+      worktree_key: checkoutA1.worktree_key,
+      after: wtSync.cursor,
+      thread_id: tA1.thread.id,
+      known_content_seq: tA1.thread.content_seq,
+      paths_after: wtSync.cursor,
+    });
+    assert.equal(skippedPrefetch.unchanged, false);
+    assert.equal(skippedPrefetch.cursor, readUpdate.cursor);
+    assert.equal(skippedPrefetch.thread, undefined);
+    assert.deepEqual(skippedPrefetch.changed_paths, []);
+
+    // Content change on tA1 populates changed_paths and triggers thread prefetch.
+    await h.call("threads.reply", {
+      key: "alpha-reply",
+      thread_id: tA1.thread.id,
+      body: "New content",
+    });
+    const withPaths = await h.call("inbox.sync", {
+      project_id: tA1.project_id,
+      paths_after: wtSync.cursor,
+      thread_id: tA1.thread.id,
+      known_content_seq: tA1.thread.content_seq,
+    });
+    assert.deepEqual(withPaths.changed_paths, ["src/a.ts"]);
+    assert.equal(withPaths.thread.messages.length, 2);
+
+    // Stale paths_after > current (e.g. pre-cutover cursor) falls back to 0 and returns all paths.
+    const stalePaths = await h.call("inbox.sync", {
+      project_id: tA1.project_id,
+      paths_after: 999999,
+    });
+    assert.deepEqual(stalePaths.changed_paths, ["src/a.ts", "src/b.ts"]);
+
+    // inbox.changes pages committed changes filtered by thread_id.
+    const ch1 = await h.call("inbox.changes", {
+      thread_id: tA1.thread.id,
+      limit: 2,
+    });
+    assert.equal(ch1.items.length, 2);
+    assert.equal(ch1.has_more, true);
+    const ch2 = await h.call("inbox.changes", {
+      thread_id: tA1.thread.id,
+      after: ch1.cursor,
+      limit: 10,
+    });
+    assert.ok(ch2.items.length >= 2);
+    assert.equal(ch2.has_more, false);
+    assert.ok(
+      ch2.items.every(
+        (c: { thread_id: string }) => c.thread_id === tA1.thread.id,
+      ),
+    );
+  } finally {
+    h.close();
+  }
+});
+
+test("transactional idempotency receipts and 30-day TTL expiration", async () => {
+  const h = await setupHarness();
+  try {
+    const first = await h.call("threads.create", {
+      key: "idem-key-1",
+      checkout: checkoutA1,
+      title: "Idempotent",
+      body: "Once",
+    });
+    // Exact replay with different key order returns identical result without duplicating rows.
+    const replay = await h.call("threads.create", {
+      body: "Once",
+      title: "Idempotent",
+      checkout: {
+        name: checkoutA1.name,
+        worktree_name: checkoutA1.worktree_name,
+        worktree_key: checkoutA1.worktree_key,
+        repo_key: checkoutA1.repo_key,
+      },
+      key: "idem-key-1",
+    });
+    assert.deepEqual(replay, first);
+    assert.equal(
+      h.db.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM threads").one().n,
+      1,
+    );
+
+    // Same key with different payload or different operation fails.
+    await assert.rejects(
+      h.call("threads.create", {
+        key: "idem-key-1",
+        checkout: checkoutA1,
+        title: "Different",
+        body: "Once",
+      }),
+      /write key already used with different input/,
+    );
+    await assert.rejects(
+      h.call("threads.resolve", {
+        key: "idem-key-1",
+        thread_id: first.thread.id,
+        resolved: true,
+      }),
+      /write key already used with different input/,
+    );
+
+    // Receipt has ~30-day TTL.
+    const receipt = h.db.sql
+      .exec<{
+        expires_at: number;
+      }>("SELECT expires_at FROM receipts WHERE key='idem-key-1'")
+      .one();
+    const days = (receipt.expires_at - Date.now()) / (24 * 60 * 60 * 1000);
+    assert.ok(days > 29.9 && days <= 30.1, `expected ~30 day TTL, got ${days}`);
+
+    // Once expired, receipt is purged on next write and key can be reused.
+    h.db.sql.exec(
+      "UPDATE receipts SET expires_at=? WHERE key='idem-key-1'",
+      Date.now() - 1000,
+    );
+    const reused = await h.call("threads.create", {
+      key: "idem-key-1",
+      checkout: checkoutA1,
+      title: "After expiry",
+      body: "Fresh",
+    });
+    assert.notEqual(reused.thread.id, first.thread.id);
+    assert.equal(
+      h.db.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM threads").one().n,
+      2,
+    );
+  } finally {
+    h.close();
+  }
+});
+
+test("offline MCP fixture speaks unversioned tools.commentry.* paths without commentryIdentity", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "commentry-mcp-fixture-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const input = [
+    JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+    JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "call",
+        arguments: {
+          calls: {
+            path: "tools.commentry.threads.create",
+            input: {
+              key: "mcp-1",
+              checkout: checkoutA1,
+              title: "Via MCP fixture",
+              body: "Hello MCP",
+            },
+          },
+        },
+      },
+    }),
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: {
+        name: "call",
+        arguments: {
+          calls: {
+            path: "tools.commentry.inbox.sync",
+            input: {
+              repo_key: checkoutA1.repo_key,
+              worktree_key: checkoutA1.worktree_key,
+            },
+          },
+        },
+      },
+    }),
+  ].join("\n");
+  const proc = spawnSync(
+    process.execPath,
+    [
+      "--disable-warning=ExperimentalWarning",
+      "--import",
+      "./tests/executor_loader.mjs",
+      "./tests/executor_cli.ts",
+      "mcp",
+    ],
+    {
+      input: input + "\n",
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        COMMENTRY_TEST_EXECUTOR: "1",
+        COMMENTRY_FIXTURE_DB: join(dir, "fixture.sqlite3"),
+      },
+    },
+  );
+  assert.equal(proc.status, 0, proc.stderr);
+  const replies = proc.stdout
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  assert.equal(replies.length, 3);
+  assert.equal(replies[1].result.structuredContent.execution.ok, true);
+  assert.equal(replies[1].result.structuredContent.execution.value.ok, true);
+  const created = replies[1].result.structuredContent.execution.value.value;
+  assert.equal(created.thread.title, "Via MCP fixture");
+  const synced = replies[2].result.structuredContent.execution.value.value;
+  assert.equal(synced.unchanged, false);
+  assert.equal(synced.threads.length, 1);
+  assert.equal(synced.threads[0].id, created.thread.id);
+});
+
+test("deliveries.send scope batch reaches unsent thread past >25 already-sent open threads", async () => {
+  const h = await setupHarness();
+  try {
+    // Create and send 27 open threads in checkoutA1.
+    for (let i = 0; i < 27; i++) {
+      const created = await h.call("threads.create", {
+        key: `bulk-create-${i}`,
+        checkout: checkoutA1,
+        title: `Thread ${i}`,
+        body: `Body ${i}`,
+      });
+      await h.call("deliveries.send", {
+        key: `bulk-send-${i}`,
+        thread_id: created.thread.id,
+        target_session: "pi:bulk",
+      });
+    }
+    // Create thread #28 (unsent human) and #29 (agent-only).
+    const unsent28 = await h.call("threads.create", {
+      key: "bulk-create-28",
+      checkout: checkoutA1,
+      title: "Thread 28 unsent",
+      body: "Please pick me up",
+    });
+    await h.call("threads.create", {
+      key: "bulk-create-29-agent",
+      checkout: checkoutA1,
+      agent_runtime: "pi",
+      title: "Thread 29 agent",
+      body: "Agent note",
+    });
+    const res = await h.call("deliveries.send", {
+      key: "bulk-scope-send",
+      repo_key: checkoutA1.repo_key,
+      worktree_key: checkoutA1.worktree_key,
+      target_session: "pi:bulk",
+    });
+    assert.deepEqual(
+      res.items.map((x: { thread_id: string }) => x.thread_id),
+      [unsent28.thread.id],
+    );
+    assert.deepEqual(res.skipped_thread_ids, []);
+  } finally {
+    h.close();
+  }
+});

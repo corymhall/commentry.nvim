@@ -1,4 +1,4 @@
-// Exercise the normal clients against the real app handler and an isolated DB.
+// Exercise local clients against the real Executor app handler and an isolated DB.
 import assert from "node:assert/strict";
 import {
   appendFileSync,
@@ -20,13 +20,14 @@ assert.equal(process.env.COMMENTRY_TEST_EXECUTOR, "1");
 const [command, arg, ...flags] = process.argv.slice(2);
 const directory = process.env.COMMENTRY_INBOX_DIR;
 const path =
-  process.env.COMMENTRY_V2_FIXTURE_DB ||
+  process.env.COMMENTRY_FIXTURE_DB ||
   (directory && join(directory, "executor.sqlite3"));
 assert.ok(path, "Executor fixture requires an isolated inbox or database path");
-const approvalMode = process.env.COMMENTRY_V2_FIXTURE_BROWSER;
-const cliTrace = process.env.COMMENTRY_V2_FIXTURE_CLI_TRACE;
-if (cliTrace && (command === "call" || command === "resume"))
+const approvalMode = process.env.COMMENTRY_FIXTURE_BROWSER;
+const cliTrace = process.env.COMMENTRY_FIXTURE_CLI_TRACE;
+if (cliTrace && (command === "call" || command === "resume")) {
   appendFileSync(cliTrace, JSON.stringify({ command, arg, flags }) + "\n");
+}
 
 async function executor() {
   mkdirSync(dirname(path), { recursive: true });
@@ -40,36 +41,29 @@ async function executor() {
       content: readFileSync(new URL(name, dir), "utf8"),
     }));
   const dispatch = createAppHandler(app);
-  const user = {
-    commentryIdentity: [] as {
-      id: string;
-      provider: string;
-      method: string;
-      fields: Record<string, never>;
-    }[],
-  };
   async function invoke(input: unknown) {
     const response = await dispatch(
       new Request("https://executor.invalid/", {
         method: "POST",
         body: JSON.stringify(input),
       }),
-      { ...hostContext({ app: {}, user }), storage: db.storage, files },
+      { ...hostContext({ app: {}, user: {} }), storage: db.storage, files },
     );
     const result = await response.json();
-    if (!response.ok || !result.ok)
+    if (!response.ok || !result.ok) {
       throw new Error(result.error?.message || JSON.stringify(result));
+    }
     return result.value;
   }
   const trace =
-    command === "mcp" ? process.env.COMMENTRY_V2_FIXTURE_MCP_TRACE : undefined;
+    command === "mcp" ? process.env.COMMENTRY_FIXTURE_MCP_TRACE : undefined;
   const call = async (tool: string, input: unknown) => {
     if (trace) appendFileSync(trace, JSON.stringify({ tool, input }) + "\n");
-    const gate = process.env.COMMENTRY_V2_FIXTURE_CLAIM_GATE;
-    if (command === "mcp" && tool === "v2.requests.claim_batch" && gate) {
+    const gate = process.env.COMMENTRY_FIXTURE_SEND_GATE;
+    if (command === "mcp" && tool === "deliveries.send" && gate) {
       const deadline = Date.now() + 10000;
       while (existsSync(gate) && Date.now() < deadline) await setTimeout(10);
-      assert.ok(!existsSync(gate), "test did not release pending claim");
+      assert.ok(!existsSync(gate), "test did not release pending send gate");
     }
     return invoke({ operation: "call", tool, input });
   };
@@ -79,49 +73,36 @@ async function executor() {
     if (
       command === "setup" ||
       !db.sql
-        .exec("SELECT name FROM sqlite_master WHERE name='v2_workspaces'")
+        .exec("SELECT name FROM sqlite_master WHERE name='projects'")
         .toArray().length
-    )
+    ) {
       await invoke({ operation: "migrate" });
-    if (command !== "call" || arg?.startsWith("tools.commentry.v2.")) {
-      const declaration = await invoke({ operation: "requirements" });
-      user.commentryIdentity.push({
-        provider: declaration.accounts.user.commentryIdentity.definition,
-        id: "acc_00000000000000000000000000000001",
-        method: "executor",
-        fields: {},
-      });
     }
-    if (command === "setup") {
-      const { workspace } = await call("v2.workspaces.create", {
-        name: "Fixture workspace",
-        actor_name: "Fixture owner",
-        key: "fixture workspace",
-      });
-      const { id: project_id } = await call("v2.projects.create", {
-        workspace,
-        name: "Fixture project",
-        key: "fixture project",
-      });
-      return { workspace, project_id };
-    }
-    async function toolCall(path: string, input: unknown) {
-      assert.ok(path.startsWith("tools.commentry."));
+    if (command === "setup") return { ok: true };
+    async function toolCall(toolPath: string, input: unknown) {
+      assert.ok(toolPath.startsWith("tools.commentry."));
       try {
-        const value = await call(path.slice("tools.commentry.".length), input);
-        return { path, ok: true, value };
+        const value = await call(
+          toolPath.slice("tools.commentry.".length),
+          input,
+        );
+        return { path: toolPath, ok: true, value };
       } catch (error) {
-        return { path, ok: false, error: { message: String(error) } };
+        return {
+          path: toolPath,
+          ok: false,
+          error: { message: String(error) },
+        };
       }
     }
     if (command === "mcp") {
-      const log = process.env.COMMENTRY_V2_FIXTURE_MCP_LOG;
+      const log = process.env.COMMENTRY_FIXTURE_MCP_LOG;
       if (log) appendFileSync(log, `${process.pid}\n`);
       const lines = createInterface({
         input: process.stdin,
         crlfDelay: Infinity,
       });
-      const approval = process.env.COMMENTRY_V2_FIXTURE_MCP_APPROVAL;
+      const approval = process.env.COMMENTRY_FIXTURE_MCP_APPROVAL;
       let paused: { path: string; input: unknown } | undefined;
       let ready = false;
       for await (const line of lines) {
@@ -150,15 +131,15 @@ async function executor() {
               paused = undefined;
             } else {
               assert.equal(params.name, "call");
-              const { path, input } = params.arguments.calls;
+              const { path: toolPath, input } = params.arguments.calls;
               if (
                 approval &&
                 existsSync(approval) &&
-                path === "tools.commentry.v2.inbox.open"
+                toolPath === "tools.commentry.inbox.sync"
               ) {
                 assert.equal(paused, undefined);
                 unlinkSync(approval);
-                paused = { path, input };
+                paused = { path: toolPath, input };
                 console.log(
                   JSON.stringify({
                     jsonrpc: "2.0",
@@ -175,15 +156,15 @@ async function executor() {
                 );
                 continue;
               }
-              value = await toolCall(path, input);
-              const lost = process.env.COMMENTRY_V2_FIXTURE_LOSE_CLAIM_REPLY;
+              value = await toolCall(toolPath, input);
+              const lost = process.env.COMMENTRY_FIXTURE_LOSE_SEND_REPLY;
               if (
                 lost &&
                 !existsSync(lost) &&
-                path === "tools.commentry.v2.requests.claim_batch" &&
+                toolPath === "tools.commentry.deliveries.send" &&
                 value.ok
               ) {
-                // The real handler already committed. Close before returning its receipt.
+                // Handler already committed; close before returning its receipt.
                 writeFileSync(lost, JSON.stringify(value.value));
                 process.exit(0);
               }
@@ -210,19 +191,7 @@ async function executor() {
       const pending = JSON.parse(readFileSync(path + ".paused", "utf8"));
       assert.ok(pending);
       writeFileSync(path + ".paused", "null");
-      const receipt = await toolCall(
-        "tools.commentry.v2.requests.claim_batch",
-        pending,
-      );
-      if (receipt.ok && pending.request_ids.length > 1) {
-        await call("v2.requests.cancel", {
-          workspace: pending.workspace,
-          identity: pending.identity,
-          request_id: pending.request_ids[0],
-          key: "stale-before-native-submit",
-        });
-      }
-      return receipt;
+      return await toolCall("tools.commentry.deliveries.send", pending);
     }
     assert.equal(command, "call");
     assert.equal(process.argv[4], "--input-file");
@@ -234,7 +203,7 @@ async function executor() {
   }
 }
 
-const claimPath = "tools.commentry.v2.requests.claim_batch";
+const sendPath = "tools.commentry.deliveries.send";
 if (command === "whoami") {
   const mode =
     approvalMode === "1"
@@ -246,7 +215,7 @@ if (command === "whoami") {
 } else if (
   (approvalMode === "1" || approvalMode === "form") &&
   command === "call" &&
-  arg === claimPath
+  arg === sendPath
 ) {
   writeFileSync(path + ".paused", readFileSync(0, "utf8"));
   console.log(
@@ -259,7 +228,7 @@ if (command === "whoami") {
     }),
   );
 } else if (command === "rex") {
-  const cwd = process.env.COMMENTRY_V2_FIXTURE_CHECKOUT;
+  const cwd = process.env.COMMENTRY_FIXTURE_CHECKOUT;
   const { target, text } = JSON.parse(readFileSync(0, "utf8"));
   const agent = {
     id: "fixture/session/123",
@@ -270,8 +239,9 @@ if (command === "whoami") {
     cwd,
   };
   const action = process.argv[5];
-  if (action === "agent_list") console.log(JSON.stringify({ agents: [agent] }));
-  else {
+  if (action === "agent_list") {
+    console.log(JSON.stringify({ agents: [agent] }));
+  } else {
     assert.equal(target, agent.id);
     if (action === "agent_get") console.log(JSON.stringify(agent));
     else {
