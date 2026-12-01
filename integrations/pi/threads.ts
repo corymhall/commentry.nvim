@@ -19,14 +19,14 @@ import type {
 } from "./workspace.ts";
 
 export type Layout = "inbox" | "cards";
-export const NEW = "new-thread";
+export const NEW_THREAD_ID = "new-thread";
 
 export type Dependencies = {
   workspace: Workspace;
   cache: ThreadCache;
   events: EventTarget;
   local: LocalThreads;
-  ctx: ExtensionContext;
+  context: ExtensionContext;
   track: (id: string) => void;
   reportOutsideView: (message: string, failed: boolean) => void;
   submit: (prompt: string, mode: Mode) => unknown;
@@ -46,7 +46,7 @@ export type ViewHost = {
   onDispose?(): void;
 };
 
-export function safe(value: string) {
+export function stripControlChars(value: string) {
   return value.replace(
     /[\x00-\x09\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g,
     "",
@@ -54,10 +54,10 @@ export function safe(value: string) {
 }
 
 export function oneLine(value: string) {
-  return safe(value).replace(/\s+/g, " ");
+  return stripControlChars(value).replace(/\s+/g, " ");
 }
 
-export function pad(value: string, width: number) {
+export function padToWidth(value: string, width: number) {
   return truncateToWidth(value, Math.max(0, width), "…", true);
 }
 
@@ -67,119 +67,146 @@ export function frame(
   width: number,
   height: number,
 ) {
-  if (width < 4 || height < 3) return [];
-  const wall = theme.fg("border", "│");
-  const bar = "─".repeat(width - 2);
+  if (width < 4 || height < 3) {
+    return [];
+  }
+  const verticalBorder = theme.fg("border", "│");
+  const horizontalBorder = "─".repeat(width - 2);
+  const innerLines = Array.from(
+    { length: height - 2 },
+    (_, rowIndex) =>
+      `${verticalBorder}${padToWidth(rows[rowIndex] ?? "", width - 2)}${verticalBorder}`,
+  );
   return [
-    theme.fg("border", `╭${bar}╮`),
-    ...Array.from(
-      { length: height - 2 },
-      (_, i) => `${wall}${pad(rows[i] ?? "", width - 2)}${wall}`,
-    ),
-    theme.fg("border", `╰${bar}╯`),
+    theme.fg("border", `╭${horizontalBorder}╮`),
+    ...innerLines,
+    theme.fg("border", `╰${horizontalBorder}╯`),
   ];
 }
 
 export function authorLabel(message: Message) {
-  return message.author_kind === "agent"
-    ? oneLine(message.author_label || "Agent")
-    : "You";
+  if (message.author_kind === "agent") {
+    return oneLine(message.author_label || "Agent");
+  }
+  return "You";
 }
 
 export function shortcuts(
   theme: Theme,
   actions: readonly (readonly [string, string])[],
   width: number,
-  limit = 2,
+  maxLines = 2,
 ) {
   const lines: string[] = [];
   let row = " ";
   for (const [key, label] of actions) {
-    const act = `${theme.fg("accent", key)} ${theme.fg("muted", label)}`;
-    const sep = row === " " ? "" : "   ";
-    if (visibleWidth(row + sep + act) > width && row !== " ") {
+    const formattedAction = `${theme.fg("accent", key)} ${theme.fg("muted", label)}`;
+    const separator = row === " " ? "" : "   ";
+    if (
+      visibleWidth(row + separator + formattedAction) > width &&
+      row !== " "
+    ) {
       lines.push(row);
-      if (lines.length >= limit) return lines;
-      row = ` ${act}`;
+      if (lines.length >= maxLines) {
+        return lines;
+      }
+      row = ` ${formattedAction}`;
     } else {
-      row += sep + act;
+      row += separator + formattedAction;
     }
   }
-  if (row !== " ") lines.push(row);
+  if (row !== " ") {
+    lines.push(row);
+  }
   return lines;
 }
 
-const HELP_PAIRS =
-  "↑↓:Select thread|PgUp/PgDn:Scroll|n:New thread|r:Reply / resume draft|s:Send selected|S:Send all ready|t:Steer|d:Deliver queued|p:Change scope|f:Refresh|m:Mark whole thread read|x:Resolve / reopen";
+const BASE_HELP_SHORTCUTS: readonly [string, string][] = [
+  ["↑↓", "Select thread"],
+  ["PgUp/PgDn", "Scroll"],
+  ["n", "New thread"],
+  ["r", "Reply / resume draft"],
+  ["s", "Send selected"],
+  ["S", "Send all ready"],
+  ["t", "Steer"],
+  ["d", "Deliver queued"],
+  ["p", "Change scope"],
+  ["f", "Refresh"],
+  ["m", "Mark whole thread read"],
+  ["x", "Resolve / reopen"],
+];
 
-export function helpKeys(cards: boolean): [string, string][] {
-  const base = HELP_PAIRS.split("|").map(
-    (pair) => pair.split(":") as [string, string],
-  );
-  return [
-    ...base,
-    ...(cards ? [["z", "Zoom"] as [string, string]] : []),
-    ["? / Esc", "Close keys"],
-  ];
+export function helpKeys(includeCardsShortcuts: boolean): [string, string][] {
+  const keys: [string, string][] = [...BASE_HELP_SHORTCUTS];
+  if (includeCardsShortcuts) {
+    keys.push(["z", "Zoom"]);
+  }
+  keys.push(["? / Esc", "Close keys"]);
+  return keys;
 }
 
 export function createEditor(tui: TUI, theme: Theme) {
-  const fg =
-    (k: "accent" | "text" | "muted" | "dim" | "warning") => (s: string) =>
-      theme.fg(k, s);
+  const color =
+    (token: "accent" | "text" | "muted" | "dim" | "warning") =>
+    (text: string) =>
+      theme.fg(token, text);
   return new Editor(tui, {
-    borderColor: fg("accent"),
+    borderColor: color("accent"),
     selectList: {
-      selectedPrefix: fg("accent"),
-      selectedText: fg("text"),
-      description: fg("muted"),
-      scrollInfo: fg("dim"),
-      noMatch: fg("warning"),
+      selectedPrefix: color("accent"),
+      selectedText: color("text"),
+      description: color("muted"),
+      scrollInfo: color("dim"),
+      noMatch: color("warning"),
     },
   });
 }
 
 export async function persistDraft(
   workspace: Workspace,
-  all: Thread[],
-  id: string,
+  threads: Thread[],
+  targetId: string,
   draft: { text: string; key: string },
-  onEmptyNew: () => void,
+  onEmptyNewThread: () => void,
 ) {
-  if (id === NEW) {
+  if (targetId === NEW_THREAD_ID) {
     const [title, ...rest] = draft.text.trim().split("\n");
     const body = rest.join("\n").trim();
     if (!body) {
-      onEmptyNew();
+      onEmptyNewThread();
       throw new Error("Enter a title, then the comment on the next line.");
     }
     const created = await workspace.create(title!, body, draft.key);
     return { threadId: created.id, resolved: false };
   }
-  const thread = all.find((x) => x.id === id);
-  if (!thread) throw new Error("The thread is no longer in this project view.");
+  const thread = threads.find((candidate) => candidate.id === targetId);
+  if (!thread) {
+    throw new Error("The thread is no longer in this project view.");
+  }
   if (thread.status === "draft") {
     throw new Error("Edit this saved draft in Neovim before replying in Pi.");
   }
   await workspace.reply(thread, draft.text.trim(), draft.key);
-  return { threadId: id, resolved: thread.status === "resolved" };
+  return { threadId: targetId, resolved: thread.status === "resolved" };
 }
 
 export async function showThreads(
-  dep: Dependencies,
+  dependencies: Dependencies,
   layout: Layout,
   lifetime: AbortSignal,
   registerSuspension: (suspend: () => () => void) => void,
 ) {
-  if (lifetime.aborted) return;
+  if (lifetime.aborted) {
+    return;
+  }
   let suspendView: ((overlay: OverlayHandle) => () => void) | undefined;
-  await dep.ctx.ui.custom<void>(
+  await dependencies.context.ui.custom<void>(
     (tui, theme, _keys, done) => {
       const controller = new ThreadsController(
         tui,
         theme,
         layout,
-        dep,
+        dependencies,
         done,
         lifetime,
       );
@@ -192,8 +219,14 @@ export async function showThreads(
     },
     {
       overlay: true,
-      onHandle: (handle) =>
-        registerSuspension(() => suspendView?.(handle) ?? (() => {})),
+      onHandle: (handle) => {
+        registerSuspension(() => {
+          if (suspendView) {
+            return suspendView(handle);
+          }
+          return () => {};
+        });
+      },
       overlayOptions:
         layout === "inbox"
           ? { width: "100%", anchor: "top-left" }

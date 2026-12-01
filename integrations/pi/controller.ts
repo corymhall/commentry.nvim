@@ -5,7 +5,7 @@ import {
   createEditor,
   type Dependencies,
   type Layout,
-  NEW,
+  NEW_THREAD_ID,
   oneLine,
   persistDraft,
   type ViewHost,
@@ -17,12 +17,20 @@ import {
   type Thread,
 } from "./workspace.ts";
 
-const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
+function formatErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+type HistoryRead = {
+  id: string;
+  contentSeq: number;
+  abort: AbortController;
+};
 
 export class ThreadsController {
   readonly editor: Editor;
   readonly local: LocalThreads;
-  editID?: string;
+  editingThreadId?: string;
   saving = false;
   message = "Loading Commentry…";
   warning = false;
@@ -32,316 +40,518 @@ export class ThreadsController {
   disposed = false;
   prompting = false;
   private host?: ViewHost;
-  private task?: Promise<void>;
-  private queued?: boolean;
-  private selRead?: { id: string; content: number; abort: AbortController };
-  private readonly reads = new AbortController();
-  private poll?: ReturnType<typeof setInterval>;
+  private activeRefresh?: Promise<void>;
+  private queuedForceRefresh?: boolean;
+  private activeHistoryRead?: HistoryRead;
+  private readonly viewAbort = new AbortController();
+  private pollTimer?: ReturnType<typeof setInterval>;
 
   constructor(
     readonly tui: TUI,
     readonly theme: Theme,
     readonly layout: Layout,
-    readonly dep: Dependencies,
+    readonly dependencies: Dependencies,
     private readonly done: () => void,
     private readonly lifetime: AbortSignal,
   ) {
-    this.local = dep.local;
-    if (dep.cache.catalog) this.message = "";
-    this.pickFirst();
+    this.local = dependencies.local;
+    if (dependencies.cache.catalog) {
+      this.message = "";
+    }
+    this.ensureSelection();
     this.editor = createEditor(tui, theme);
-    this.editor.onSubmit = (value) => void this.save(value);
+    this.editor.onSubmit = (value) => {
+      void this.save(value);
+    };
   }
 
   attach(host: ViewHost) {
     this.host = host;
-    this.poll = setInterval(
-      () => (!this.saving && !this.task && void this.refresh(), this.draw()),
-      3500,
-    );
-    this.dep.events.addEventListener("settled", this.onSettled);
+    this.pollTimer = setInterval(() => {
+      if (!this.saving && !this.activeRefresh) {
+        void this.refresh();
+      }
+      this.draw();
+    }, 3500);
+    this.dependencies.events.addEventListener("settled", this.onSettled);
     this.lifetime.addEventListener("abort", this.dispose, { once: true });
-    if (this.lifetime.aborted) return this.dispose();
-    (void this.loadSelected(), void this.refresh());
+    if (this.lifetime.aborted) {
+      this.dispose();
+      return;
+    }
+    void this.loadSelected();
+    void this.refresh();
   }
 
   get all() {
-    return this.dep.cache.catalog?.items ?? [];
+    return this.dependencies.cache.catalog?.items ?? [];
   }
+
   get history() {
-    return this.dep.cache.history(this.local.selected);
+    return this.dependencies.cache.history(this.local.selected);
   }
+
   get visible() {
-    return this.local.project
-      ? this.all
-      : this.all.filter((t) => this.local.tracked.has(t.id));
+    if (this.local.project) {
+      return this.all;
+    }
+    return this.all.filter((thread) => this.local.tracked.has(thread.id));
   }
+
   get selected() {
-    return this.visible.find((t) => t.id === this.local.selected);
+    return this.visible.find((thread) => thread.id === this.local.selected);
   }
+
   get eligible() {
     return this.visible.filter(
-      (t) => ready(t) && !this.local.drafts.has(t.id) && this.editID !== t.id,
+      (thread) =>
+        ready(thread) &&
+        !this.local.drafts.has(thread.id) &&
+        this.editingThreadId !== thread.id,
     );
   }
 
-  draw = () => !this.disposed && this.tui.requestRender();
-  private pickFirst = () =>
-    !this.selected && (this.local.selected = this.visible[0]?.id);
-  report = (msg: string, err = false) => (
-    (this.message = oneLine(msg)),
-    (this.warning = err),
-    this.draw()
-  );
+  draw = () => {
+    if (!this.disposed) {
+      this.tui.requestRender();
+    }
+  };
 
-  private onSettled = () =>
-    !this.saving &&
-    this.all.some((t) => t.delivery !== null) &&
-    void this.refresh();
+  private ensureSelection() {
+    if (!this.selected) {
+      this.local.selected = this.visible[0]?.id;
+    }
+  }
+
+  report = (message: string, isWarning = false) => {
+    this.message = oneLine(message);
+    this.warning = isWarning;
+    this.draw();
+  };
+
+  private onSettled = () => {
+    if (!this.saving && this.all.some((thread) => thread.delivery !== null)) {
+      void this.refresh();
+    }
+  };
 
   refresh(force = false): Promise<void> {
-    if (this.disposed) return Promise.resolve();
-    if (this.task)
-      return ((this.queued = force || this.queued === true), this.task);
+    if (this.disposed) {
+      return Promise.resolve();
+    }
+    if (this.activeRefresh) {
+      this.queuedForceRefresh = force || this.queuedForceRefresh === true;
+      return this.activeRefresh;
+    }
     const drain = async () => {
-      for (
-        let next: boolean | undefined = force;
-        next !== undefined && !this.disposed;
-        next = this.queued
-      ) {
-        this.queued = undefined;
-        await this.readView(next);
+      let nextForce: boolean | undefined = force;
+      while (nextForce !== undefined && !this.disposed) {
+        this.queuedForceRefresh = undefined;
+        await this.readView(nextForce);
+        nextForce = this.queuedForceRefresh;
       }
     };
-    return (this.task = drain().finally(() => (this.task = undefined)));
+    const refreshPromise = drain().finally(() => {
+      this.activeRefresh = undefined;
+    });
+    this.activeRefresh = refreshPromise;
+    return refreshPromise;
   }
 
   private async readView(force: boolean) {
-    const { cache, workspace } = this.dep;
-    const cached = cache.versions();
-    if (this.selRead) cached[this.selRead.id] = this.selRead.content;
-    const req = {
+    const { cache, workspace } = this.dependencies;
+    const cachedVersions = cache.versions();
+    if (this.activeHistoryRead) {
+      cachedVersions[this.activeHistoryRead.id] =
+        this.activeHistoryRead.contentSeq;
+    }
+    const request = {
       after: cache.after(force),
       selected: this.selected?.id,
       includeHistory: this.host?.showHistory ?? this.layout === "inbox",
-      cached,
+      cached: cachedVersions,
     };
     try {
-      const res = await workspace.view(req, this.reads.signal);
-      if (this.disposed) return;
-      if ("unchanged" in res) cache.advance(res.cursor);
-      else {
-        cache.update(res.catalog);
-        if (res.history) cache.remember(res.history);
-        this.pickFirst();
+      const response = await workspace.view(request, this.viewAbort.signal);
+      if (this.disposed) {
+        return;
+      }
+      if ("unchanged" in response) {
+        cache.advance(response.cursor);
+      } else {
+        cache.update(response.catalog);
+        if (response.history) {
+          cache.remember(response.history);
+        }
+        this.ensureSelection();
       }
       this.catalogError = "";
-      if (this.message === "Loading Commentry…") this.message = "";
+      if (this.message === "Loading Commentry…") {
+        this.message = "";
+      }
       void this.loadSelected();
-    } catch (e) {
-      if (!this.disposed) this.catalogError = oneLine(errMsg(e));
+    } catch (error) {
+      if (!this.disposed) {
+        this.catalogError = oneLine(formatErrorMessage(error));
+      }
     } finally {
       this.draw();
     }
   }
 
   async loadSelected() {
-    const show = this.host?.showHistory ?? this.layout === "inbox";
-    const t = show && !this.disposed ? this.selected : undefined;
-    const cur = this.selRead;
-    const needs = !!t && (this.history?.content ?? -1) < t.content_seq;
-    if (needs && cur?.id === t.id && cur.content === t.content_seq) return;
-    cur?.abort.abort();
-    ((this.selRead = undefined), (this.historyError = ""));
-    if (!needs) return;
-    const abort = new AbortController();
-    const read = (this.selRead = { id: t.id, content: t.content_seq, abort });
-    const live = () => !abort.signal.aborted && !this.disposed;
+    const showHistory = this.host?.showHistory ?? this.layout === "inbox";
+    const selectedThread =
+      showHistory && !this.disposed ? this.selected : undefined;
+    const currentRead = this.activeHistoryRead;
+    const needsLoad =
+      selectedThread !== undefined &&
+      (this.history?.content ?? -1) < selectedThread.content_seq;
+
+    if (
+      needsLoad &&
+      currentRead?.id === selectedThread.id &&
+      currentRead.contentSeq === selectedThread.content_seq
+    ) {
+      return;
+    }
+
+    currentRead?.abort.abort();
+    this.activeHistoryRead = undefined;
+    this.historyError = "";
+    if (!needsLoad) {
+      return;
+    }
+
+    const abortController = new AbortController();
+    const nextRead: HistoryRead = {
+      id: selectedThread.id,
+      contentSeq: selectedThread.content_seq,
+      abort: abortController,
+    };
+    this.activeHistoryRead = nextRead;
+    const isStillActive = () =>
+      !abortController.signal.aborted && !this.disposed;
+
     try {
-      const loaded = await this.dep.workspace.thread(t, abort.signal);
-      if (live()) this.dep.cache.remember(loaded);
-    } catch (e) {
-      if (live()) this.historyError = oneLine(errMsg(e));
+      const loaded = await this.dependencies.workspace.thread(
+        selectedThread,
+        abortController.signal,
+      );
+      if (isStillActive()) {
+        this.dependencies.cache.remember(loaded);
+      }
+    } catch (error) {
+      if (isStillActive()) {
+        this.historyError = oneLine(formatErrorMessage(error));
+      }
     } finally {
-      if (this.selRead === read) ((this.selRead = undefined), this.draw());
+      if (this.activeHistoryRead === nextRead) {
+        this.activeHistoryRead = undefined;
+        this.draw();
+      }
     }
   }
 
-  private async mutate(action: () => Promise<string>, savedMsg?: string) {
-    if (this.saving || this.disposed) return;
-    ((this.saving = true), this.report("Contacting Executor…"));
-    let result = "",
-      failed = false;
+  private async mutate(action: () => Promise<string>, savedMessage?: string) {
+    if (this.saving || this.disposed) {
+      return;
+    }
+    this.saving = true;
+    this.report("Contacting Executor…");
+
+    let result = "";
+    let failed = false;
     try {
       result = await action();
-    } catch (e) {
-      ((result = errMsg(e)), (failed = true));
+    } catch (error) {
+      result = formatErrorMessage(error);
+      failed = true;
     }
-    if (!failed && savedMsg) this.report(savedMsg);
+
+    if (!failed && savedMessage) {
+      this.report(savedMessage);
+    }
+
     try {
       await this.refresh(true);
     } finally {
       this.saving = false;
-      if (this.disposed) this.dep.reportOutsideView(result, failed);
-      else this.report(result, failed);
+      if (this.disposed) {
+        this.dependencies.reportOutsideView(result, failed);
+      } else {
+        this.report(result, failed);
+      }
     }
   }
 
-  private track = (id: string) =>
-    !this.local.tracked.has(id) &&
-    (this.local.tracked.add(id), this.dep.track(id));
+  private trackThread = (threadId: string) => {
+    if (!this.local.tracked.has(threadId)) {
+      this.local.tracked.add(threadId);
+      this.dependencies.track(threadId);
+    }
+  };
 
   remember(text = this.editor.getText()) {
-    const id = this.editID;
-    if (!id) return;
-    const old = this.local.drafts.get(id);
-    const entry = old?.text === text ? old : { text, key: randomUUID() };
-    if (text.trim()) this.local.drafts.set(id, entry);
-    else this.local.drafts.delete(id);
-    ((this.editID = undefined), (this.editor.focused = false));
+    const editingId = this.editingThreadId;
+    if (!editingId) {
+      return;
+    }
+    const previousDraft = this.local.drafts.get(editingId);
+    const entry =
+      previousDraft?.text === text
+        ? previousDraft
+        : { text, key: randomUUID() };
+    if (text.trim()) {
+      this.local.drafts.set(editingId, entry);
+    } else {
+      this.local.drafts.delete(editingId);
+    }
+    this.editingThreadId = undefined;
+    this.editor.focused = false;
   }
 
-  edit(id: string) {
+  edit(threadId: string) {
     this.remember();
     this.host?.setCompactDetail?.(true);
-    if (this.layout === "cards" && !this.host?.hasDetail)
+    if (this.layout === "cards" && !this.host?.hasDetail) {
       this.host?.openDetail?.();
-    ((this.editID = id), (this.editor.focused = true));
-    this.editor.setText(this.local.drafts.get(id)?.text ?? "");
+    }
+    this.editingThreadId = threadId;
+    this.editor.focused = true;
+    this.editor.setText(this.local.drafts.get(threadId)?.text ?? "");
     this.draw();
   }
 
   private async save(value: string) {
-    const id = this.editID;
-    if (!id || this.saving) return;
+    const editingId = this.editingThreadId;
+    if (!editingId || this.saving) {
+      return;
+    }
     this.remember(value);
-    const draft = this.local.drafts.get(id);
-    if (!draft) return void this.draw();
-    const { workspace } = this.dep;
-    const retry = () => !this.disposed && this.edit(NEW);
+    const draft = this.local.drafts.get(editingId);
+    if (!draft) {
+      this.draw();
+      return;
+    }
+    const { workspace } = this.dependencies;
+    const retryNewThread = () => {
+      if (!this.disposed) {
+        this.edit(NEW_THREAD_ID);
+      }
+    };
     await this.mutate(async () => {
-      const s = await persistDraft(workspace, this.all, id, draft, retry);
-      this.track(s.threadId);
-      if (id === NEW) this.local.selected = s.threadId;
-      if (this.local.drafts.get(id) === draft) this.local.drafts.delete(id);
-      return s.resolved
+      const saved = await persistDraft(
+        workspace,
+        this.all,
+        editingId,
+        draft,
+        retryNewThread,
+      );
+      this.trackThread(saved.threadId);
+      if (editingId === NEW_THREAD_ID) {
+        this.local.selected = saved.threadId;
+      }
+      if (this.local.drafts.get(editingId) === draft) {
+        this.local.drafts.delete(editingId);
+      }
+      return saved.resolved
         ? "Saved. Reopen this thread before sending."
         : "Saved and ready to send";
     }, "Saved. Updating inbox…");
   }
 
-  select(t: Thread) {
-    if (this.saving || this.disposed) return;
+  select(thread: Thread) {
+    if (this.saving || this.disposed) {
+      return;
+    }
     this.remember();
-    ((this.local.selected = t.id), this.report(""));
+    this.local.selected = thread.id;
+    this.report("");
     void this.loadSelected();
   }
 
-  private send(all: boolean, mode: Mode) {
-    const sel = this.selected;
-    const ok = sel && this.eligible.includes(sel);
-    const work = all ? this.eligible : ok ? [sel] : [];
-    if (!work.length)
-      return this.report(
-        "Nothing ready. Save a reply first; drafts are not sent.",
-      );
-    const { workspace, submit } = this.dep;
+  private send(sendAll: boolean, mode: Mode) {
+    const selected = this.selected;
+    const selectedIsEligible =
+      selected !== undefined && this.eligible.includes(selected);
+    const targets = sendAll
+      ? this.eligible
+      : selectedIsEligible
+        ? [selected]
+        : [];
+    if (!targets.length) {
+      this.report("Nothing ready. Save a reply first; drafts are not sent.");
+      return;
+    }
+    const { workspace, submit } = this.dependencies;
     void this.mutate(async () => {
-      const n = await workspace.send(work, mode, submit, this.track);
-      return n
-        ? `${n} submitted to this Pi session; waiting for acknowledgement`
+      const submittedCount = await workspace.send(
+        targets,
+        mode,
+        submit,
+        this.trackThread,
+      );
+      return submittedCount
+        ? `${submittedCount} submitted to this Pi session; waiting for acknowledgement`
         : "Nothing submitted. Use d for queued deliveries.";
     });
   }
 
   handleInput(data: string) {
-    const key = (k: string) => matchesKey(data, k);
-    if (this.editID) {
-      if (key("escape") || key("tab")) {
-        const id = this.editID;
+    const isKey = (name: string) => matchesKey(data, name);
+    if (this.editingThreadId) {
+      if (isKey("escape") || isKey("tab")) {
+        const editingId = this.editingThreadId;
         this.remember();
-        if (this.local.drafts.has(id))
+        if (this.local.drafts.has(editingId)) {
           this.report("Draft kept in this session");
-      } else if (!this.saving) this.editor.handleInput(data);
-      return void this.draw();
+        }
+      } else if (!this.saving) {
+        this.editor.handleInput(data);
+      }
+      this.draw();
+      return;
     }
-    const h = this.host;
-    if (key("escape")) {
-      if (this.help) this.help = false;
-      else if (h?.hasDetail && h.isExpanded && h.canDock?.()) h.zoom?.(false);
-      else if (h?.hasDetail) h.closeDetail?.();
-      else if (h?.isCompact && h.isCompactDetail) h.setCompactDetail?.(false);
-      else this.dispose();
-      return void this.draw();
+
+    const host = this.host;
+    if (isKey("escape")) {
+      if (this.help) {
+        this.help = false;
+      } else if (host?.hasDetail && host.isExpanded && host.canDock?.()) {
+        host.zoom?.(false);
+      } else if (host?.hasDetail) {
+        host.closeDetail?.();
+      } else if (host?.isCompact && host.isCompactDetail) {
+        host.setCompactDetail?.(false);
+      } else {
+        this.dispose();
+      }
+      this.draw();
+      return;
     }
-    if (this.saving) return;
-    const sel = this.selected;
-    const step = key("up") ? -1 : key("down") ? 1 : 0;
-    const pg = key("pageUp") ? 6 : key("pageDown") ? -6 : 0;
-    if (step) {
-      const rows = this.visible;
-      const i = Math.min(
-        rows.length - 1,
-        Math.max(0, rows.indexOf(sel!) + step),
+
+    if (this.saving) {
+      return;
+    }
+
+    const selected = this.selected;
+    const selectionStep = isKey("up") ? -1 : isKey("down") ? 1 : 0;
+    const scrollDelta = isKey("pageUp") ? 6 : isKey("pageDown") ? -6 : 0;
+
+    if (selectionStep !== 0) {
+      const visibleThreads = this.visible;
+      const currentIndex = selected ? visibleThreads.indexOf(selected) : -1;
+      const nextIndex = Math.min(
+        visibleThreads.length - 1,
+        Math.max(0, currentIndex + selectionStep),
       );
-      if (rows[i]) this.select(rows[i]);
-    } else if (pg && sel) {
+      const nextThread = visibleThreads[nextIndex];
+      if (nextThread) {
+        this.select(nextThread);
+      }
+    } else if (scrollDelta !== 0 && selected) {
+      const currentOffset = this.local.offsets.get(selected.id) ?? 0;
       this.local.offsets.set(
-        sel.id,
-        Math.max(0, (this.local.offsets.get(sel.id) ?? 0) + pg),
+        selected.id,
+        Math.max(0, currentOffset + scrollDelta),
       );
-    } else if (h?.isCompact && key("left")) h.setCompactDetail?.(false);
-    else if (h?.isCompact && sel && (key("return") || key("right")))
-      h.setCompactDetail?.(true);
-    else this.handleKey(data, sel);
+    } else if (host?.isCompact && isKey("left")) {
+      host.setCompactDetail?.(false);
+    } else if (
+      host?.isCompact &&
+      selected &&
+      (isKey("return") || isKey("right"))
+    ) {
+      host.setCompactDetail?.(true);
+    } else {
+      this.handleKey(data, selected);
+    }
+
     this.draw();
   }
 
-  private handleKey(k: string, sel?: Thread) {
-    const h = this.host;
-    const { workspace: ws, submit } = this.dep;
-    if (k === "?") this.help = !this.help;
-    else if (k === "f") void this.refresh(true);
-    else if (k === "n") this.edit(NEW);
-    else if (k === "s" || k === "S" || k === "t")
-      this.send(k === "S", k === "t" ? "steer" : "queue");
-    else if (k === "p") {
+  private handleKey(key: string, selected?: Thread) {
+    const host = this.host;
+    const { workspace, submit } = this.dependencies;
+
+    if (key === "?") {
+      this.help = !this.help;
+      return;
+    }
+    if (key === "f") {
+      void this.refresh(true);
+      return;
+    }
+    if (key === "n") {
+      this.edit(NEW_THREAD_ID);
+      return;
+    }
+    if (key === "s" || key === "S" || key === "t") {
+      this.send(key === "S", key === "t" ? "steer" : "queue");
+      return;
+    }
+    if (key === "p") {
       this.local.project = !this.local.project;
-      this.pickFirst();
+      this.ensureSelection();
       this.report("");
       void this.loadSelected();
-    } else if (k === "z" && h?.hasDetail && h.canDock?.())
-      h.zoom?.(!h.isExpanded);
-    else if (!sel) return;
-    else if (k === "r")
-      sel.status === "draft"
-        ? this.report("Edit this saved draft in Neovim.")
-        : this.edit(sel.id);
-    else if (k === "d")
-      void this.mutate(async () =>
-        (await ws.deliverQueued(sel, submit, this.track))
+      return;
+    }
+    if (key === "z" && host?.hasDetail && host.canDock?.()) {
+      host.zoom?.(!host.isExpanded);
+      return;
+    }
+    if (!selected) {
+      return;
+    }
+    if (key === "r") {
+      if (selected.status === "draft") {
+        this.report("Edit this saved draft in Neovim.");
+      } else {
+        this.edit(selected.id);
+      }
+      return;
+    }
+    if (key === "d") {
+      void this.mutate(async () => {
+        const submittedCount = await workspace.deliverQueued(
+          selected,
+          submit,
+          this.trackThread,
+        );
+        return submittedCount
           ? "1 submitted to this Pi session"
-          : "No queued work for this thread",
-      );
-    else if (k === "m" && this.history?.id === sel.id)
-      void this.mutate(
-        async () => (await ws.seen(sel), "Marked whole thread read"),
-      );
-    else if (k === "x")
-      void this.mutate(
-        async () => (
-          await ws.resolve(sel),
-          sel.status === "resolved" ? "Reopened" : "Resolved"
-        ),
-      );
+          : "No queued work for this thread";
+      });
+      return;
+    }
+    if (key === "m" && this.history?.id === selected.id) {
+      void this.mutate(async () => {
+        await workspace.seen(selected);
+        return "Marked whole thread read";
+      });
+      return;
+    }
+    if (key === "x") {
+      void this.mutate(async () => {
+        await workspace.resolve(selected);
+        return selected.status === "resolved" ? "Reopened" : "Resolved";
+      });
+    }
   }
 
   dispose = () => {
-    if (this.disposed) return;
+    if (this.disposed) {
+      return;
+    }
     this.disposed = true;
     this.lifetime.removeEventListener("abort", this.dispose);
-    this.dep.events.removeEventListener("settled", this.onSettled);
-    (this.reads.abort(), this.selRead?.abort.abort(), clearInterval(this.poll));
-    (this.host?.onDispose?.(), this.done());
+    this.dependencies.events.removeEventListener("settled", this.onSettled);
+    this.viewAbort.abort();
+    this.activeHistoryRead?.abort.abort();
+    clearInterval(this.pollTimer);
+    this.host?.onDispose?.();
+    this.done();
   };
 }

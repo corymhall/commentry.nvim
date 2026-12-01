@@ -43,7 +43,7 @@ const recovery = "Inspect the inbox before retrying a write.";
 export class ExecutorClient {
   private peer?: Peer;
   private closed = false;
-  private next = 0;
+  private nextRequestId = 0;
   private readonly cwd: string;
   private readonly ask: Ask;
   private readonly command: string;
@@ -101,35 +101,43 @@ export class ExecutorClient {
 
   private receive(peer: Peer, packet: Packet) {
     if (typeof packet.id === "number") {
-      if (packet.error) peer.pending.get(packet.id)?.(new Error(packet.error));
-      else if (Object.hasOwn(packet, "result"))
+      if (packet.error) {
+        peer.pending.get(packet.id)?.(new Error(packet.error));
+      } else if (Object.hasOwn(packet, "result")) {
         peer.pending.get(packet.id)?.(undefined, packet.result);
-      else throw new Error("Invalid result");
+      } else {
+        throw new Error("Invalid result");
+      }
       return;
     }
-    const id = packet.prompt_id;
-    if (typeof id !== "number") throw new Error("Invalid message");
+    const promptId = packet.prompt_id;
+    if (typeof promptId !== "number") {
+      throw new Error("Invalid message");
+    }
     if (packet.dismiss) {
-      peer.prompts.get(id)?.abort();
+      peer.prompts.get(promptId)?.abort();
       return;
     }
-    if (!packet.prompt) throw new Error("Missing prompt");
-    const abort = new AbortController();
-    peer.prompts.set(id, abort);
-    const answer = (decision: ExecutorAnswer) => {
-      if (this.peer === peer && !abort.signal.aborted)
+    if (!packet.prompt) {
+      throw new Error("Missing prompt");
+    }
+    const promptAbort = new AbortController();
+    peer.prompts.set(promptId, promptAbort);
+    const sendAnswer = (decision: ExecutorAnswer) => {
+      if (this.peer === peer && !promptAbort.signal.aborted) {
         peer.child.stdin.write(
           JSON.stringify({
             method: "answer",
-            prompt_id: id,
+            prompt_id: promptId,
             answer: decision,
           }) + "\n",
         );
+      }
     };
     void Promise.resolve()
-      .then(() => this.ask(packet.prompt!, abort.signal))
-      .then(answer, () => answer({ action: "cancel" }))
-      .finally(() => peer.prompts.delete(id));
+      .then(() => this.ask(packet.prompt!, promptAbort.signal))
+      .then(sendAnswer, () => sendAnswer({ action: "cancel" }))
+      .finally(() => peer.prompts.delete(promptId));
   }
 
   private disconnect(peer: Peer, error: Error) {
@@ -150,7 +158,7 @@ export class ExecutorClient {
     signal?.throwIfAborted();
     if (this.closed) throw new Error("Commentry client is closed");
     const peer = this.peer ?? this.start();
-    const id = ++this.next;
+    const id = ++this.nextRequestId;
     const request = JSON.stringify({ ...params, id }) + "\n";
     return new Promise<T>((resolve, reject) => {
       const finish = (error?: Error, result?: unknown) => {
@@ -195,26 +203,25 @@ export async function promptExecutor(
 ): Promise<ExecutorAnswer> {
   if (signal.aborted) return { action: "cancel" };
   if (prompt.approvalUrl) {
-    const ok = await ctx.ui.confirm(
+    const confirmed = await ctx.ui.confirm(
       "Executor browser review",
       `${prompt.message}\n${prompt.approvalUrl}\nContinue after responding in the browser.`,
       { signal },
     );
-    return { action: ok ? "accept" : "cancel" };
+    return { action: confirmed ? "accept" : "cancel" };
   }
   if (prompt.kind === "approval") {
     const choice = await ctx.ui.select(prompt.message, ["Decline", "Approve"], {
       signal,
       blockedKind: "permission",
     });
-    return {
-      action:
-        choice === "Approve"
-          ? "accept"
-          : choice === "Decline"
-            ? "decline"
-            : "cancel",
-    };
+    if (choice === "Approve") {
+      return { action: "accept" };
+    }
+    if (choice === "Decline") {
+      return { action: "decline" };
+    }
+    return { action: "cancel" };
   }
   const fields = prompt.fields.length ? ` (${prompt.fields.join(", ")})` : "";
   for (;;) {
@@ -223,7 +230,9 @@ export async function promptExecutor(
       "{}",
       { signal },
     );
-    if (text === undefined) return { action: "cancel" };
+    if (text === undefined) {
+      return { action: "cancel" };
+    }
     try {
       const content = JSON.parse(text) as ExecutorAnswer["content"];
       const valid =
@@ -231,11 +240,14 @@ export async function promptExecutor(
         typeof content === "object" &&
         !Array.isArray(content) &&
         Object.values(content).every(
-          (v) =>
-            ["string", "number", "boolean"].includes(typeof v) ||
-            (Array.isArray(v) && v.every((i) => typeof i === "string")),
+          (value) =>
+            ["string", "number", "boolean"].includes(typeof value) ||
+            (Array.isArray(value) &&
+              value.every((item) => typeof item === "string")),
         );
-      if (valid) return { action: "accept", content };
+      if (valid) {
+        return { action: "accept", content };
+      }
     } catch {
       /* JSON object required. */
     }

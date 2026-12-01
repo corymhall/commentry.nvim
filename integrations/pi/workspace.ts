@@ -160,11 +160,15 @@ export class Workspace {
       threads.push(...page.threads);
       next = page.next;
     }
-    return threads.sort(
-      (a, b) =>
-        Number(a.status === "resolved") - Number(b.status === "resolved") ||
-        b.last_seq - a.last_seq,
-    );
+    return threads.sort((left, right) => {
+      const resolvedOrder =
+        Number(left.status === "resolved") -
+        Number(right.status === "resolved");
+      if (resolvedOrder !== 0) {
+        return resolvedOrder;
+      }
+      return right.last_seq - left.last_seq;
+    });
   }
 
   async view(request: ViewRequest, signal?: AbortSignal): Promise<ViewRead> {
@@ -279,11 +283,15 @@ export class Workspace {
     onSubmitted?: (id: string) => void,
   ) {
     const eligible = [
-      ...new Map(threads.filter(ready).map((t) => [t.id, t])).values(),
+      ...new Map(
+        threads.filter(ready).map((thread) => [thread.id, thread]),
+      ).values(),
     ];
-    if (!eligible.length) return 0;
-    let count = 0;
-    const skipped: string[] = [];
+    if (!eligible.length) {
+      return 0;
+    }
+    let submittedCount = 0;
+    const skippedThreadIds: string[] = [];
     for (let offset = 0; offset < eligible.length; offset += 25) {
       try {
         const { items, skipped_thread_ids = [] } = await this.write<{
@@ -296,20 +304,20 @@ export class Workspace {
           mode,
           target_session: this.sessionID,
         });
-        count += await this.notify(items, mode, submit, onSubmitted);
-        skipped.push(...skipped_thread_ids);
+        submittedCount += await this.notify(items, mode, submit, onSubmitted);
+        skippedThreadIds.push(...skipped_thread_ids);
       } catch (error) {
         throw new Error(
-          `${count ? `${count} already submitted. ` : ""}${String(error)}`,
+          `${submittedCount ? `${submittedCount} already submitted. ` : ""}${String(error)}`,
         );
       }
     }
-    if (skipped.length) {
+    if (skippedThreadIds.length) {
       throw new Error(
-        `${count ? `${count} already submitted. ` : ""}Skipped ${skipped.length} thread(s) without a human message.`,
+        `${submittedCount ? `${submittedCount} already submitted. ` : ""}Skipped ${skippedThreadIds.length} thread(s) without a human message.`,
       );
     }
-    return count;
+    return submittedCount;
   }
 
   async deliverQueued(

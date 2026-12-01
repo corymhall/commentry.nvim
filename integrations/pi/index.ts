@@ -44,22 +44,25 @@ export default function commentry(pi: ExtensionAPI) {
     });
 
   function getExecutor(ctx: ExtensionContext) {
-    return (executorClient ??= new ExecutorClient(
-      ctx.cwd,
-      async (prompt, signal) => {
-        const viewSignal = reviewLifetime?.signal;
-        const promptSignal = viewSignal
-          ? AbortSignal.any([signal, viewSignal])
-          : signal;
-        const restore = suspendReview?.();
-        try {
-          return await promptExecutor(current ?? ctx, prompt, promptSignal);
-        } finally {
-          restore?.();
-        }
-      },
-      executable(),
-    ));
+    if (!executorClient) {
+      executorClient = new ExecutorClient(
+        ctx.cwd,
+        async (prompt, signal) => {
+          const viewSignal = reviewLifetime?.signal;
+          const promptSignal = viewSignal
+            ? AbortSignal.any([signal, viewSignal])
+            : signal;
+          const restore = suspendReview?.();
+          try {
+            return await promptExecutor(current ?? ctx, prompt, promptSignal);
+          } finally {
+            restore?.();
+          }
+        },
+        executable(),
+      );
+    }
+    return executorClient;
   }
 
   pi.registerTool({
@@ -69,7 +72,9 @@ export default function commentry(pi: ExtensionAPI) {
       "Read and write conversations in the current Commentry worktree. Actions: list (inbox.sync), read (inbox.thread with thread_id and optional snapshot), create (single title/body or batch items, with durable key), reply (thread_id/body/key), resolve (thread_id/resolved/key), read_state (thread_id/seen_seq or unread/key). For captures, batch publication, and COMMENTRY_BATCH deliveries, read the Commentry skill and call deliveries.get, deliveries.ack, and deliveries.finish through Executor.",
     defaultActive: false,
     parameters: Type.Object({
-      action: Type.Union(operations.map((v) => Type.Literal(v))),
+      action: Type.Union(
+        operations.map((operation) => Type.Literal(operation)),
+      ),
       input: Type.Record(Type.String(), Type.Unknown()),
     }),
     async execute(_id, params, signal, _update, ctx) {
@@ -104,23 +109,24 @@ export default function commentry(pi: ExtensionAPI) {
     tracked = new Set(
       ctx.sessionManager
         .getEntries()
-        .flatMap((e) =>
-          e.type === "custom" &&
-          e.customType === threadEntry &&
-          typeof e.data === "string"
-            ? [e.data]
+        .flatMap((entry) =>
+          entry.type === "custom" &&
+          entry.customType === threadEntry &&
+          typeof entry.data === "string"
+            ? [entry.data]
             : [],
         ),
     );
-    const prior = receiver;
+    const previousReceiver = receiver;
     receiver = undefined;
-    await prior?.close();
+    await previousReceiver?.close();
     if (current !== ctx || !ctx.hasUI) return;
-    const warn = (e: unknown) =>
+    const notifyWarning = (error: unknown) => {
       ctx.ui.notify(
-        `Commentry: ${e instanceof Error ? e.message : String(e)}`,
+        `Commentry: ${error instanceof Error ? error.message : String(error)}`,
         "warning",
       );
+    };
     try {
       const local = await checkoutScope(ctx.cwd, ctx.cwd);
       // Backend availability must not prevent local delivery to this session.
@@ -153,7 +159,7 @@ export default function commentry(pi: ExtensionAPI) {
           ctx.ui.setStatus("commentry", "Commentry: native");
         } catch (error) {
           if (current !== ctx) return;
-          warn(error);
+          notifyWarning(error);
         }
       }
       await getExecutor(ctx).call("inbox.sync", {
@@ -173,7 +179,7 @@ export default function commentry(pi: ExtensionAPI) {
         "commentry",
         receiver ? "Commentry: native" : "Commentry: disconnected",
       );
-      warn(error);
+      notifyWarning(error);
     }
   });
 
@@ -246,7 +252,7 @@ export default function commentry(pi: ExtensionAPI) {
           workspace: threadData.workspace,
           cache: threadData.cache,
           events: reviewEvents,
-          ctx,
+          context: ctx,
           local: review,
           track(id) {
             if (current?.sessionManager.getSessionId() === session) {
@@ -293,18 +299,19 @@ export default function commentry(pi: ExtensionAPI) {
       "Show or close Commentry threads: /threads [inbox|cards|close]",
     async handler(args, ctx) {
       if (ctx.mode !== "tui") return;
-      const req = args.trim();
-      if (req === "close") {
+      const subcommand = args.trim();
+      if (subcommand === "close") {
         reviewLifetime?.abort();
         reviewLifetime = undefined;
         suspendReview = undefined;
         return;
       }
-      if (req && req !== "inbox" && req !== "cards") {
+      if (subcommand && subcommand !== "inbox" && subcommand !== "cards") {
         ctx.ui.notify("Use /threads [inbox|cards|close]", "warning");
         return;
       }
-      const view = req === "inbox" || req === "cards" ? req : layout;
+      const view =
+        subcommand === "inbox" || subcommand === "cards" ? subcommand : layout;
       if (reviewLifetime && layout === view) return;
       reviewLifetime?.abort();
       suspendReview = undefined;

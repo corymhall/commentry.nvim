@@ -10,175 +10,270 @@ import {
   authorLabel,
   frame,
   helpKeys,
-  NEW,
+  NEW_THREAD_ID,
   oneLine,
-  pad,
-  safe,
+  padToWidth,
   shortcuts,
+  stripControlChars,
   type ViewHost,
 } from "./threads.ts";
 import { ready, type Thread, type ThreadHistory } from "./workspace.ts";
 
-export function threadPreview(ctrl: ThreadsController, t: Thread) {
-  const h = ctrl.dep.cache.history(t.id);
-  const m = h && h.content >= t.content_seq ? h.messages.at(-1) : undefined;
-  return m ? `${authorLabel(m)}: ${oneLine(m.body).trim()}` : "";
+export function threadPreview(controller: ThreadsController, thread: Thread) {
+  const history = controller.dependencies.cache.history(thread.id);
+  const lastMessage =
+    history && history.content >= thread.content_seq
+      ? history.messages.at(-1)
+      : undefined;
+  if (!lastMessage) {
+    return "";
+  }
+  return `${authorLabel(lastMessage)}: ${oneLine(lastMessage.body).trim()}`;
 }
 
-const stateLabels = {
+type BadgeColor = "muted" | "accent" | "warning" | "success";
+
+const DELIVERY_STATE_BADGES = {
   working: ["Working", "accent"],
   sent: ["Sent", "accent"],
   queued: ["Queued", "muted"],
 } as const;
 
-export function badges(ctrl: ThreadsController, t: Thread) {
-  const st: readonly [string, "muted" | "accent" | "warning" | "success"] =
-    t.delivery
-      ? stateLabels[t.delivery.state]
-      : ctrl.local.drafts.has(t.id)
-        ? ["Draft", "warning"]
-        : t.status === "resolved"
-          ? ["Resolved", "muted"]
-          : t.status === "draft"
-            ? ["Saved draft", "warning"]
-            : ready(t)
-              ? ["Ready to send", "success"]
-              : ["Open", "muted"];
-  const parts = [ctrl.theme.fg(st[1], st[0])];
-  if (t.unread) parts.push(ctrl.theme.fg("accent", "● Unread"));
-  if (t.status === "resolved" && st[0] !== "Resolved")
-    parts.push(ctrl.theme.fg("muted", "Resolved"));
-  if (ctrl.local.drafts.has(t.id) && st[0] !== "Draft")
-    parts.push(ctrl.theme.fg("warning", "Draft"));
-  return parts.join(ctrl.theme.fg("dim", " · "));
+function primaryBadge(
+  controller: ThreadsController,
+  thread: Thread,
+): readonly [string, BadgeColor] {
+  if (thread.delivery) {
+    return DELIVERY_STATE_BADGES[thread.delivery.state];
+  }
+  if (controller.local.drafts.has(thread.id)) {
+    return ["Draft", "warning"];
+  }
+  if (thread.status === "resolved") {
+    return ["Resolved", "muted"];
+  }
+  if (thread.status === "draft") {
+    return ["Saved draft", "warning"];
+  }
+  if (ready(thread)) {
+    return ["Ready to send", "success"];
+  }
+  return ["Open", "muted"];
 }
 
-export const countsSummary = (ctrl: ThreadsController) =>
-  `${ctrl.visible.filter((t) => t.unread).length} unread${ctrl.theme.fg("dim", " · ")}${ctrl.eligible.length} ready`;
+export function badges(controller: ThreadsController, thread: Thread) {
+  const [label, color] = primaryBadge(controller, thread);
+  const parts = [controller.theme.fg(color, label)];
+  if (thread.unread) {
+    parts.push(controller.theme.fg("accent", "● Unread"));
+  }
+  if (thread.status === "resolved" && label !== "Resolved") {
+    parts.push(controller.theme.fg("muted", "Resolved"));
+  }
+  if (controller.local.drafts.has(thread.id) && label !== "Draft") {
+    parts.push(controller.theme.fg("warning", "Draft"));
+  }
+  return parts.join(controller.theme.fg("dim", " · "));
+}
 
-export const scopeLabel = (ctrl: ThreadsController) =>
-  !ctrl.local.project
-    ? "This session"
-    : isWorktreeScoped(ctrl.dep.workspace.scope)
-      ? "This worktree"
-      : "Project";
+export function countsSummary(controller: ThreadsController) {
+  const unreadCount = controller.visible.filter(
+    (thread) => thread.unread,
+  ).length;
+  const separator = controller.theme.fg("dim", " · ");
+  return `${unreadCount} unread${separator}${controller.eligible.length} ready`;
+}
 
-export const statusText = (ctrl: ThreadsController) =>
-  ctrl.warning
-    ? ctrl.message
-    : ctrl.catalogError || ctrl.historyError || ctrl.message;
+export function scopeLabel(controller: ThreadsController) {
+  if (!controller.local.project) {
+    return "This session";
+  }
+  if (isWorktreeScoped(controller.dependencies.workspace.scope)) {
+    return "This worktree";
+  }
+  return "Project";
+}
 
-const compactMenu = "↑↓:Select|Enter:Open|n:New|p:Scope|?:Keys|Esc:Close"
-  .split("|")
-  .map((p) => p.split(":") as [string, string]);
+export function statusText(controller: ThreadsController) {
+  if (controller.warning) {
+    return controller.message;
+  }
+  return (
+    controller.catalogError || controller.historyError || controller.message
+  );
+}
+
+const COMPACT_MENU_SHORTCUTS: readonly [string, string][] = [
+  ["↑↓", "Select"],
+  ["Enter", "Open"],
+  ["n", "New"],
+  ["p", "Scope"],
+  ["?", "Keys"],
+  ["Esc", "Close"],
+];
 
 export class ChatRenderer {
   private timeline?: { width: number; history: ThreadHistory; rows: string[] };
+
   invalidate() {
     this.timeline = undefined;
   }
 
-  private renderMessages(theme: Theme, hist: ThreadHistory, w: number) {
-    if (this.timeline?.history === hist && this.timeline.width === w)
+  private renderMessages(
+    theme: Theme,
+    history: ThreadHistory,
+    width: number,
+  ): string[] {
+    if (this.timeline?.history === history && this.timeline.width === width) {
       return this.timeline.rows;
-    const md = getMarkdownTheme();
-    const rows = hist.messages.flatMap((m) => {
-      const who = theme.bold(
-        theme.fg(m.author_kind === "agent" ? "accent" : "text", authorLabel(m)),
-      );
-      const d = new Date(m.created_at);
-      const at = Number.isFinite(d.getTime())
-        ? `  ${d.toISOString().slice(0, 16).replace("T", " ")} UTC`
+    }
+    const markdownTheme = getMarkdownTheme();
+    const rows = history.messages.flatMap((message) => {
+      const authorColor = message.author_kind === "agent" ? "accent" : "text";
+      const author = theme.bold(theme.fg(authorColor, authorLabel(message)));
+      const timestamp = new Date(message.created_at);
+      const formattedTime = Number.isFinite(timestamp.getTime())
+        ? `  ${timestamp.toISOString().slice(0, 16).replace("T", " ")} UTC`
         : "";
-      const body = new Markdown(safe(m.body), 0, 0, md).render(w - 4);
+      const bodyLines = new Markdown(
+        stripControlChars(message.body),
+        0,
+        0,
+        markdownTheme,
+      ).render(width - 4);
       return [
-        ` ${who}${theme.fg("muted", at)}`,
-        ...body.map((l) => `  ${theme.fg("border", "│")} ${l}`),
+        ` ${author}${theme.fg("muted", formattedTime)}`,
+        ...bodyLines.map((line) => `  ${theme.fg("border", "│")} ${line}`),
         "",
       ];
     });
-    return (this.timeline = { history: hist, width: w, rows }).rows;
+    this.timeline = { history, width, rows };
+    return rows;
   }
 
-  render(ctrl: ThreadsController, w: number, h: number, compact: boolean) {
-    if (w < 16 || h < 5) return [" Opening…"];
-    const theme = ctrl.theme;
-    const t = ctrl.selected;
-    const edit = ctrl.editID;
-    const title =
-      edit === NEW
-        ? "New thread · title on first line"
-        : t
-          ? oneLine(t.title)
-          : "No selected thread";
-    const top = [theme.bold(theme.fg("accent", ` ${title}`))];
-    if (t && edit !== NEW) top.push(` ${badges(ctrl, t)}`);
-    top.push(theme.fg("border", "─".repeat(w)));
+  render(
+    controller: ThreadsController,
+    width: number,
+    height: number,
+    isCompact: boolean,
+  ): string[] {
+    if (width < 16 || height < 5) {
+      return [" Opening…"];
+    }
+    const theme = controller.theme;
+    const selectedThread = controller.selected;
+    const editingThreadId = controller.editingThreadId;
+    const isCreatingNew = editingThreadId === NEW_THREAD_ID;
 
-    let msgs: string[] = [];
-    const hist = ctrl.history;
-    if (t && edit !== NEW && hist?.id === t.id) {
-      if (hist.content < t.content_seq)
-        top.push(theme.fg("muted", " Refreshing conversation…"));
-      const rows = this.renderMessages(theme, hist, w);
-      msgs = rows.length ? rows : [" No messages yet."];
-    } else if (t && edit !== NEW)
-      msgs = [theme.fg("muted", " Loading conversation…")];
-    else if (edit !== NEW)
-      msgs = [theme.fg("muted", " Select a thread or start a new one.")];
+    let title = "No selected thread";
+    if (isCreatingNew) {
+      title = "New thread · title on first line";
+    } else if (selectedThread) {
+      title = oneLine(selectedThread.title);
+    }
 
-    const draft = ctrl.local.drafts.get(edit === NEW || !t ? NEW : t.id);
-    const acts: [string, string][] = [];
-    if (t && t.status !== "draft")
-      acts.push(["r", draft ? "Resume draft" : "Reply"]);
-    acts.push(["n", "New"]);
-    if (t && ctrl.eligible.includes(t)) acts.push(["s", "Send"]);
-    if (t?.delivery?.state === "queued") acts.push(["d", "Deliver queued"]);
-    if (t?.unread) acts.push(["m", "Mark read"]);
-    acts.push(["?", "Keys"], ["Esc", compact ? "Back to list" : "Back"]);
+    const headerLines = [theme.bold(theme.fg("accent", ` ${title}`))];
+    if (selectedThread && !isCreatingNew) {
+      headerLines.push(` ${badges(controller, selectedThread)}`);
+    }
+    headerLines.push(theme.fg("border", "─".repeat(width)));
 
-    const footer = edit
+    let messageLines: string[] = [];
+    const history = controller.history;
+    if (selectedThread && !isCreatingNew && history?.id === selectedThread.id) {
+      if (history.content < selectedThread.content_seq) {
+        headerLines.push(theme.fg("muted", " Refreshing conversation…"));
+      }
+      const renderedRows = this.renderMessages(theme, history, width);
+      messageLines = renderedRows.length ? renderedRows : [" No messages yet."];
+    } else if (selectedThread && !isCreatingNew) {
+      messageLines = [theme.fg("muted", " Loading conversation…")];
+    } else if (!isCreatingNew) {
+      messageLines = [
+        theme.fg("muted", " Select a thread or start a new one."),
+      ];
+    }
+
+    const draftKey =
+      isCreatingNew || !selectedThread ? NEW_THREAD_ID : selectedThread.id;
+    const draft = controller.local.drafts.get(draftKey);
+
+    const actions: [string, string][] = [];
+    if (selectedThread && selectedThread.status !== "draft") {
+      actions.push(["r", draft ? "Resume draft" : "Reply"]);
+    }
+    actions.push(["n", "New"]);
+    if (selectedThread && controller.eligible.includes(selectedThread)) {
+      actions.push(["s", "Send"]);
+    }
+    if (selectedThread?.delivery?.state === "queued") {
+      actions.push(["d", "Deliver queued"]);
+    }
+    if (selectedThread?.unread) {
+      actions.push(["m", "Mark read"]);
+    }
+    actions.push(["?", "Keys"], ["Esc", isCompact ? "Back to list" : "Back"]);
+
+    const footerLines = editingThreadId
       ? [
           theme.fg("muted", " Enter save · Shift+Enter newline · Esc keep"),
-          ...ctrl.editor
-            .render(w - 2)
+          ...controller.editor
+            .render(width - 2)
             .slice(1, -1)
             .slice(-4)
-            .map((l) => ` ${l}`),
+            .map((line) => ` ${line}`),
         ]
       : [
           ...(draft
             ? [theme.fg("warning", ` Draft: ${oneLine(draft.text)}`)]
             : []),
-          ...shortcuts(theme, acts, w, 3),
+          ...shortcuts(theme, actions, width, 3),
         ];
-    if (ctrl.help && !edit)
-      msgs = [
+
+    if (controller.help && !editingThreadId) {
+      messageLines = [
         " Keyboard shortcuts",
         "",
-        ...shortcuts(theme, helpKeys(ctrl.layout === "cards"), w, Infinity),
+        ...shortcuts(
+          theme,
+          helpKeys(controller.layout === "cards"),
+          width,
+          Infinity,
+        ),
       ];
-    const msg = statusText(ctrl);
-    if (msg) {
-      const err =
-        ctrl.warning || Boolean(ctrl.catalogError || ctrl.historyError);
-      footer.push(theme.fg(err ? "warning" : "muted", ` ${msg}`));
     }
-    const room = Math.max(0, h - top.length - footer.length);
-    const off =
-      t && !ctrl.help
+
+    const statusMessage = statusText(controller);
+    if (statusMessage) {
+      const hasError =
+        controller.warning ||
+        Boolean(controller.catalogError || controller.historyError);
+      footerLines.push(
+        theme.fg(hasError ? "warning" : "muted", ` ${statusMessage}`),
+      );
+    }
+
+    const availableHeight = Math.max(
+      0,
+      height - headerLines.length - footerLines.length,
+    );
+    const scrollOffset =
+      selectedThread && !controller.help
         ? Math.min(
-            ctrl.local.offsets.get(t.id) ?? 0,
-            Math.max(0, msgs.length - room),
+            controller.local.offsets.get(selectedThread.id) ?? 0,
+            Math.max(0, messageLines.length - availableHeight),
           )
         : 0;
-    const end =
-      ctrl.help && !edit ? Math.min(room, msgs.length) : msgs.length - off;
+    const sliceEnd =
+      controller.help && !editingThreadId
+        ? Math.min(availableHeight, messageLines.length)
+        : messageLines.length - scrollOffset;
+
     return [
-      ...top,
-      ...msgs.slice(Math.max(0, end - room), end),
-      ...Array<string>(Math.max(0, room - end)).fill(""),
-      ...footer,
+      ...headerLines,
+      ...messageLines.slice(Math.max(0, sliceEnd - availableHeight), sliceEnd),
+      ...Array<string>(Math.max(0, availableHeight - sliceEnd)).fill(""),
+      ...footerLines,
     ];
   }
 }
@@ -189,134 +284,184 @@ export class InboxView implements Component, ViewHost {
   private readonly chat = new ChatRenderer();
   readonly showHistory = true;
 
-  constructor(private readonly ctrl: ThreadsController) {
-    ctrl.attach(this);
+  constructor(private readonly controller: ThreadsController) {
+    controller.attach(this);
   }
+
   get focused() {
     return this.focusedHere;
   }
-  set focused(v: boolean) {
-    this.focusedHere = v;
-    this.ctrl.editor.focused = v && !!this.ctrl.editID;
+
+  set focused(isFocused: boolean) {
+    this.focusedHere = isFocused;
+    this.controller.editor.focused =
+      isFocused && Boolean(this.controller.editingThreadId);
   }
+
   get isCompact() {
-    return this.ctrl.tui.terminal.columns < 76;
+    return this.controller.tui.terminal.columns < 76;
   }
+
   get isCompactDetail() {
     return this.compactDetail;
   }
+
   setCompactDetail(open: boolean) {
     this.compactDetail = open;
   }
+
   invalidate() {
     this.chat.invalidate();
-    this.ctrl.editor.invalidate();
+    this.controller.editor.invalidate();
   }
-  handleInput = (data: string) => this.ctrl.handleInput(data);
 
-  private catalogRows(h: number, w: number) {
-    const cat = this.ctrl.visible;
-    if (!cat.length) {
-      const text = this.ctrl.catalogError
-        ? " Could not load threads · f Retry"
-        : this.ctrl.dep.cache.catalog
-          ? " No threads in this scope"
-          : " Loading threads…";
-      return [this.ctrl.theme.fg("muted", text)];
+  handleInput = (data: string) => {
+    this.controller.handleInput(data);
+  };
+
+  private catalogRows(height: number, width: number): string[] {
+    const threads = this.controller.visible;
+    if (!threads.length) {
+      let emptyText = " Loading threads…";
+      if (this.controller.catalogError) {
+        emptyText = " Could not load threads · f Retry";
+      } else if (this.controller.dependencies.cache.catalog) {
+        emptyText = " No threads in this scope";
+      }
+      return [this.controller.theme.fg("muted", emptyText)];
     }
-    const idx = Math.max(
+
+    const selectedIndex = Math.max(
       0,
-      cat.findIndex((t) => t.id === this.ctrl.local.selected),
+      threads.findIndex(
+        (thread) => thread.id === this.controller.local.selected,
+      ),
     );
-    const count = Math.max(1, Math.floor(h / 2));
-    const start = Math.min(
-      Math.max(0, idx - count + 1),
-      Math.max(0, cat.length - count),
+    const visibleCount = Math.max(1, Math.floor(height / 2));
+    const startIndex = Math.min(
+      Math.max(0, selectedIndex - visibleCount + 1),
+      Math.max(0, threads.length - visibleCount),
     );
-    return cat.slice(start, start + count).flatMap((t) => {
-      const sel = t.id === this.ctrl.local.selected;
-      const title = pad(`${sel ? " › " : "   "}${oneLine(t.title)}`, w);
-      return [
-        sel
-          ? this.ctrl.theme.style(title, {
-              fg: "accent",
-              bg: "selectedBg",
-              bold: true,
-            })
-          : title,
-        `   ${badges(this.ctrl, t)}`,
-      ];
-    });
+
+    return threads
+      .slice(startIndex, startIndex + visibleCount)
+      .flatMap((thread) => {
+        const isSelected = thread.id === this.controller.local.selected;
+        const prefix = isSelected ? " › " : "   ";
+        const titleLine = padToWidth(
+          `${prefix}${oneLine(thread.title)}`,
+          width,
+        );
+        return [
+          isSelected
+            ? this.controller.theme.style(titleLine, {
+                fg: "accent",
+                bg: "selectedBg",
+                bold: true,
+              })
+            : titleLine,
+          `   ${badges(this.controller, thread)}`,
+        ];
+      });
   }
 
-  render(width: number) {
-    const theme = this.ctrl.theme;
-    const h = this.ctrl.tui.terminal.rows;
-    const w = width - 2;
-    if (w < 28 || h < 12)
+  render(width: number): string[] {
+    const theme = this.controller.theme;
+    const terminalRows = this.controller.tui.terminal.rows;
+    const innerWidth = width - 2;
+    if (innerWidth < 28 || terminalRows < 12) {
       return frame(
         theme,
         [" Enlarge terminal for Commentry. Esc closes."],
         width,
-        h,
+        terminalRows,
       );
-    const header = [
+    }
+
+    const headerLines = [
       theme.bold(theme.fg("accent", " Commentry Inbox")) +
-        theme.fg("muted", `  /  ${scopeLabel(this.ctrl)}`),
-      ` ${countsSummary(this.ctrl)}`,
-      theme.fg("border", "─".repeat(w)),
+        theme.fg("muted", `  /  ${scopeLabel(this.controller)}`),
+      ` ${countsSummary(this.controller)}`,
+      theme.fg("border", "─".repeat(innerWidth)),
     ];
-    const avail = h - header.length - 2;
+    const bodyHeight = terminalRows - headerLines.length - 2;
+
     if (this.isCompact) {
-      const menu = shortcuts(theme, compactMenu, w, 3);
-      const err = this.ctrl.warning || Boolean(this.ctrl.catalogError);
-      const msg = statusText(this.ctrl);
-      const footer = msg
-        ? [theme.fg(err ? "warning" : "muted", ` ${msg}`), ...menu]
-        : menu;
-      const room = Math.max(0, avail - footer.length);
-      const rows = this.ctrl.help
+      const menuLines = shortcuts(theme, COMPACT_MENU_SHORTCUTS, innerWidth, 3);
+      const hasError =
+        this.controller.warning || Boolean(this.controller.catalogError);
+      const statusMessage = statusText(this.controller);
+      const footerLines = statusMessage
+        ? [
+            theme.fg(hasError ? "warning" : "muted", ` ${statusMessage}`),
+            ...menuLines,
+          ]
+        : menuLines;
+      const availableHeight = Math.max(0, bodyHeight - footerLines.length);
+      const rows = this.controller.help
         ? [
             " Keyboard shortcuts",
             "",
-            ...shortcuts(theme, helpKeys(false), w, Infinity),
-          ].slice(0, room)
-        : this.catalogRows(room, w);
-      const body =
-        this.ctrl.editID || this.compactDetail
-          ? this.chat.render(this.ctrl, w, avail, true)
+            ...shortcuts(theme, helpKeys(false), innerWidth, Infinity),
+          ].slice(0, availableHeight)
+        : this.catalogRows(availableHeight, innerWidth);
+      const bodyLines =
+        this.controller.editingThreadId || this.compactDetail
+          ? this.chat.render(this.controller, innerWidth, bodyHeight, true)
           : [
               ...rows,
-              ...Array<string>(Math.max(0, room - rows.length)).fill(""),
-              ...footer,
+              ...Array<string>(Math.max(0, availableHeight - rows.length)).fill(
+                "",
+              ),
+              ...footerLines,
             ];
-      return frame(theme, [...header, ...body], width, h);
+      return frame(theme, [...headerLines, ...bodyLines], width, terminalRows);
     }
-    const left = Math.max(23, Math.min(37, Math.floor(w * 0.3)));
-    const side = [
-      theme.bold(theme.fg("muted", ` Threads (${this.ctrl.visible.length})`)),
-      ...this.catalogRows(avail - 2, left),
+
+    const sidebarWidth = Math.max(
+      23,
+      Math.min(37, Math.floor(innerWidth * 0.3)),
+    );
+    const sidebarLines = [
+      theme.bold(
+        theme.fg("muted", ` Threads (${this.controller.visible.length})`),
+      ),
+      ...this.catalogRows(bodyHeight - 2, sidebarWidth),
       " p  Change scope",
     ];
-    const pane = this.chat.render(this.ctrl, w - left - 1, avail, false);
-    const wall = theme.fg("border", "│");
-    const body = Array.from(
-      { length: avail },
-      (_, i) => `${pad(side[i] ?? "", left)}${wall}${pane[i] ?? ""}`,
+    const chatLines = this.chat.render(
+      this.controller,
+      innerWidth - sidebarWidth - 1,
+      bodyHeight,
+      false,
     );
-    return frame(theme, [...header, ...body], width, h);
+    const divider = theme.fg("border", "│");
+    const bodyLines = Array.from(
+      { length: bodyHeight },
+      (_, rowIndex) =>
+        `${padToWidth(sidebarLines[rowIndex] ?? "", sidebarWidth)}${divider}${chatLines[rowIndex] ?? ""}`,
+    );
+    return frame(theme, [...headerLines, ...bodyLines], width, terminalRows);
   }
 
   suspend(overlay: OverlayHandle) {
-    this.ctrl.prompting = true;
-    const vis = !overlay.isHidden();
-    const foc = vis && overlay.isFocused();
-    if (vis) overlay.setHidden(true);
+    this.controller.prompting = true;
+    const wasVisible = !overlay.isHidden();
+    const wasFocused = wasVisible && overlay.isFocused();
+    if (wasVisible) {
+      overlay.setHidden(true);
+    }
     return () => {
-      if (this.ctrl.disposed) return;
-      if (vis) overlay.setHidden(false);
-      if (foc) overlay.focus();
-      this.ctrl.prompting = false;
+      if (this.controller.disposed) {
+        return;
+      }
+      if (wasVisible) {
+        overlay.setHidden(false);
+      }
+      if (wasFocused) {
+        overlay.focus();
+      }
+      this.controller.prompting = false;
     };
   }
 }
