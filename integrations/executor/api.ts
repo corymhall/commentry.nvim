@@ -1,7 +1,6 @@
 import {
   array,
   boolean,
-  json,
   jsonSchema,
   mutation,
   number,
@@ -58,7 +57,7 @@ const captureInput = object({
   first_line: optionalNumber,
   start_offset: optionalNumber,
   end_offset: optionalNumber,
-  provenance: json().optional() as Schema<
+  provenance: jsonSchema({ type: "object" }).optional() as Schema<
     Record<string, unknown> | undefined,
     true
   >,
@@ -169,6 +168,7 @@ const inputs = {
     key: nonEmptyString,
     delivery_id: optionalNonEmptyString,
     thread_id: optionalNonEmptyString,
+    generation: optionalNumber,
     queued_only: boolean().optional(),
   }),
   get: object({
@@ -376,6 +376,7 @@ const deliveryRecordShape = jsonObject({
   result_message_id: jsonNullableString,
   created_seq: jsonNumber,
   updated_seq: jsonNumber,
+  snapshot_seq: jsonNumber,
 });
 
 const outputs = {
