@@ -39,8 +39,8 @@ function M.inspect(thread)
     "Thread details",
     "",
     "ID       " .. thread.id,
-    "Project  " .. (thread.project_id or thread.project),
-    "Checkout " .. thread.project,
+    "Project  " .. (thread.project_id or thread.project or "Unknown"),
+    "Checkout " .. (thread.project or "Different worktree"),
     "Created  "
       .. (thread.created_at or (thread.messages and thread.messages[1] and thread.messages[1].at) or "Unknown"),
     "Source   " .. (thread.source and (thread.source.path or thread.source.origin or "Copied text") or "Not loaded"),
@@ -108,7 +108,7 @@ local function create_with_guard(project, input_builder, fingerprint, key_state,
       end
       finish({ id = id, scope = scope })
     end)
-  end)
+  end, { refresh = true })
 end
 
 function M.new_thread(active_view, initial, source, project)
@@ -246,9 +246,6 @@ function M.toggle_resolve(view)
   end
   Api.resolve(thread.id, not thread.resolved, Api.key(), function(result, err)
     if not view.closed and report(result, err) then
-      if not thread.resolved and thread.unread then
-        Sync.mark_read(view, true)
-      end
       Sync.refresh(view)
     end
   end)
@@ -327,6 +324,10 @@ function M.jump_source(view)
   end
   if not section or not section.source or section.source.kind ~= "file" then
     Util.warn("This section has no code location. Use gl to choose a code section.")
+    return
+  end
+  if thread.foreign_worktree or not thread.project then
+    Util.warn("Open the thread's worktree to jump to its code")
     return
   end
   local ok, err = Locations.jump(vim.tbl_extend("force", thread, { source = section.source }), view.origin_win)

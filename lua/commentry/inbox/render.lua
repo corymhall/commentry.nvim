@@ -97,7 +97,7 @@ function M.list(view)
     local location = source and source.kind == "file" and vim.fs.basename(source.path) .. ":" .. source.first
       or source and source.origin ~= "general" and "Text"
       or "Project"
-    if not view.project then
+    if not view.project and thread.project then
       location = vim.fs.basename(thread.project) .. " / " .. location
     end
     local label = M.clip(status, width)

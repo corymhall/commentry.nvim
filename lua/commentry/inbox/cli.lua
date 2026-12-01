@@ -50,7 +50,11 @@ function M.run(args, opts, done)
     end)
     return
   end
-  local argv = vim.list_extend({ executable, "--directory", M.directory(opts) }, args)
+  local argv = { executable }
+  if opts and type(opts.directory) == "string" and opts.directory ~= "" then
+    vim.list_extend(argv, { "--directory", opts.directory })
+  end
+  vim.list_extend(argv, args)
   local ok, err = pcall(
     vim.system,
     argv,

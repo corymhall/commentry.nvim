@@ -35,9 +35,13 @@ function M.scope_filter(scope, whole)
 end
 
 function M.cached_scope(project)
-  local cached = scopes[project]
-  if cached and cached.directory == CLI.directory() then
-    return cached
+  local entry = scopes[project]
+  if
+    entry
+    and (entry.scope.directory or entry.directory) == CLI.directory()
+    and entry.fingerprint == CLI.overrides_fingerprint()
+  then
+    return entry.scope
   end
 end
 
@@ -49,11 +53,16 @@ function M.clear_scope(project)
   end
 end
 
-local function cache_scope(project, scope)
+local function cache_scope(project, scope, directory, fingerprint)
   if scope then
-    scopes[project] = scope
+    local entry = {
+      scope = scope,
+      directory = directory or scope.directory or CLI.directory(),
+      fingerprint = fingerprint ~= nil and fingerprint or CLI.overrides_fingerprint(),
+    }
+    scopes[project] = entry
     if scope.project and scope.project ~= project then
-      scopes[scope.project] = scope
+      scopes[scope.project] = entry
     end
   end
 end
@@ -66,8 +75,9 @@ function M.resolve_scope(project, done, opts)
     end)
     return
   end
+  local directory, fingerprint = CLI.directory(), CLI.overrides_fingerprint()
   CLI.scope(project, function(scope, err)
-    cache_scope(project, scope)
+    cache_scope(project, scope, directory, fingerprint)
     done(scope, err)
   end)
 end
@@ -139,8 +149,21 @@ function M.choose_project(project, on_bound, on_error)
   end)
 end
 
+local function sync_filter(scope, whole)
+  local input = M.scope_filter(scope, whole)
+  local ov = scope and scope.override
+  local has_override_worktree = ov and type(ov.worktree_id) == "string" and ov.worktree_id ~= ""
+  if whole and input.scope == "project" and not has_override_worktree then
+    local ck = scope and scope.checkout
+    if ck and type(ck.worktree_key) == "string" and ck.worktree_key ~= "" then
+      input.worktree_key = ck.worktree_key
+    end
+  end
+  return input
+end
+
 function M.sync(scope, req, done)
-  local input = M.scope_filter(scope, req.whole)
+  local input = sync_filter(scope, req.whole)
   input.after, input.paths_after, input.limit = req.after, req.paths_after, 100
   input.thread_id, input.known_content_seq, input.include_resolved = req.requested, req.known_content_seq, true
   M.call("inbox.sync", input, function(first, err)
@@ -172,14 +195,20 @@ function M.thread(thread_id, snapshot, done)
   M.call("inbox.thread", { thread_id = thread_id, snapshot = snapshot }, done)
 end
 
-function M.summary(thread, checkout, scope)
+function M.summary(thread, checkout, scope, opts)
+  local foreign = opts and opts.foreign_worktree == true or false
+  local project = checkout
+  if foreign then
+    project = nil
+  end
   return {
     id = thread.id,
     project_id = thread.project_id,
     worktree_id = type(thread.worktree_id) == "string" and thread.worktree_id or nil,
     scope = scope,
     title = one_line(thread.title),
-    project = checkout,
+    project = project,
+    foreign_worktree = foreign,
     status = thread.status,
     draft = thread.status == "draft",
     resolved = thread.status == "resolved",
