@@ -440,11 +440,15 @@ export async function deliveriesAck(sql: Sql, input: ToolInput<"ack">) {
       input.delivery_id,
       input.generation,
     );
+    const deliveryId = delivery.id as string;
+    const snapshotSeq = (delivery.snapshot_seq ??
+      delivery.updated_seq) as number;
     let cursor = core.currentChangeSeq(tx);
+    let updatedSeq = delivery.updated_seq as number;
 
     if (delivery.state === "sent") {
-      const deliveryId = delivery.id as string;
       cursor = core.appendChange(tx, "delivery.working", deliveryId, thread);
+      updatedSeq = cursor;
       tx.exec(
         "UPDATE deliveries SET state='working',updated_seq=? WHERE id=?",
         cursor,
@@ -452,11 +456,22 @@ export async function deliveriesAck(sql: Sql, input: ToolInput<"ack">) {
       );
     }
 
+    const updatedThread = core.requireThread(tx, thread.id);
+
     return {
-      delivery_id: delivery.id,
+      delivery_id: deliveryId,
       thread_id: thread.id,
       generation: delivery.generation,
       state: "working",
+      delivery: {
+        ...delivery,
+        state: "working",
+        updated_seq: updatedSeq,
+        snapshot_seq: snapshotSeq,
+      },
+      thread: updatedThread,
+      messages: core.readThreadMessages(tx, thread.id, snapshotSeq),
+      captures: captures.readThreadCaptures(tx, thread.id, snapshotSeq),
       cursor,
     };
   });

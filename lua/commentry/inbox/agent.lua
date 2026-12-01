@@ -46,9 +46,8 @@ function M.format_batch(items)
   return table.concat({
     "COMMENTRY_BATCH",
     "A Commentry delivery is waiting for this session. Use the Commentry skill and Executor tools.",
-    "For each item, call deliveries.get with delivery_id. Continue only if state is sent or working and generation matches.",
-    "Call deliveries.ack with delivery_id and generation before acting.",
-    "Save your answer with deliveries.finish using delivery_id, generation, body, and a durable key. Leave captures, read state, and thread resolution unchanged.",
+    "For each item, call deliveries.ack with delivery_id, generation, and a durable key. It transitions sent to working and returns the pinned delivery, thread, messages, and captures; stop if it fails due to a stale generation or inactive delivery.",
+    "Save your answer with deliveries.finish using delivery_id, generation, body, optional harness, and a durable key. Leave captures, read state, and thread resolution unchanged.",
     vim.json.encode({ items = payload }),
   }, "\n")
 end
@@ -199,6 +198,15 @@ function M.status(project, done)
   CLI.agent("status", project, nil, nil, done)
 end
 
+local function agent_label(item)
+  local name = non_empty(item.name) or non_empty(item.rex_block) or item.id
+  local prefix = non_empty(item.harness)
+  if prefix and name:sub(1, #prefix + 3) ~= (prefix .. " / ") then
+    return prefix .. " / " .. name
+  end
+  return name
+end
+
 function M.choose(project, scope, done)
   CLI.agent("list", project, nil, nil, function(discovery, err)
     if not discovery then
@@ -208,14 +216,17 @@ function M.choose(project, scope, done)
     local sessions = discovery.sessions or {}
     if #sessions == 0 then
       local extra = discovery.errors and #discovery.errors > 0 and (" " .. table.concat(discovery.errors, " ")) or ""
-      Util.warn("No running agents found in this project. Load integrations/rex/agents.lua in Rex." .. extra)
+      Util.warn(
+        "No running agents found in this project. Load integrations/rex/agents.lua in Rex or run 'commentry agent link-agy' inside agy."
+          .. extra
+      )
       return
     end
     vim.ui.select(sessions, {
       prompt = "Attach existing agent",
       format_item = function(item)
         local tail = item.rex_block and (" / " .. item.rex_block:sub(-8)) or ""
-        return item.harness .. " / " .. (item.name or item.rex_block or item.id) .. tail
+        return agent_label(item) .. tail
       end,
     }, function(choice)
       if not choice then
@@ -226,7 +237,7 @@ function M.choose(project, scope, done)
           Util.error(select_err)
           return
         end
-        Util.info("Attached to " .. choice.harness .. " / " .. (choice.name or choice.rex_block or choice.id))
+        Util.info("Attached to " .. agent_label(choice))
         M.deliver_queued(project, scope, done)
       end)
     end)
@@ -243,8 +254,13 @@ function M.controls(project, scope, done)
       M.choose(project, scope, done)
       return
     end
-    local label = (status.agent.name or status.agent.rex_block or status.agent.id) .. " / " .. status.state
-    vim.ui.select({ "Focus existing terminal", "Deliver queued work", "Choose another session", "Detach" }, {
+    local label = agent_label(status.agent) .. " / " .. status.state
+    local actions = {}
+    if non_empty(status.agent.rex_block) then
+      actions[#actions + 1] = "Focus existing terminal"
+    end
+    vim.list_extend(actions, { "Deliver queued work", "Choose another session", "Detach" })
+    vim.ui.select(actions, {
       prompt = label,
     }, function(choice)
       if not choice then

@@ -15,7 +15,7 @@ func (piHarness) Handles(harnessName string) bool {
 	return harnessName == "pi" && os.Getenv("COMMENTRY_PI_TRANSPORT") != "rex"
 }
 
-func (piHarness) Discover(_ context.Context, _ string) (Discovery, error) {
+func (piHarness) Discover(_ context.Context, _, _ string) (Discovery, error) {
 	// Pi sessions running in Rex panes are discovered in a single Rex query
 	// by rexHarness with harness="pi".
 	return Discovery{}, nil
@@ -24,11 +24,11 @@ func (piHarness) Discover(_ context.Context, _ string) (Discovery, error) {
 func (piHarness) Inspect(ctx context.Context, target Target, directory string) (Status, error) {
 	state, err := rexSessionState(ctx, target)
 	if err != nil {
-		return Status{Agent: &target, State: "offline", Transport: "pi-native", Error: err.Error()}, nil
+		return Status{Agent: &target, State: stateOffline, Transport: "pi-native", Error: err.Error()}, nil
 	}
 	session, err := pibridge.Session(ctx, target.ID, target.Project, directory)
 	if err != nil {
-		return Status{Agent: &target, State: "offline", Transport: "pi-native", Error: err.Error()}, nil
+		return Status{Agent: &target, State: stateOffline, Transport: "pi-native", Error: err.Error()}, nil
 	}
 	return Status{Agent: &target, State: state, Transport: "pi-native", Session: session}, nil
 }

@@ -25,7 +25,7 @@ func (rexHarness) Handles(harnessName string) bool {
 	return harnessName != ""
 }
 
-func (rexHarness) Discover(ctx context.Context, project string) (Discovery, error) {
+func (rexHarness) Discover(ctx context.Context, project, _ string) (Discovery, error) {
 	var found struct {
 		Agents []rexAgent `json:"agents"`
 		Errors []string   `json:"errors"`
@@ -57,7 +57,7 @@ func (rexHarness) Discover(ctx context.Context, project string) (Discovery, erro
 func (rexHarness) Inspect(ctx context.Context, target Target, _ string) (Status, error) {
 	state, err := rexSessionState(ctx, target)
 	if err != nil {
-		return Status{Agent: &target, State: "offline", Transport: "rex", Error: err.Error()}, nil
+		return Status{Agent: &target, State: stateOffline, Transport: "rex", Error: err.Error()}, nil
 	}
 	return Status{Agent: &target, State: state, Transport: "rex", Session: target.ID}, nil
 }
@@ -81,7 +81,7 @@ func (rexHarness) Deliver(ctx context.Context, target Target, req DeliveryReques
 		Mode      string `json:"mode"`
 		Submitted bool   `json:"submitted"`
 	}
-	if err := rex.Do(ctx, "agent_"+req.Mode, map[string]string{"target": target.ID, "text": req.Text}, &receipt); err != nil {
+	if err := rex.Do(ctx, "agent_"+req.Mode, map[string]string{rexArgTarget: target.ID, "text": req.Text}, &receipt); err != nil {
 		return DeliveryResult{}, err
 	}
 	if !receipt.Submitted || receipt.Target != target.ID || receipt.Mode != req.Mode {
@@ -100,12 +100,12 @@ func rexFocus(ctx context.Context, target Target) error {
 	if _, err := rexSessionState(ctx, target); err != nil {
 		return err
 	}
-	return rex.Do(ctx, "agent_focus", map[string]string{"target": target.ID}, nil)
+	return rex.Do(ctx, "agent_focus", map[string]string{rexArgTarget: target.ID}, nil)
 }
 
 func rexSessionState(ctx context.Context, target Target) (string, error) {
 	var current rexAgent
-	if err := rex.Do(ctx, "agent_get", map[string]string{"target": target.ID}, &current); err != nil {
+	if err := rex.Do(ctx, "agent_get", map[string]string{rexArgTarget: target.ID}, &current); err != nil {
 		return "", err
 	}
 	project, err := inbox.Project(ctx, current.CWD)

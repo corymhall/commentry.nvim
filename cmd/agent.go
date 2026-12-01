@@ -18,23 +18,24 @@ func newAgent(directory *string) *cobra.Command {
 	}
 	root.PersistentFlags().StringVar(&project, "project", "", "Checkout directory, defaults to the current directory")
 	root.AddCommand(
-		newAgentList(&project),
+		newAgentList(directory, &project),
 		newAgentStatus(directory, &project),
 		newAgentSelect(directory, &project),
 		newAgentDetach(directory, &project),
 		newAgentFocus(directory, &project),
 		newAgentDeliver(directory, &project),
+		newAgentLinkAgy(directory, &project),
 	)
 	return root
 }
 
-func newAgentList(project *string) *cobra.Command {
+func newAgentList(directory, project *string) *cobra.Command {
 	return &cobra.Command{
 		Use:   "list",
 		Short: "Discover live agent sessions in this checkout",
 		Args:  emitArgs(cobra.NoArgs),
 		RunE: func(command *cobra.Command, _ []string) error {
-			result, err := agent.Discover(command.Context(), *project)
+			result, err := agent.DiscoverIn(command.Context(), *directory, *project)
 			return emit(command, result, err)
 		},
 	}
@@ -122,6 +123,21 @@ func newAgentDeliver(directory, project *string) *cobra.Command {
 	command.Flags().StringVar(&text, "text", "", "Notification text (reads stdin when omitted)")
 	command.Flags().StringVar(&target, "target", "", "Optional expected local agent target ID")
 	command.Flags().StringVar(&session, "session", "", "Optional expected agent session ID")
+	return command
+}
+
+func newAgentLinkAgy(directory, project *string) *cobra.Command {
+	var selectTarget bool
+	command := &cobra.Command{
+		Use:   "link-agy",
+		Short: "Link the current agy session for native Commentry delivery",
+		Args:  emitArgs(cobra.NoArgs),
+		RunE: func(command *cobra.Command, _ []string) error {
+			result, err := agent.LinkAgy(command.Context(), *directory, *project, selectTarget)
+			return emit(command, result, err)
+		},
+	}
+	command.Flags().BoolVar(&selectTarget, "select", false, "Also select this agy session for the checkout")
 	return command
 }
 

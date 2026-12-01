@@ -16,8 +16,15 @@ import (
 	"github.com/corymhall/commentry.nvim/pibridge"
 )
 
-// TestMain supplies the Rex subprocess fixture without a running Rex server.
+// TestMain supplies Rex and agentapi subprocess fixtures without live daemons.
 func TestMain(m *testing.M) {
+	if mode := os.Getenv("COMMENTRY_TEST_AGENTAPI_MODE"); mode != "" && len(os.Args) > 1 && (os.Args[1] == "get-conversation-metadata" || os.Args[1] == "send-message") {
+		if err := fakeAgyClientAction(mode); err != nil {
+			_, _ = fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	if filename := os.Getenv("COMMENTRY_TEST_REX_FIXTURE"); filename != "" {
 		if err := fakeRexAction(filename); err != nil {
 			_, _ = fmt.Fprintln(os.Stderr, err)
@@ -26,6 +33,34 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	}
 	os.Exit(m.Run())
+}
+
+func fakeAgyClientAction(mode string) error {
+	if logPath := os.Getenv("COMMENTRY_TEST_AGENTAPI_LOG"); logPath != "" {
+		// #nosec G304 G703 -- Private test fixture log path controlled by parent test.
+		file, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			return err
+		}
+		_ = json.NewEncoder(file).Encode(map[string]any{"args": os.Args[1:]})
+		_ = file.Close()
+	}
+	switch os.Args[1] {
+	case "get-conversation-metadata":
+		if mode == "probe-fail" {
+			return fmt.Errorf("NotFound: conversation missing")
+		}
+		_, _ = fmt.Fprintf(os.Stdout, `{"response":{"conversationMetadata":{"metadata":{"rootConversationId":%q}}}}`+"\n", os.Args[2])
+		return nil
+	case "send-message":
+		if mode == "send-fail" {
+			return fmt.Errorf("connection refused")
+		}
+		_, _ = fmt.Fprintln(os.Stdout, `{"response":{"sendMessage":{}}}`)
+		return nil
+	default:
+		return fmt.Errorf("unexpected agentapi command %q", os.Args[1])
+	}
 }
 
 type rexFixture struct {
@@ -66,7 +101,7 @@ func fakeRexAction(filename string) error {
 
 func fakeRexInspect(fixture rexFixture, target string) error {
 	for _, a := range append([]rexAgent{fixture.Agent}, fixture.Others...) {
-		if a.ID == target {
+		if a.ID == target || a.Block == target {
 			return json.NewEncoder(os.Stdout).Encode(a)
 		}
 	}
@@ -131,7 +166,22 @@ func fakeRex(t *testing.T) *fixture {
 	t.Setenv("XDG_STATE_HOME", xdg)
 	t.Setenv("NVIM_APPNAME", "isolated-profile")
 	t.Setenv("COMMENTRY_PI_TRANSPORT", "")
+	t.Setenv("COMMENTRY_AGY_TRANSPORT", "")
+	t.Setenv("COMMENTRY_AGY_HOME", filepath.Join(root, "agy-home"))
 	return f
+}
+
+func fakeAgyClient(t *testing.T, mode string) string {
+	t.Helper()
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(t.TempDir(), "agentapi.log")
+	t.Setenv("COMMENTRY_AGY_CLIENT", binary)
+	t.Setenv("COMMENTRY_TEST_AGENTAPI_LOG", logPath)
+	t.Setenv("COMMENTRY_TEST_AGENTAPI_MODE", mode)
+	return logPath
 }
 
 func (f *fixture) save(t *testing.T) {

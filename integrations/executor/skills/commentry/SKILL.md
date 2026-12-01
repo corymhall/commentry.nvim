@@ -45,21 +45,20 @@ transaction.
 
 For ordinary agent-authored writes through Executor, pass `agent_runtime` at
 the top level on `threads.create` or `threads.reply`. Use a lowercase harness
-slug such as `pi` or `codex`, or `agent` if unknown. Reading and posting do not
-advance the human's read state or resolve the thread.
+slug such as `pi`, `codex`, or `agy`, or `agent` if unknown. Reading and
+posting do not advance the human's read state or resolve the thread.
 
 ## Delivered work protocol (`COMMENTRY_BATCH`)
 
 For each item in a `COMMENTRY_BATCH` notice:
 
-1. Call `deliveries.get` with `delivery_id`. This returns the delivery, thread
-   summary, pinned thread messages, and captures in one call. Continue only if
-   `delivery.state` is `sent` or `working` and `delivery.generation` matches
-   the notice's `generation`.
-2. Call `deliveries.ack` with `delivery_id`, `generation`, and a durable `key`
-   before acting. This transitions `sent` to `working` for UI feedback. Stop if
-   acknowledgement fails due to a stale generation or inactive delivery.
-3. Save your answer with `deliveries.finish` using `delivery_id`, `generation`,
+1. Call `deliveries.ack` with `delivery_id`, `generation`, and a durable `key`
+   before acting. This transitions `sent` to `working` and returns the
+   delivery, thread summary, pinned thread messages, and captures in one call.
+   Stop if acknowledgement fails due to a stale generation or inactive
+   delivery. Use `deliveries.get` only when you need to inspect a delivery
+   without acknowledging it.
+2. Save your answer with `deliveries.finish` using `delivery_id`, `generation`,
    `body`, optional `harness`, and a durable `key`. This saves the agent reply
    and completes the delivery atomically while leaving captures, read state,
    and thread resolution unchanged.

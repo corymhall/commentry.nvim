@@ -80,7 +80,7 @@ export default function commentry(pi: ExtensionAPI) {
     name: "commentry",
     label: "Commentry",
     description:
-      "Read and write conversations in the current Commentry worktree. Actions: list (inbox.sync), read (inbox.thread with thread_id and optional snapshot), create (single title/body or batch items, with durable key), reply (thread_id/body/key), resolve (thread_id/resolved/key), read_state (thread_id/seen_seq or unread/key). For captures, batch publication, and COMMENTRY_BATCH deliveries, read the Commentry skill and call deliveries.get, deliveries.ack, and deliveries.finish through Executor.",
+      "Read and write conversations in the current Commentry worktree. Actions: list (inbox.sync), read (inbox.thread with thread_id and optional snapshot), create (single title/body or batch items, with durable key), reply (thread_id/body/key), resolve (thread_id/resolved/key), read_state (thread_id/seen_seq or unread/key). For captures, batch publication, and COMMENTRY_BATCH deliveries, read the Commentry skill and call deliveries.ack and deliveries.finish through Executor.",
     defaultActive: false,
     parameters: Type.Object({
       action: Type.Union(

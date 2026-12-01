@@ -57,6 +57,24 @@ describe("Rex agent actions", function()
     assert.are.same("\27[200~Pi follow-up\27[201~\27[13;3u", writes[2])
   end)
 
+  it("discovers agy via process name or antigravity app alias and submits with Enter", function()
+    process.name = "agy"
+    record = { app = "antigravity", effective_app = "antigravity", owner = { pid = 123 }, state = "working" }
+    local listed = actions.agent_list({}, {}).agents
+    assert.are.same(1, #listed)
+    assert.are.same("agy", listed[1].harness)
+    assert.are.same("working", listed[1].state)
+    actions.agent_queue({}, { target = listed[1].id, text = "Queue for agy" })
+    actions.agent_steer({}, { target = listed[1].id, text = "Steer agy" })
+    assert.are.same("\27[200~Queue for agy\27[201~\r", writes[1])
+    assert.are.same("\27[200~Steer agy\27[201~\r", writes[2])
+
+    process.name = "node"
+    local aliased = actions.agent_list({}, {}).agents
+    assert.are.same(1, #aliased)
+    assert.are.same("agy", aliased[1].harness)
+  end)
+
   it("uses direct submission for steering and allows native idle submission", function()
     local id = actions.agent_list({}, {}).agents[1].id
     actions.agent_steer({}, { target = id, text = "Change direction" })

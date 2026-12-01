@@ -153,13 +153,14 @@ In Rex, load the agent actions and reload the Rex configuration: >
 
     dofile("/path/to/commentry.nvim/integrations/rex/agents.lua").setup()
 <
-Select a running Pi or Codex session with S in the inbox, or press a to
+Select a running Pi, Codex, or agy session with S in the inbox, or press a to
 inspect status, focus the agent, or deliver queued threads. Queue sends a
-follow-up; steer submits directly. Deliveries are lease-free and fenced by a
-monotonic generation counter: inspecting the agent and pressing s resends with
-a new generation cleanly. Transport acceptance is not proof that the agent
-read or answered the request. Press d to cancel a queued delivery; cancelling
-cannot remove work already submitted to an agent's queue.
+follow-up; steer submits directly (agy uses a single Enter key and follows its
+queuedMessages setting). Deliveries are lease-free and fenced by a monotonic
+generation counter: inspecting the agent and pressing s resends with a new
+generation cleanly. Transport acceptance is not proof that the agent read or
+answered the request. Press d to cancel a queued delivery; cancelling cannot
+remove work already submitted to an agent's queue.
 
 For Pi, install the local Commentry CLI and the extension: >
 
@@ -181,9 +182,19 @@ tool to auto-provision it.
 
 Pi normally uses native Unix socket delivery. Set COMMENTRY_PI_TRANSPORT=rex
 for an intentional terminal fallback. Native delivery errors never trigger
-fallback. Local overrides and selected agent targets live in
-$XDG_STATE_HOME/commentry/ (independent of $NVIM_APPNAME). Install the shared
-Commentry skill for agent API and COMMENTRY_BATCH delivery instructions.
+fallback.
+
+For agy (Antigravity CLI), run `commentry agent link-agy` inside the agy
+session once per launch (or `commentry agent link-agy --select` to attach it
+immediately) to save a 0600 loopback agentapi hand-over in
+$XDG_STATE_HOME/commentry/agy-links/. Native agy delivery uses `agentapi
+send-message` without touching the terminal and works with or without Rex. Set
+COMMENTRY_AGY_TRANSPORT=rex for an intentional Rex terminal fallback; native
+delivery errors never trigger fallback.
+
+Local overrides and selected agent targets live in $XDG_STATE_HOME/commentry/
+(independent of $NVIM_APPNAME). Install the shared Commentry skill for agent
+API and COMMENTRY_BATCH delivery instructions.
 
 PERSISTENCE                                       *commentry.persistence*
 

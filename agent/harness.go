@@ -8,6 +8,11 @@ import (
 	"strings"
 )
 
+const (
+	stateOffline = "offline"
+	rexArgTarget = "target"
+)
+
 // Target identifies a local coding agent session selected for a checkout.
 type Target struct {
 	ID         string `json:"id"`
@@ -52,11 +57,10 @@ type DeliveryResult struct {
 }
 
 // Harness abstracts discovery, liveness checks, focusing, and message delivery
-// for a coding agent runtime (such as Pi, Codex via Rex, or a future agy
-// adapter implemented in its own file).
+// for a coding agent runtime (such as Pi, agy via agentapi, or Codex via Rex).
 type Harness interface {
 	Handles(harnessName string) bool
-	Discover(ctx context.Context, project string) (Discovery, error)
+	Discover(ctx context.Context, project, directory string) (Discovery, error)
 	Inspect(ctx context.Context, target Target, directory string) (Status, error)
 	Focus(ctx context.Context, target Target) error
 	Deliver(ctx context.Context, target Target, req DeliveryRequest) (DeliveryResult, error)
@@ -64,9 +68,10 @@ type Harness interface {
 
 func defaultHarnesses() []Harness {
 	// Register specialized adapters before the generic Rex terminal adapter so
-	// future harnesses (e.g., agy) plug in by adding one file and one entry.
+	// native transports take precedence over terminal paste.
 	return []Harness{
 		piHarness{},
+		agyHarness{},
 		rexHarness{},
 	}
 }

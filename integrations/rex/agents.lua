@@ -21,7 +21,20 @@ end
 
 local function kind(value, adapters)
   local name = (value or ""):match("([^/]+)$")
-  return adapters[name] and name or nil
+  if not name then
+    return nil
+  end
+  if adapters[name] then
+    return name
+  end
+  for harness, adapter in pairs(adapters) do
+    for _, alias in ipairs(adapter.aliases or {}) do
+      if alias == name then
+        return harness
+      end
+    end
+  end
+  return nil
 end
 
 local function inspect(session, block, window, adapters)
@@ -130,6 +143,9 @@ function M.setup(options)
   -- Override byte sequences here when an agent uses customized keybindings.
   local adapters = options.adapters
     or {
+      -- agy has one Enter submit key; whether submitting mid-turn queues or
+      -- steers follows agy's queuedMessages setting.
+      agy = { aliases = { "antigravity" }, queue = "\r", steer = "\r" },
       codex = { queue = "\t", steer = "\r" },
       -- Explicit CSI-u Alt+Enter. ESC+CR left pasted text in Pi's editor
       -- instead of invoking its native follow-up action in fullscreen mode.
@@ -138,6 +154,9 @@ function M.setup(options)
   for name, adapter in pairs(adapters) do
     if type(adapter.queue) ~= "string" or type(adapter.steer) ~= "string" then
       error("Agent adapter " .. name .. " requires queue and steer key sequences")
+    end
+    if adapter.aliases ~= nil and type(adapter.aliases) ~= "table" then
+      error("Agent adapter " .. name .. " aliases must be a list of strings")
     end
   end
   rex.action({

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/corymhall/commentry.nvim/agybridge"
 )
 
 func assertDetached(t *testing.T, project string) {
@@ -360,5 +362,186 @@ func TestConcurrentTargetWritesPreserveAllCheckouts(t *testing.T) {
 			wantID = fmt.Sprintf("session/block/%d", i)
 		}
 		assertTargetID(t, stateDir, project, wantID)
+	}
+}
+
+// TestAgyNativeDiscoveryFocusAndDelivery verifies native agy discovery merges
+// with a matching Rex pane, focuses via Rex, and delivers via agentapi without
+// falling back to terminal paste.
+func TestAgyNativeDiscoveryFocusAndDelivery(t *testing.T) {
+	f, convID, logPath := setupLinkedAgyRexFixture(t)
+	ctx := t.Context()
+
+	discovered, err := DiscoverIn(ctx, f.stateDir, f.project)
+	if err != nil || len(discovered.Sessions) != 1 {
+		t.Fatalf("expected 1 deduplicated agy session, got %+v err=%v", discovered, err)
+	}
+	got := discovered.Sessions[0]
+	if got.ID != "agy/"+convID || got.Harness != "agy" || got.RexSession != "session" || got.RexBlock != "block" {
+		t.Fatalf("unexpected merged agy target: %+v", got)
+	}
+	if _, err := Select(ctx, f.stateDir, f.project, got.ID); err != nil {
+		t.Fatalf("Select failed: %v", err)
+	}
+	status, err := StatusFor(ctx, f.stateDir, f.project)
+	if err != nil || status.State != "working" || status.Transport != "agy-native" || status.Session != convID {
+		t.Fatalf("unexpected agy status: %+v err=%v", status, err)
+	}
+	if _, err := Focus(ctx, f.stateDir, f.project); err != nil {
+		t.Fatalf("Focus failed: %v", err)
+	}
+	assertAgyDeliveryAndNonFallback(t, f, got.ID, convID, logPath)
+}
+
+func setupLinkedAgyRexFixture(t *testing.T) (*fixture, string, string) {
+	t.Helper()
+	f := fakeRex(t)
+	convID := "fd53c57a-6e66-407e-89d7-47c977c88142"
+	pid := os.Getpid()
+	f.native.Agent = rexAgent{
+		ID:      fmt.Sprintf("session/block/%d", pid),
+		Session: "session",
+		Block:   "block",
+		Harness: "agy",
+		CWD:     f.project,
+		Name:    "agy / " + f.project,
+		State:   "working",
+	}
+	f.save(t)
+	logPath := fakeAgyClient(t, "ok")
+	// #nosec G101 -- Synthetic test fixture value, not a real CSRF token.
+	if _, err := agybridge.SaveLink(f.stateDir, agybridge.Link{
+		ConversationID: convID,
+		Address:        "localhost:49251",
+		Token:          "fixture-csrf-value-1234",
+		Project:        f.project,
+		PID:            pid,
+	}); err != nil {
+		t.Fatalf("SaveLink failed: %v", err)
+	}
+	return f, convID, logPath
+}
+
+func assertAgyDeliveryAndNonFallback(t *testing.T, f *fixture, targetID, convID, logPath string) {
+	t.Helper()
+	ctx := t.Context()
+	if _, err := Deliver(ctx, f.stateDir, f.project, DeliveryRequest{
+		Text:            "COMMENTRY_BATCH",
+		Mode:            "queue",
+		ExpectedTarget:  targetID,
+		ExpectedSession: "00000000-0000-0000-0000-000000000000",
+	}); err == nil {
+		t.Fatal("expected session mismatch rejection")
+	}
+
+	receipt, err := Deliver(ctx, f.stateDir, f.project, DeliveryRequest{
+		Text:            "COMMENTRY_BATCH\n{}",
+		Mode:            "queue",
+		ExpectedTarget:  targetID,
+		ExpectedSession: convID,
+	})
+	if err != nil || !receipt.Submitted || receipt.Transport != "agy-native" || receipt.Session != convID {
+		t.Fatalf("Deliver failed: %+v err=%v", receipt, err)
+	}
+	if rexLog := f.rexLog(t); strings.Contains(rexLog, "agent_queue") || strings.Contains(rexLog, "agent_steer") {
+		t.Fatalf("native agy delivery unexpectedly used Rex paste: %s", rexLog)
+	}
+	// #nosec G304 -- Test log in private temp directory.
+	apiLog, err := os.ReadFile(logPath)
+	if err != nil || !strings.Contains(string(apiLog), `"send-message"`) {
+		t.Fatalf("expected agentapi send-message call, got %q err=%v", string(apiLog), err)
+	}
+
+	t.Setenv("COMMENTRY_TEST_AGENTAPI_MODE", "send-fail")
+	if _, err := Deliver(ctx, f.stateDir, f.project, DeliveryRequest{Text: "COMMENTRY_BATCH", Mode: "queue"}); err == nil {
+		t.Fatal("expected native send failure")
+	}
+	if rexLog := f.rexLog(t); strings.Contains(rexLog, "agent_queue") || strings.Contains(rexLog, "agent_steer") {
+		t.Fatalf("native agy failure fell back to Rex paste: %s", rexLog)
+	}
+}
+
+// TestAgyNativeUnlinkedFailsClosedAndSupportsRexOptIn verifies an unlinked Rex
+// agy target fails closed on native inspect/deliver and only uses Rex paste
+// when COMMENTRY_AGY_TRANSPORT=rex is explicitly set.
+func TestAgyNativeUnlinkedFailsClosedAndSupportsRexOptIn(t *testing.T) {
+	f := fakeRex(t)
+	ctx := t.Context()
+	f.native.Agent.Harness = "agy"
+	f.target.Harness = "agy"
+	f.save(t)
+	fakeAgyClient(t, "ok")
+
+	if _, err := Select(ctx, f.stateDir, f.project, f.target.ID); err != nil {
+		t.Fatalf("Select failed: %v", err)
+	}
+	offline, err := StatusFor(ctx, f.stateDir, f.project)
+	if err != nil || offline.State != "offline" || offline.Transport != "agy-native" || offline.Session != "" || !strings.Contains(offline.Error, "link-agy") {
+		t.Fatalf("expected offline unlinked agy status, got %+v err=%v", offline, err)
+	}
+	if _, err := Deliver(ctx, f.stateDir, f.project, DeliveryRequest{Text: "COMMENTRY_BATCH", Mode: "queue"}); err == nil {
+		t.Fatal("expected unlinked native agy delivery to fail")
+	}
+	if rexLog := f.rexLog(t); rexLog != "" {
+		t.Fatalf("unlinked native agy fell back to Rex paste: %s", rexLog)
+	}
+
+	// Explicit Rex opt-in routes to rexHarness.
+	t.Setenv("COMMENTRY_AGY_TRANSPORT", "rex")
+	rexStatus, err := StatusFor(ctx, f.stateDir, f.project)
+	if err != nil || rexStatus.State != "working" || rexStatus.Transport != "rex" {
+		t.Fatalf("expected Rex opt-in status, got %+v err=%v", rexStatus, err)
+	}
+	receipt, err := Deliver(ctx, f.stateDir, f.project, DeliveryRequest{Text: "COMMENTRY_BATCH", Mode: "queue"})
+	if err != nil || !receipt.Submitted || receipt.Transport != "rex" {
+		t.Fatalf("expected Rex opt-in delivery, got %+v err=%v", receipt, err)
+	}
+}
+
+// TestAgyNativeWorksWithoutRex verifies linked agy discovery, status, and
+// delivery work even when Rex is not installed.
+func TestAgyNativeWorksWithoutRex(t *testing.T) {
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	project := filepath.Join(root, "repo")
+	if err := os.MkdirAll(project, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	convID := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+
+	t.Setenv("PATH", root)
+	t.Setenv("COMMENTRY_AGY_HOME", filepath.Join(root, "agy-home"))
+	t.Setenv("COMMENTRY_AGY_TRANSPORT", "")
+	fakeAgyClient(t, "ok")
+
+	// #nosec G101 -- Synthetic test fixture value, not a real CSRF token.
+	if _, err := agybridge.SaveLink(stateDir, agybridge.Link{
+		ConversationID: convID,
+		Address:        "127.0.0.1:49251",
+		Token:          "fixture-csrf-value-5678",
+		Project:        project,
+		PID:            os.Getpid(),
+	}); err != nil {
+		t.Fatalf("SaveLink failed: %v", err)
+	}
+
+	ctx := t.Context()
+	discovered, err := DiscoverIn(ctx, stateDir, project)
+	if err != nil || len(discovered.Sessions) != 1 || discovered.Sessions[0].ID != "agy/"+convID {
+		t.Fatalf("expected standalone agy discovery, got %+v err=%v", discovered, err)
+	}
+	if _, err := Select(ctx, stateDir, project, "agy/"+convID); err != nil {
+		t.Fatalf("Select failed: %v", err)
+	}
+	status, err := StatusFor(ctx, stateDir, project)
+	if err != nil || status.State != "ready" || status.Transport != "agy-native" || status.Session != convID {
+		t.Fatalf("unexpected standalone agy status: %+v err=%v", status, err)
+	}
+	receipt, err := Deliver(ctx, stateDir, project, DeliveryRequest{Text: "COMMENTRY_BATCH", Mode: "queue"})
+	if err != nil || !receipt.Submitted || receipt.Transport != "agy-native" || receipt.Session != convID {
+		t.Fatalf("unexpected standalone agy deliver: %+v err=%v", receipt, err)
+	}
+	if _, err := Focus(ctx, stateDir, project); err == nil {
+		t.Fatal("expected Focus error when native agy target has no Rex pane")
 	}
 }

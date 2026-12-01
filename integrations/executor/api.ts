@@ -496,6 +496,10 @@ const outputs = {
       thread_id: jsonNonEmptyString,
       generation: jsonNumber,
       state: jsonEnum(["working"]),
+      delivery: deliveryRecordShape,
+      thread: threadSummaryShape,
+      messages: jsonArray(messageShape),
+      captures: jsonArray(captureShape),
       cursor: jsonNumber,
     }),
   ),
@@ -644,7 +648,7 @@ export const deliveries = router(
     ack: defineMutation(
       inputs.ack,
       outputs.ack,
-      "Acknowledge an active delivery generation.",
+      "Acknowledge an active delivery generation and return pinned messages and captures.",
       deliveriesStore.deliveriesAck,
     ),
     finish: defineMutation(

@@ -31,15 +31,16 @@ durable records.
 - Lease-free delivery with generation and snapshot fencing: one open delivery
   per thread, fenced by a monotonic `generation` counter (no leases, expiry
   timers, or claim-handoff tables). Sending or delivering queued work records
-  `snapshot_seq` so `deliveries.get` pins reads to the thread state at delivery
-  time even if later replies arrive; explicit `thread_id`/`thread_ids` sends
-  enforce the requested scope and `include_drafts`. Sending to an active agent
-  bumps `generation` and overwrites any prior open delivery cleanly. Agents pick
-  up a delivery, its pinned messages, and its captures in one `deliveries.get`
-  call, acknowledge `(delivery_id, generation)` with `deliveries.ack` (`sent` ->
-  `working`), and atomically save their answer and mark `completed` with
-  `deliveries.finish`. `deliveries.cancel` also fences on `generation` when
-  supplied. Stale generations are rejected.
+  `snapshot_seq` so `deliveries.ack` and `deliveries.get` pin reads to the
+  thread state at delivery time even if later replies arrive; explicit
+  `thread_id`/`thread_ids` sends enforce the requested scope and
+  `include_drafts`. Sending to an active agent bumps `generation` and overwrites
+  any prior open delivery cleanly. Agents acknowledge `(delivery_id,
+  generation)` (`sent` -> `working`) and receive the delivery, its pinned
+  messages, and its captures in one `deliveries.ack` call (`deliveries.get`
+  remains available for read-only inspection), then atomically save their answer
+  and mark `completed` with `deliveries.finish`. `deliveries.cancel` also fences
+  on `generation` when supplied. Stale generations are rejected.
 - Transactional atomicity: commit every write with its `changes` rows and its
   30-day idempotency `receipts` row in one transaction. `inbox.sync` supports
   `worktree`, `project`, and `all` scopes with O(1) quiet-poll `after` cursor
@@ -69,13 +70,14 @@ durable records.
     normalized Git `repo_key`/`worktree_key`/`name`, and explicit user
     overrides in `overrides.json`.
   - `commentry agent` (`list`, `status`, `select`, `detach`, `focus`,
-    `deliver`) manages per-worktree targets in `targets.json` and submits
-    `COMMENTRY_BATCH` notices through pluggable `agent.Harness` adapters (Pi
-    native Unix socket via `pibridge`, Rex terminal panes via `rex`, ready for
-    future adapters such as `agy`). New harnesses must stay pure-local, fail
-    closed as `offline` with an empty session on inspect failure, verify
-    expected target and session identity before submitting, and never fall back
-    from native Pi socket errors to terminal paste.
+    `deliver`, `link-agy`) manages per-worktree targets in `targets.json` and
+    `0600` agy hand-over links in `agy-links/`, submitting `COMMENTRY_BATCH`
+    notices through pluggable `agent.Harness` adapters (Pi native Unix socket
+    via `pibridge`, Antigravity native `agentapi` via `agybridge`, and Rex
+    terminal panes via `rex`). New harnesses must stay pure-local, fail closed
+    as `offline` with an empty session on inspect failure, verify expected
+    target and session identity before submitting, and never fall back from
+    native transport errors to terminal paste.
 - Keep transport acceptance, agent acknowledgement (`working`), and a saved
   answer (`completed`) distinct. Inspect the target session before resending an
   uncertain submission. Resume paused Executor calls rather than replaying

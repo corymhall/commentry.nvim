@@ -120,9 +120,8 @@ type DeliveryResult = {
 
 export const batchNoticeBody = `COMMENTRY_BATCH
 A Commentry delivery is waiting for this session. Use the Commentry skill and Executor tools.
-For each item, call deliveries.get with delivery_id. Continue only if state is sent or working and generation matches.
-Call deliveries.ack with delivery_id and generation before acting.
-Save your answer with deliveries.finish using delivery_id, generation, body, and a durable key. Leave captures, read state, and thread resolution unchanged.`;
+For each item, call deliveries.ack with delivery_id, generation, and a durable key. It transitions sent to working and returns the pinned delivery, thread, messages, and captures; stop if it fails due to a stale generation or inactive delivery.
+Save your answer with deliveries.finish using delivery_id, generation, body, optional harness, and a durable key. Leave captures, read state, and thread resolution unchanged.`;
 
 export function formatBatchNotice(items: BatchItem[]) {
   return `${batchNoticeBody}\n${JSON.stringify({ items })}`;

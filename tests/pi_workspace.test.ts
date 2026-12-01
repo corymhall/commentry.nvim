@@ -525,7 +525,6 @@ test("COMMENTRY_BATCH notice matches the Commentry Executor skill contract", () 
   assert.doesNotMatch(batchNoticeBody, /v2|V2/);
   for (const token of [
     "COMMENTRY_BATCH",
-    "deliveries.get",
     "deliveries.ack",
     "deliveries.finish",
     "delivery_id",
@@ -534,4 +533,5 @@ test("COMMENTRY_BATCH notice matches the Commentry Executor skill contract", () 
     assert.ok(skill.includes(token), `skill missing ${token}`);
     assert.ok(batchNoticeBody.includes(token), `notice missing ${token}`);
   }
+  assert.ok(skill.includes("deliveries.get"), "skill missing deliveries.get");
 });

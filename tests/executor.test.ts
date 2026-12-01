@@ -1223,6 +1223,19 @@ test("migration 0013 backfills snapshot_seq and deliveries.get keeps pinned inpu
       generation: 1,
     });
     assert.ok(acked.cursor > laterReply.cursor);
+    assert.equal(acked.delivery.id, deliveryId);
+    assert.equal(acked.delivery.state, "working");
+    assert.equal(acked.delivery.updated_seq, acked.cursor);
+    assert.equal(acked.delivery.snapshot_seq, sendSeq);
+    assert.equal(acked.thread.id, tid);
+    assert.equal(acked.thread.delivery?.state, "working");
+    assert.equal(acked.messages.length, 1);
+    assert.equal(acked.captures.length, 1);
+    assert.ok(
+      acked.messages.every(
+        (m: { id: string }) => m.id !== laterReply.message.id,
+      ),
+    );
 
     const afterAck = await h.call("deliveries.get", {
       delivery_id: deliveryId,
