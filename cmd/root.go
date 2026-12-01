@@ -19,7 +19,7 @@ func NewRootCmd() *cobra.Command {
 		SilenceErrors: true,
 		RunE:          func(command *cobra.Command, _ []string) error { return command.Help() },
 	}
-	root.PersistentFlags().StringVar(&directory, "directory", "", "Local Commentry state directory (defaults to $XDG_STATE_HOME/commentry)")
+	root.PersistentFlags().StringVar(&directory, "directory", "", "Local Commentry state directory (defaults to $COMMENTRY_INBOX_DIR or $XDG_STATE_HOME/commentry)")
 	root.SetFlagErrorFunc(func(command *cobra.Command, err error) error {
 		if command.Name() == "executor-client" {
 			return err

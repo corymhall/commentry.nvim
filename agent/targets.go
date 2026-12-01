@@ -12,8 +12,9 @@ import (
 )
 
 const (
-	targetsFilename   = "targets.json"
-	targetFileVersion = 1
+	targetsFilename     = "targets.json"
+	targetsLockFilename = "targets.json.lock"
+	targetFileVersion   = 1
 )
 
 type targetFile struct {
@@ -85,13 +86,16 @@ func saveTarget(ctx context.Context, stateDir, project string, target Target) er
 	if err != nil {
 		return err
 	}
-	data, err := readTargets(stateDir)
-	if err != nil {
-		return err
-	}
-	target.Project = project
-	data.Targets[key] = target
-	return writeTargets(stateDir, data)
+	lockPath := filepath.Join(stateDir, targetsLockFilename)
+	return inbox.WithFileLock(lockPath, func() error {
+		data, readErr := readTargets(stateDir)
+		if readErr != nil {
+			return readErr
+		}
+		target.Project = project
+		data.Targets[key] = target
+		return writeTargets(stateDir, data)
+	})
 }
 
 func clearTarget(ctx context.Context, stateDir, project, expectedID string) error {
@@ -99,17 +103,20 @@ func clearTarget(ctx context.Context, stateDir, project, expectedID string) erro
 	if err != nil {
 		return err
 	}
-	data, err := readTargets(stateDir)
-	if err != nil {
-		return err
-	}
-	current, exists := data.Targets[key]
-	if expectedID != "" && exists && current.ID != expectedID {
-		return fmt.Errorf("selected target changed (%s != %s); refresh status before detaching", current.ID, expectedID)
-	}
-	if !exists {
-		return nil
-	}
-	delete(data.Targets, key)
-	return writeTargets(stateDir, data)
+	lockPath := filepath.Join(stateDir, targetsLockFilename)
+	return inbox.WithFileLock(lockPath, func() error {
+		data, readErr := readTargets(stateDir)
+		if readErr != nil {
+			return readErr
+		}
+		current, exists := data.Targets[key]
+		if expectedID != "" && exists && current.ID != expectedID {
+			return fmt.Errorf("selected target changed (%s != %s); refresh status before detaching", current.ID, expectedID)
+		}
+		if !exists {
+			return nil
+		}
+		delete(data.Targets, key)
+		return writeTargets(stateDir, data)
+	})
 }

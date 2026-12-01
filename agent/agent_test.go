@@ -1,10 +1,12 @@
 package agent
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -62,14 +64,12 @@ func TestTargetLifecycleAndCodexDelivery(t *testing.T) {
 	assertDetached(t, f.project)
 }
 
-// TestPiNativeDeliveryNeverFallsBackToTerminal verifies that native Pi socket
-// errors fail hard without ever invoking Rex terminal paste.
-func TestPiNativeDeliveryNeverFallsBackToTerminal(t *testing.T) {
+func fakePiFixture(t *testing.T) *fixture {
+	t.Helper()
 	f := fakeRex(t)
 	f.native.Agent.Harness = "pi"
 	f.target.Harness = "pi"
 	f.save(t)
-	ctx := t.Context()
 
 	piRoot, err := os.MkdirTemp("/tmp", "commentry-pi-test-")
 	if err != nil {
@@ -78,9 +78,17 @@ func TestPiNativeDeliveryNeverFallsBackToTerminal(t *testing.T) {
 	t.Cleanup(func() { _ = os.RemoveAll(piRoot) })
 	t.Setenv("COMMENTRY_PI_RUNTIME_DIR", piRoot)
 
-	if _, err := Select(ctx, "", f.project, f.target.ID); err != nil {
+	if _, err := Select(t.Context(), "", f.project, f.target.ID); err != nil {
 		t.Fatal(err)
 	}
+	return f
+}
+
+// TestPiNativeDeliveryNeverFallsBackToTerminal verifies that native Pi socket
+// errors fail hard without ever invoking Rex terminal paste.
+func TestPiNativeDeliveryNeverFallsBackToTerminal(t *testing.T) {
+	f := fakePiFixture(t)
+	ctx := t.Context()
 
 	// Missing socket must fail without touching Rex agent_queue/agent_steer.
 	if _, err := Deliver(ctx, "", f.project, DeliveryRequest{Text: "COMMENTRY_BATCH", Mode: "queue"}); err == nil {
@@ -92,12 +100,12 @@ func TestPiNativeDeliveryNeverFallsBackToTerminal(t *testing.T) {
 
 	// Start a native Pi receiver and verify both success and error non-fallback.
 	failDeliver, sent := fakePiReceiver(t, f)
-	status, err := StatusFor(ctx, "", f.project)
-	if err != nil || status.Transport != "pi-native" || status.Session != "pi-session-1" {
-		t.Fatalf("unexpected Pi status: %+v, %v", status, err)
-	}
-
-	receipt, err := Deliver(ctx, "", f.project, DeliveryRequest{Text: "COMMENTRY_BATCH", Mode: "steer", ExpectedSession: "pi-session-1"})
+	receipt, err := Deliver(ctx, "", f.project, DeliveryRequest{
+		Text:            "COMMENTRY_BATCH",
+		Mode:            "steer",
+		ExpectedTarget:  f.target.ID,
+		ExpectedSession: "pi-session-1",
+	})
 	if err != nil || !receipt.Submitted || receipt.Transport != "pi-native" || receipt.Session != "pi-session-1" || sent.Load() != 1 {
 		t.Fatalf("Pi native deliver failed: %+v, err=%v, sent=%d", receipt, err, sent.Load())
 	}
@@ -108,6 +116,65 @@ func TestPiNativeDeliveryNeverFallsBackToTerminal(t *testing.T) {
 	}
 	if log := f.rexLog(t); log != "" {
 		t.Fatalf("native Pi HTTP error fell back to Rex terminal: %s", log)
+	}
+}
+
+// TestPiInspectReportsOfflineWhenSocketProbeFails verifies Pi status never
+// swallows pibridge probe errors or leaves an unprobed socket looking live.
+func TestPiInspectReportsOfflineWhenSocketProbeFails(t *testing.T) {
+	f := fakePiFixture(t)
+	ctx := t.Context()
+
+	offlineStatus, err := StatusFor(ctx, "", f.project)
+	if err != nil || offlineStatus.State != "offline" || offlineStatus.Transport != "pi-native" || offlineStatus.Session != "" || offlineStatus.Error == "" || offlineStatus.Agent == nil || offlineStatus.Agent.ID != f.target.ID {
+		t.Fatalf("expected offline Pi status when socket is missing, got: %+v, err=%v", offlineStatus, err)
+	}
+
+	fakePiReceiver(t, f)
+	onlineStatus, err := StatusFor(ctx, "", f.project)
+	if err != nil || onlineStatus.State != "working" || onlineStatus.Transport != "pi-native" || onlineStatus.Session != "pi-session-1" || onlineStatus.Error != "" {
+		t.Fatalf("unexpected online Pi status: %+v, err=%v", onlineStatus, err)
+	}
+
+	// State directory mismatch fails socket probe and reports offline.
+	wrongDir := filepath.Join(t.TempDir(), "other-state")
+	if err := saveTarget(ctx, wrongDir, f.project, f.target); err != nil {
+		t.Fatal(err)
+	}
+	mismatchStatus, err := StatusFor(ctx, wrongDir, f.project)
+	if err != nil || mismatchStatus.State != "offline" || mismatchStatus.Transport != "pi-native" || mismatchStatus.Session != "" || mismatchStatus.Error == "" {
+		t.Fatalf("expected offline Pi status on directory mismatch, got: %+v, err=%v", mismatchStatus, err)
+	}
+}
+
+// TestPiDeliverRejectsTargetAndSessionMismatch ensures Pi delivery rejects
+// target or session mismatches before submitting.
+func TestPiDeliverRejectsTargetAndSessionMismatch(t *testing.T) {
+	f := fakePiFixture(t)
+	_, sent := fakePiReceiver(t, f)
+	ctx := t.Context()
+
+	if _, err := Deliver(ctx, "", f.project, DeliveryRequest{
+		Text:            "COMMENTRY_BATCH",
+		Mode:            "steer",
+		ExpectedTarget:  "session/block/other",
+		ExpectedSession: "pi-session-1",
+	}); err == nil || !strings.Contains(err.Error(), "selected target changed") {
+		t.Fatalf("expected target mismatch error for Pi delivery, got: %v", err)
+	}
+	if _, err := Deliver(ctx, "", f.project, DeliveryRequest{
+		Text:            "COMMENTRY_BATCH",
+		Mode:            "steer",
+		ExpectedTarget:  f.target.ID,
+		ExpectedSession: "pi-session-other",
+	}); err == nil || !strings.Contains(err.Error(), "Pi conversation changed") {
+		t.Fatalf("expected session mismatch error for Pi delivery, got: %v", err)
+	}
+	if sent.Load() != 0 {
+		t.Fatalf("expected 0 Pi submissions on mismatch, got %d", sent.Load())
+	}
+	if log := f.rexLog(t); log != "" {
+		t.Fatalf("mismatched Pi delivery touched Rex: %s", log)
 	}
 }
 
@@ -145,12 +212,153 @@ func TestManagedTargetRejectsSiblingCheckout(t *testing.T) {
 	sibling := filepath.Join(t.TempDir(), "linked")
 	run("worktree", "add", "--detach", sibling)
 
-	if state, err := rexSessionState(t.Context(), f.target, true); err != nil || state != "working" {
+	if state, err := rexSessionState(t.Context(), f.target); err != nil || state != "working" {
 		t.Fatalf("original worktree did not match: %q, %v", state, err)
 	}
 	f.native.Agent.CWD = sibling
 	f.save(t)
-	if _, err := rexSessionState(t.Context(), f.target, true); err == nil {
+	if _, err := rexSessionState(t.Context(), f.target); err == nil {
 		t.Fatal("managed target was accepted from a sibling worktree")
+	}
+	discovered, err := Discover(t.Context(), f.project)
+	if err != nil {
+		t.Fatalf("Discover failed: %v", err)
+	}
+	if len(discovered.Sessions) != 0 {
+		t.Fatalf("Discover returned sibling-worktree sessions: %+v", discovered.Sessions)
+	}
+}
+
+// TestRexDeliverRejectsTargetAndSessionMismatch ensures Rex delivery verifies
+// both ExpectedTarget and ExpectedSession before invoking Rex.
+func TestRexDeliverRejectsTargetAndSessionMismatch(t *testing.T) {
+	f := fakeRex(t)
+	second := rexAgent{
+		ID:      "session/block/999",
+		Session: "session",
+		Block:   "block-2",
+		Harness: "codex",
+		CWD:     f.project,
+		Name:    "Second Codex",
+		State:   "idle",
+	}
+	f.native.Others = []rexAgent{second}
+	f.save(t)
+	ctx := t.Context()
+
+	if _, err := Select(ctx, "", f.project, second.ID); err != nil {
+		t.Fatalf("Select second agent failed: %v", err)
+	}
+
+	if _, err := Deliver(ctx, "", f.project, DeliveryRequest{
+		Text:            "COMMENTRY_BATCH",
+		Mode:            "queue",
+		ExpectedTarget:  f.target.ID,
+		ExpectedSession: f.target.ID,
+	}); err == nil || !strings.Contains(err.Error(), "selected target changed") {
+		t.Fatalf("expected target mismatch error, got: %v", err)
+	}
+
+	if _, err := Deliver(ctx, "", f.project, DeliveryRequest{
+		Text:            "COMMENTRY_BATCH",
+		Mode:            "queue",
+		ExpectedSession: f.target.ID,
+	}); err == nil || !strings.Contains(err.Error(), "selected Rex session changed") {
+		t.Fatalf("expected Rex session mismatch error, got: %v", err)
+	}
+
+	if log := f.rexLog(t); log != "" {
+		t.Fatalf("mismatched Rex delivery sent commands to Rex: %s", log)
+	}
+
+	receipt, err := Deliver(ctx, "", f.project, DeliveryRequest{
+		Text:            "COMMENTRY_BATCH",
+		Mode:            "queue",
+		ExpectedTarget:  second.ID,
+		ExpectedSession: second.ID,
+	})
+	if err != nil || !receipt.Submitted || receipt.Target.ID != second.ID || receipt.Session != second.ID {
+		t.Fatalf("matching Rex delivery failed: %+v, %v", receipt, err)
+	}
+}
+
+func runConcurrentTargets(t *testing.T, count int, fn func(idx int) error) {
+	t.Helper()
+	var wg sync.WaitGroup
+	errs := make(chan error, count)
+	for i := range count {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			if err := fn(idx); err != nil {
+				errs <- err
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+}
+
+func assertTargetID(t *testing.T, stateDir, project, wantID string) {
+	t.Helper()
+	loaded, err := loadTarget(t.Context(), stateDir, project)
+	if err != nil {
+		t.Fatalf("loadTarget(%s): %v", project, err)
+	}
+	if wantID == "" {
+		if loaded != nil {
+			t.Fatalf("expected detached target, got %+v", loaded)
+		}
+		return
+	}
+	if loaded == nil || loaded.ID != wantID {
+		t.Fatalf("target = %+v, want ID %q", loaded, wantID)
+	}
+}
+
+// TestConcurrentTargetWritesPreserveAllCheckouts verifies concurrent writes to
+// targets.json are serialized and never drop unrelated checkout selections.
+func TestConcurrentTargetWritesPreserveAllCheckouts(t *testing.T) {
+	t.Parallel()
+	stateDir := filepath.Join(t.TempDir(), "state")
+	ctx := t.Context()
+
+	const count = 16
+	projects := make([]string, count)
+	for i := range count {
+		projects[i] = t.TempDir()
+	}
+
+	runConcurrentTargets(t, count, func(idx int) error {
+		return saveTarget(ctx, stateDir, projects[idx], Target{
+			ID:      fmt.Sprintf("session/block/%d", idx),
+			Harness: "codex",
+			Name:    fmt.Sprintf("Agent %d", idx),
+		})
+	})
+	for i, project := range projects {
+		assertTargetID(t, stateDir, project, fmt.Sprintf("session/block/%d", i))
+	}
+
+	// Concurrent detaches on half of the checkouts must preserve the rest and
+	// reject any stale expectedID without clobbering concurrent selections.
+	runConcurrentTargets(t, count, func(idx int) error {
+		if idx%2 == 0 {
+			return clearTarget(ctx, stateDir, projects[idx], fmt.Sprintf("session/block/%d", idx))
+		}
+		if err := clearTarget(ctx, stateDir, projects[idx], "session/block/stale"); err == nil {
+			return fmt.Errorf("detach %d accepted stale expectedID", idx)
+		}
+		return nil
+	})
+	for i, project := range projects {
+		wantID := ""
+		if i%2 != 0 {
+			wantID = fmt.Sprintf("session/block/%d", i)
+		}
+		assertTargetID(t, stateDir, project, wantID)
 	}
 }

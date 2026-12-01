@@ -15,33 +15,33 @@ func (piHarness) Handles(harnessName string) bool {
 	return harnessName == "pi" && os.Getenv("COMMENTRY_PI_TRANSPORT") != "rex"
 }
 
-func (piHarness) Discover(_ context.Context, _ string, _ bool) (Discovery, error) {
+func (piHarness) Discover(_ context.Context, _ string) (Discovery, error) {
 	// Pi sessions running in Rex panes are discovered in a single Rex query
 	// by rexHarness with harness="pi".
 	return Discovery{}, nil
 }
 
-func (piHarness) Inspect(ctx context.Context, target Target, directory string, exactCheckout bool) (Status, error) {
-	state, err := rexSessionState(ctx, target, exactCheckout)
+func (piHarness) Inspect(ctx context.Context, target Target, directory string) (Status, error) {
+	state, err := rexSessionState(ctx, target)
 	if err != nil {
 		return Status{Agent: &target, State: "offline", Transport: "pi-native", Error: err.Error()}, nil
 	}
-	status := Status{Agent: &target, State: state, Transport: "pi-native"}
-	if session, probeErr := pibridge.Session(ctx, target.ID, target.Project, directory); probeErr == nil {
-		status.Session = session
+	session, err := pibridge.Session(ctx, target.ID, target.Project, directory)
+	if err != nil {
+		return Status{Agent: &target, State: "offline", Transport: "pi-native", Error: err.Error()}, nil
 	}
-	return status, nil
+	return Status{Agent: &target, State: state, Transport: "pi-native", Session: session}, nil
 }
 
-func (piHarness) Focus(ctx context.Context, target Target, exactCheckout bool) error {
-	return rexFocus(ctx, target, exactCheckout)
+func (piHarness) Focus(ctx context.Context, target Target) error {
+	return rexFocus(ctx, target)
 }
 
 func (piHarness) Deliver(ctx context.Context, target Target, req DeliveryRequest) (DeliveryResult, error) {
 	if err := validateDeliveryRequest(req); err != nil {
 		return DeliveryResult{}, err
 	}
-	if _, err := rexSessionState(ctx, target, true); err != nil {
+	if _, err := rexSessionState(ctx, target); err != nil {
 		return DeliveryResult{}, err
 	}
 	// Never fall back to terminal paste after a native Pi error.

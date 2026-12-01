@@ -3,11 +3,13 @@ package cmd_test
 import (
 	"bytes"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/corymhall/commentry.nvim/cmd"
+	"github.com/corymhall/commentry.nvim/inbox"
 )
 
 type cliEnvelope struct {
@@ -151,5 +153,73 @@ func TestHelpExitsZeroWithoutJSON(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "scope") || !strings.Contains(out.String(), "agent") {
 		t.Fatalf("unexpected help output: %s", out.String())
+	}
+}
+
+// TestScopeHonorsCommentryInboxDir verifies COMMENTRY_INBOX_DIR precedence
+// through the root CLI command tree.
+func TestScopeHonorsCommentryInboxDir(t *testing.T) {
+	project := t.TempDir()
+	xdg := filepath.Join(t.TempDir(), "xdg")
+	envDir := filepath.Join(t.TempDir(), "env-inbox")
+	explicit := filepath.Join(t.TempDir(), "flag-inbox")
+
+	t.Setenv("XDG_STATE_HOME", xdg)
+	t.Setenv("COMMENTRY_INBOX_DIR", envDir)
+
+	env, err := runCLI(t, "", "scope", "--project", project)
+	if err != nil || !env.OK {
+		t.Fatalf("scope without --directory failed: %+v, %v", env, err)
+	}
+	var scope struct {
+		Directory string `json:"directory"`
+	}
+	if err := json.Unmarshal(env.Result, &scope); err != nil || scope.Directory != envDir {
+		t.Fatalf("scope directory = %q (err=%v), want %q", scope.Directory, err, envDir)
+	}
+
+	explicitEnv, err := runCLI(t, "", "--directory", explicit, "scope", "--project", project)
+	if err != nil || !explicitEnv.OK {
+		t.Fatalf("scope with --directory failed: %+v, %v", explicitEnv, err)
+	}
+	if err := json.Unmarshal(explicitEnv.Result, &scope); err != nil || scope.Directory != explicit {
+		t.Fatalf("explicit scope directory = %q (err=%v), want %q", scope.Directory, err, explicit)
+	}
+}
+
+// TestAgentDeliverTargetFlagRejectsMismatch verifies the CLI --target flag
+// rejects delivery when targets.json points to a different target.
+func TestAgentDeliverTargetFlagRejectsMismatch(t *testing.T) {
+	t.Parallel()
+	state := filepath.Join(t.TempDir(), "state")
+	project := t.TempDir()
+	resolved, err := inbox.ResolveScope(t.Context(), project, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	payload := map[string]any{
+		"version": 1,
+		"targets": map[string]any{
+			resolved.Checkout.WorktreeKey: map[string]any{
+				"id":      "session/block/selected",
+				"project": resolved.Project,
+				"harness": "codex",
+			},
+		},
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(state, "targets.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	env, runErr := runCLI(t, "COMMENTRY_BATCH", "--directory", state, "agent", "deliver", "--project", project, "--target", "session/block/other", "--session", "session/block/other")
+	if runErr == nil || env.OK || !strings.Contains(env.Error, "selected target changed") {
+		t.Fatalf("expected target mismatch error envelope, got %+v, %v", env, runErr)
 	}
 }

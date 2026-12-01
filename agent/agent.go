@@ -9,10 +9,10 @@ import (
 
 // Discover lists live agent sessions for a checkout across harnesses.
 func Discover(ctx context.Context, project string) (Discovery, error) {
-	return discoverWith(ctx, defaultHarnesses(), project, true)
+	return discoverWith(ctx, defaultHarnesses(), project)
 }
 
-func discoverWith(ctx context.Context, harnesses []Harness, project string, exactCheckout bool) (Discovery, error) {
+func discoverWith(ctx context.Context, harnesses []Harness, project string) (Discovery, error) {
 	canonical, err := inbox.Project(ctx, project)
 	if err != nil {
 		return Discovery{}, err
@@ -20,7 +20,7 @@ func discoverWith(ctx context.Context, harnesses []Harness, project string, exac
 	combined := Discovery{Sessions: []Target{}, Errors: []string{}}
 	seen := map[string]struct{}{}
 	for _, h := range harnesses {
-		found, discoverErr := h.Discover(ctx, canonical, exactCheckout)
+		found, discoverErr := h.Discover(ctx, canonical)
 		if discoverErr != nil {
 			combined.Errors = append(combined.Errors, discoverErr.Error())
 			continue
@@ -61,7 +61,7 @@ func statusWith(ctx context.Context, harnesses []Harness, stateDir, project stri
 	if err != nil {
 		return Status{Agent: target, State: "offline", Error: err.Error()}, nil
 	}
-	return h.Inspect(ctx, *target, dir, true)
+	return h.Inspect(ctx, *target, dir)
 }
 
 // Select verifies a live session in this checkout and saves it locally.
@@ -74,7 +74,7 @@ func selectWith(ctx context.Context, harnesses []Harness, stateDir, project, id 
 	if err != nil {
 		return Target{}, err
 	}
-	found, err := discoverWith(ctx, harnesses, canonical, true)
+	found, err := discoverWith(ctx, harnesses, canonical)
 	if err != nil {
 		return Target{}, err
 	}
@@ -121,7 +121,7 @@ func focusWith(ctx context.Context, harnesses []Harness, stateDir, project strin
 	if err != nil {
 		return Target{}, err
 	}
-	if err := h.Focus(ctx, *target, true); err != nil {
+	if err := h.Focus(ctx, *target); err != nil {
 		return Target{}, err
 	}
 	return *target, nil
@@ -147,6 +147,9 @@ func deliverWith(ctx context.Context, harnesses []Harness, stateDir, project str
 	}
 	if target == nil {
 		return DeliveryResult{}, fmt.Errorf("no agent selected for this checkout")
+	}
+	if req.ExpectedTarget != "" && target.ID != req.ExpectedTarget {
+		return DeliveryResult{}, fmt.Errorf("selected target changed (%s != %s); refresh status before delivering", target.ID, req.ExpectedTarget)
 	}
 	h, err := selectHarness(harnesses, target.Harness)
 	if err != nil {

@@ -3,9 +3,6 @@ package agent
 import (
 	"context"
 	"fmt"
-	"os/exec"
-	"path/filepath"
-	"strings"
 
 	"github.com/corymhall/commentry.nvim/inbox"
 	"github.com/corymhall/commentry.nvim/rex"
@@ -28,7 +25,7 @@ func (rexHarness) Handles(harnessName string) bool {
 	return harnessName != ""
 }
 
-func (rexHarness) Discover(ctx context.Context, project string, exactCheckout bool) (Discovery, error) {
+func (rexHarness) Discover(ctx context.Context, project string) (Discovery, error) {
 	var found struct {
 		Agents []rexAgent `json:"agents"`
 		Errors []string   `json:"errors"`
@@ -37,52 +34,46 @@ func (rexHarness) Discover(ctx context.Context, project string, exactCheckout bo
 		return Discovery{}, err
 	}
 	result := Discovery{Sessions: []Target{}, Errors: append([]string{}, found.Errors...)}
-	var fallback []Target
 	for _, item := range found.Agents {
 		if item.CWD == "" {
 			continue
 		}
 		root, err := inbox.Project(ctx, item.CWD)
-		if err != nil {
+		if err != nil || root != project {
 			continue
 		}
-		target := Target{
+		result.Sessions = append(result.Sessions, Target{
 			ID:         item.ID,
 			Project:    project,
 			Harness:    item.Harness,
 			Name:       item.Name,
 			RexSession: item.Session,
 			RexBlock:   item.Block,
-		}
-		if root == project {
-			result.Sessions = append(result.Sessions, target)
-		} else if !exactCheckout && sameRepository(ctx, root, project) {
-			fallback = append(fallback, target)
-		}
-	}
-	if len(result.Sessions) == 0 {
-		result.Sessions = append(result.Sessions, fallback...)
+		})
 	}
 	return result, nil
 }
 
-func (rexHarness) Inspect(ctx context.Context, target Target, _ string, exactCheckout bool) (Status, error) {
-	state, err := rexSessionState(ctx, target, exactCheckout)
+func (rexHarness) Inspect(ctx context.Context, target Target, _ string) (Status, error) {
+	state, err := rexSessionState(ctx, target)
 	if err != nil {
 		return Status{Agent: &target, State: "offline", Transport: "rex", Error: err.Error()}, nil
 	}
 	return Status{Agent: &target, State: state, Transport: "rex", Session: target.ID}, nil
 }
 
-func (rexHarness) Focus(ctx context.Context, target Target, exactCheckout bool) error {
-	return rexFocus(ctx, target, exactCheckout)
+func (rexHarness) Focus(ctx context.Context, target Target) error {
+	return rexFocus(ctx, target)
 }
 
 func (rexHarness) Deliver(ctx context.Context, target Target, req DeliveryRequest) (DeliveryResult, error) {
 	if err := validateDeliveryRequest(req); err != nil {
 		return DeliveryResult{}, err
 	}
-	if _, err := rexSessionState(ctx, target, true); err != nil {
+	if req.ExpectedSession != "" && target.ID != req.ExpectedSession {
+		return DeliveryResult{}, fmt.Errorf("selected Rex session changed (%s != %s); refresh status before delivering", target.ID, req.ExpectedSession)
+	}
+	if _, err := rexSessionState(ctx, target); err != nil {
 		return DeliveryResult{}, err
 	}
 	var receipt struct {
@@ -105,14 +96,14 @@ func (rexHarness) Deliver(ctx context.Context, target Target, req DeliveryReques
 	}, nil
 }
 
-func rexFocus(ctx context.Context, target Target, exactCheckout bool) error {
-	if _, err := rexSessionState(ctx, target, exactCheckout); err != nil {
+func rexFocus(ctx context.Context, target Target) error {
+	if _, err := rexSessionState(ctx, target); err != nil {
 		return err
 	}
 	return rex.Do(ctx, "agent_focus", map[string]string{"target": target.ID}, nil)
 }
 
-func rexSessionState(ctx context.Context, target Target, exactCheckout bool) (string, error) {
+func rexSessionState(ctx context.Context, target Target) (string, error) {
 	var current rexAgent
 	if err := rex.Do(ctx, "agent_get", map[string]string{"target": target.ID}, &current); err != nil {
 		return "", err
@@ -126,27 +117,8 @@ func rexSessionState(ctx context.Context, target Target, exactCheckout bool) (st
 	}
 	// Managed worktrees must not deliver to a sibling, even if the same
 	// process and pane are still running there.
-	if project != target.Project && (exactCheckout || !sameRepository(ctx, project, target.Project)) {
+	if project != target.Project {
 		return "", fmt.Errorf("selected Rex agent changed; select it again")
 	}
 	return current.State, nil
-}
-
-// commonGitDirectory identifies linked worktrees, excluding separate clones.
-func commonGitDirectory(ctx context.Context, directory string) string {
-	// #nosec G204 -- Git arguments are fixed; the directory is a separate argument.
-	output, err := exec.CommandContext(ctx, "git", "-C", directory, "rev-parse", "--path-format=absolute", "--git-common-dir").Output()
-	if err != nil {
-		return ""
-	}
-	path, err := filepath.EvalSymlinks(strings.TrimSpace(string(output)))
-	if err != nil {
-		return ""
-	}
-	return path
-}
-
-func sameRepository(ctx context.Context, first, second string) bool {
-	common := commonGitDirectory(ctx, first)
-	return common != "" && common == commonGitDirectory(ctx, second)
 }

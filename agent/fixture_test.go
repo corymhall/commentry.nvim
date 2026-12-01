@@ -127,6 +127,7 @@ func fakeRex(t *testing.T) *fixture {
 	}
 	t.Setenv("PATH", strings.Join([]string{root, os.Getenv("PATH")}, string(os.PathListSeparator)))
 	t.Setenv("COMMENTRY_TEST_REX_FIXTURE", f.file)
+	t.Setenv("COMMENTRY_INBOX_DIR", "")
 	t.Setenv("XDG_STATE_HOME", xdg)
 	t.Setenv("NVIM_APPNAME", "isolated-profile")
 	t.Setenv("COMMENTRY_PI_TRANSPORT", "")

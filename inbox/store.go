@@ -10,11 +10,15 @@ import (
 )
 
 // StateDir resolves the local Commentry state directory independent of
-// NVIM_APPNAME. An explicit override takes precedence; otherwise it uses
-// $XDG_STATE_HOME/commentry or ~/.local/state/commentry.
+// NVIM_APPNAME. Precedence is explicit override (--directory),
+// COMMENTRY_INBOX_DIR, $XDG_STATE_HOME/commentry, then
+// ~/.local/state/commentry.
 func StateDir(override string) (string, error) {
 	if override != "" {
 		return filepath.Abs(override)
+	}
+	if envDir := os.Getenv("COMMENTRY_INBOX_DIR"); envDir != "" {
+		return filepath.Abs(envDir)
 	}
 	base := os.Getenv("XDG_STATE_HOME")
 	if base == "" {

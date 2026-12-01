@@ -38,6 +38,7 @@ type DeliveryRequest struct {
 	Directory       string
 	Text            string
 	Mode            string
+	ExpectedTarget  string
 	ExpectedSession string
 }
 
@@ -55,9 +56,9 @@ type DeliveryResult struct {
 // adapter implemented in its own file).
 type Harness interface {
 	Handles(harnessName string) bool
-	Discover(ctx context.Context, project string, exactCheckout bool) (Discovery, error)
-	Inspect(ctx context.Context, target Target, directory string, exactCheckout bool) (Status, error)
-	Focus(ctx context.Context, target Target, exactCheckout bool) error
+	Discover(ctx context.Context, project string) (Discovery, error)
+	Inspect(ctx context.Context, target Target, directory string) (Status, error)
+	Focus(ctx context.Context, target Target) error
 	Deliver(ctx context.Context, target Target, req DeliveryRequest) (DeliveryResult, error)
 }
 

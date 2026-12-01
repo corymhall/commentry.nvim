@@ -96,6 +96,7 @@ func newAgentDeliver(directory, project *string) *cobra.Command {
 	var (
 		mode    string
 		text    string
+		target  string
 		session string
 	)
 	command := &cobra.Command{
@@ -110,6 +111,7 @@ func newAgentDeliver(directory, project *string) *cobra.Command {
 			req := agent.DeliveryRequest{
 				Text:            payload,
 				Mode:            mode,
+				ExpectedTarget:  target,
 				ExpectedSession: session,
 			}
 			result, err := agent.Deliver(command.Context(), *directory, *project, req)
@@ -118,7 +120,8 @@ func newAgentDeliver(directory, project *string) *cobra.Command {
 	}
 	command.Flags().StringVar(&mode, "mode", "queue", "Delivery mode: queue or steer")
 	command.Flags().StringVar(&text, "text", "", "Notification text (reads stdin when omitted)")
-	command.Flags().StringVar(&session, "session", "", "Optional expected native Pi session ID")
+	command.Flags().StringVar(&target, "target", "", "Optional expected local agent target ID")
+	command.Flags().StringVar(&session, "session", "", "Optional expected agent session ID")
 	return command
 }
 

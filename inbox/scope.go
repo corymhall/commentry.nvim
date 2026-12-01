@@ -12,8 +12,9 @@ import (
 )
 
 const (
-	overridesFilename = "overrides.json"
-	stateFileVersion  = 1
+	overridesFilename     = "overrides.json"
+	overridesLockFilename = "overrides.json.lock"
+	stateFileVersion      = 1
 )
 
 // ProjectOverride explicitly binds a local checkout to a remote project (and
@@ -53,9 +54,7 @@ func LocalCheckout(ctx context.Context, dir string) (GitScope, error) {
 	}, nil
 }
 
-// ResolveScope computes the canonical checkout path, local state directory,
-// Git/directory keys, and any explicit local project override.
-func ResolveScope(ctx context.Context, projectDir, stateDir string) (Scope, error) {
+func resolveCheckoutScope(ctx context.Context, projectDir, stateDir string) (Scope, error) {
 	canonical, err := Project(ctx, projectDir)
 	if err != nil {
 		return Scope{}, err
@@ -68,12 +67,21 @@ func ResolveScope(ctx context.Context, projectDir, stateDir string) (Scope, erro
 	if err != nil {
 		return Scope{}, err
 	}
-	data, err := readOverrides(dir)
+	return Scope{Project: canonical, Directory: dir, Checkout: checkout}, nil
+}
+
+// ResolveScope computes the canonical checkout path, local state directory,
+// Git/directory keys, and any explicit local project override.
+func ResolveScope(ctx context.Context, projectDir, stateDir string) (Scope, error) {
+	scope, err := resolveCheckoutScope(ctx, projectDir, stateDir)
 	if err != nil {
 		return Scope{}, err
 	}
-	scope := Scope{Project: canonical, Directory: dir, Checkout: checkout}
-	if ov, ok := data.Overrides[checkout.WorktreeKey]; ok {
+	data, err := readOverrides(scope.Directory)
+	if err != nil {
+		return Scope{}, err
+	}
+	if ov, ok := data.Overrides[scope.Checkout.WorktreeKey]; ok {
 		scope.Override = &ov
 	}
 	return scope, nil
@@ -88,16 +96,20 @@ func BindScope(ctx context.Context, projectDir, stateDir string, override Projec
 	if override.ProjectID == "" {
 		return Scope{}, errors.New("project_id is required to bind a checkout override")
 	}
-	scope, err := ResolveScope(ctx, projectDir, stateDir)
+	scope, err := resolveCheckoutScope(ctx, projectDir, stateDir)
 	if err != nil {
 		return Scope{}, err
 	}
-	data, err := readOverrides(scope.Directory)
+	lockPath := filepath.Join(scope.Directory, overridesLockFilename)
+	err = WithFileLock(lockPath, func() error {
+		data, readErr := readOverrides(scope.Directory)
+		if readErr != nil {
+			return readErr
+		}
+		data.Overrides[scope.Checkout.WorktreeKey] = override
+		return writeOverrides(scope.Directory, data)
+	})
 	if err != nil {
-		return Scope{}, err
-	}
-	data.Overrides[scope.Checkout.WorktreeKey] = override
-	if err := writeOverrides(scope.Directory, data); err != nil {
 		return Scope{}, err
 	}
 	scope.Override = &override
@@ -107,19 +119,24 @@ func BindScope(ctx context.Context, projectDir, stateDir string, override Projec
 // UnbindScope removes any explicit project override for a checkout in
 // <stateDir>/overrides.json and returns the resulting Scope.
 func UnbindScope(ctx context.Context, projectDir, stateDir string) (Scope, error) {
-	scope, err := ResolveScope(ctx, projectDir, stateDir)
+	scope, err := resolveCheckoutScope(ctx, projectDir, stateDir)
 	if err != nil {
 		return Scope{}, err
 	}
-	data, err := readOverrides(scope.Directory)
-	if err != nil {
-		return Scope{}, err
-	}
-	if _, existed := data.Overrides[scope.Checkout.WorktreeKey]; existed {
-		delete(data.Overrides, scope.Checkout.WorktreeKey)
-		if err := writeOverrides(scope.Directory, data); err != nil {
-			return Scope{}, err
+	lockPath := filepath.Join(scope.Directory, overridesLockFilename)
+	err = WithFileLock(lockPath, func() error {
+		data, readErr := readOverrides(scope.Directory)
+		if readErr != nil {
+			return readErr
 		}
+		if _, existed := data.Overrides[scope.Checkout.WorktreeKey]; !existed {
+			return nil
+		}
+		delete(data.Overrides, scope.Checkout.WorktreeKey)
+		return writeOverrides(scope.Directory, data)
+	})
+	if err != nil {
+		return Scope{}, err
 	}
 	scope.Override = nil
 	return scope, nil
