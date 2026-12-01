@@ -1,5 +1,13 @@
 import type { Sql, SqlReader } from "apps";
+import type { In } from "./api.js";
+import * as Cap from "./captures.js";
 import * as C from "./core.js";
+
+const validMode = (m?: "queue" | "steer") => {
+  const mode = m ?? "queue";
+  C.ok(mode === "queue" || mode === "steer", "invalid delivery mode");
+  return mode;
+};
 
 function sendOne(
   tx: SqlReader,
@@ -25,47 +33,30 @@ function sendOne(
     t.id,
   );
   const delivery_id = open?.id ?? C.id(),
-    seq = C.log(
-      tx,
-      state === "sent" ? "delivery.sent" : "delivery.queued",
-      delivery_id,
-      t,
-    );
+    seq = C.log(tx, `delivery.${state}`, delivery_id, t);
   const generation = open
     ? open.generation + 1
-    : (tx
-        .exec<{ g: number | null }>(
-          "SELECT MAX(generation) AS g FROM deliveries WHERE thread_id=?",
-          t.id,
-        )
-        .one().g ?? 0) + 1;
-  if (open) {
-    tx.exec(
-      "UPDATE deliveries SET trigger_message_id=?,instructions=?,mode=?,state=?,generation=?,target_session=?,updated_seq=? WHERE id=?",
-      msg?.id ?? null,
-      instructions,
-      mode,
-      state,
-      generation,
-      target,
-      seq,
-      open.id,
-    );
-  } else {
-    tx.exec(
-      "INSERT INTO deliveries(id,thread_id,trigger_message_id,instructions,mode,state,generation,target_session,created_seq,updated_seq) VALUES (?,?,?,?,?,?,?,?,?,?)",
-      delivery_id,
-      t.id,
-      msg?.id ?? null,
-      instructions,
-      mode,
-      state,
-      generation,
-      target,
-      seq,
-      seq,
-    );
-  }
+    : (C.first<{ g: number | null }>(
+        tx,
+        "SELECT MAX(generation) AS g FROM deliveries WHERE thread_id=?",
+        t.id,
+      )?.g ?? 0) + 1;
+  tx.exec(
+    `INSERT INTO deliveries(id,thread_id,trigger_message_id,instructions,mode,state,generation,target_session,created_seq,updated_seq)
+     VALUES (?,?,?,?,?,?,?,?,?,?)
+     ON CONFLICT(id) DO UPDATE SET trigger_message_id=excluded.trigger_message_id,instructions=excluded.instructions,
+       mode=excluded.mode,state=excluded.state,generation=excluded.generation,target_session=excluded.target_session,updated_seq=excluded.updated_seq`,
+    delivery_id,
+    t.id,
+    msg?.id ?? null,
+    instructions,
+    mode,
+    state,
+    generation,
+    target,
+    seq,
+    seq,
+  );
   return {
     thread_id: t.id,
     delivery_id,
@@ -77,6 +68,7 @@ function sendOne(
 }
 
 function activeDelivery(tx: SqlReader, deliveryId: string, generation: number) {
+  C.int(generation, 1, Number.MAX_SAFE_INTEGER, "generation");
   const d = C.first(tx, "SELECT * FROM deliveries WHERE id=?", deliveryId);
   C.ok(d, "unknown delivery");
   C.ok(d.generation === generation, "stale delivery generation");
@@ -84,23 +76,11 @@ function activeDelivery(tx: SqlReader, deliveryId: string, generation: number) {
   return { d, t: C.getThread(tx, d.thread_id as string) };
 }
 
-export async function deliveriesSend(
-  sql: Sql,
-  input: C.ScopeInput & {
-    key: string;
-    thread_id?: string;
-    thread_ids?: readonly string[];
-    include_drafts?: boolean;
-    instructions?: string;
-    mode?: "queue" | "steer";
-    target_session?: string;
-  },
-) {
-  const mode = input.mode ?? "queue",
+export async function deliveriesSend(sql: Sql, input: In<"send">) {
+  const mode = validMode(input.mode),
     target = input.target_session
       ? C.text(input.target_session, 256, "target_session")
       : null;
-  C.ok(mode === "queue" || mode === "steer", "invalid delivery mode");
   C.ok(
     mode !== "steer" || target !== null,
     "steer mode requires target_session",
@@ -130,28 +110,31 @@ export async function deliveriesSend(
       C.ok(sent, "no human message to send");
       return { items: [sent], skipped_thread_ids, cursor: C.head(tx) };
     }
-    const ids = input.thread_ids
-      ? (C.ok(
-          input.thread_ids.length >= 1 &&
-            input.thread_ids.length <= 25 &&
-            new Set(input.thread_ids).size === input.thread_ids.length,
-          "thread_ids requires 1 to 25 distinct IDs",
-        ),
-        input.thread_ids)
-      : (() => {
-          const s = C.resolveScope(tx, input);
-          return s.empty
-            ? []
-            : C.all<{ id: string }>(
-                tx,
-                `SELECT t.id FROM threads t WHERE ${input.include_drafts === false ? "t.status='open'" : "t.status IN ('open','draft')"}${s.where("t")} ORDER BY t.created_at ASC, t.id ASC LIMIT 25`,
-                ...s.args,
-              ).map((r) => r.id);
-        })();
+    let ids: readonly string[];
+    if (input.thread_ids) {
+      C.ok(
+        input.thread_ids.length >= 1 &&
+          input.thread_ids.length <= 25 &&
+          new Set(input.thread_ids).size === input.thread_ids.length,
+        "thread_ids requires 1 to 25 distinct IDs",
+      );
+      ids = input.thread_ids;
+    } else {
+      const s = C.resolveScope(tx, input),
+        status =
+          input.include_drafts === false
+            ? "t.status='open'"
+            : "t.status IN ('open','draft')";
+      ids = s.empty
+        ? []
+        : C.all<{ id: string }>(
+            tx,
+            `SELECT t.id FROM (${C.threadSelect}) t WHERE ${status}${s.where("t")} AND t.unsent=1 ORDER BY t.created_at ASC, t.id ASC LIMIT 25`,
+            ...s.args,
+          ).map((r) => r.id);
+    }
     for (const tid of ids) {
-      const t = C.getThread(tx, tid),
-        sent =
-          input.thread_ids || t.unsent ? sendOne(tx, t, mode, target) : null;
+      const sent = sendOne(tx, C.getThread(tx, tid), mode, target);
       if (sent) items.push(sent);
       else skipped_thread_ids.push(tid);
     }
@@ -161,29 +144,16 @@ export async function deliveriesSend(
 
 export async function deliveriesDeliverQueued(
   sql: Sql,
-  input: C.ScopeInput & {
-    key: string;
-    target_session: string;
-    mode?: "queue" | "steer";
-    delivery_id?: string;
-    thread_id?: string;
-  },
+  input: In<"deliver_queued">,
 ) {
   const target = C.text(input.target_session, 256, "target_session");
-  if (input.mode !== undefined)
-    C.ok(
-      input.mode === "queue" || input.mode === "steer",
-      "invalid delivery mode",
-    );
+  if (input.mode !== undefined) validMode(input.mode);
   return C.write(sql, "deliveries.deliver_queued", input, (tx) => {
     let where = "d.state='queued' AND t.status<>'discarded'";
     const args: string[] = [];
-    if (input.delivery_id) {
-      where += " AND d.id=?";
-      args.push(input.delivery_id);
-    } else if (input.thread_id) {
-      where += " AND d.thread_id=?";
-      args.push(input.thread_id);
+    if (input.delivery_id || input.thread_id) {
+      where += input.delivery_id ? " AND d.id=?" : " AND d.thread_id=?";
+      args.push((input.delivery_id ?? input.thread_id)!);
     } else {
       const s = C.resolveScope(tx, input);
       if (s.empty) return { items: [], cursor: C.head(tx) };
@@ -224,27 +194,19 @@ export async function deliveriesDeliverQueued(
   });
 }
 
-export async function deliveriesCancel(
-  sql: Sql,
-  input: {
-    key: string;
-    delivery_id?: string;
-    thread_id?: string;
-    queued_only?: boolean;
-  },
-) {
+export async function deliveriesCancel(sql: Sql, input: In<"cancel">) {
   C.ok(
     Boolean(input.delivery_id) !== Boolean(input.thread_id),
     "specify delivery_id or thread_id",
   );
   return C.write(sql, "deliveries.cancel", input, (tx) => {
-    const d = input.delivery_id
-      ? C.first(tx, "SELECT * FROM deliveries WHERE id=?", input.delivery_id)
-      : C.first(
-          tx,
-          "SELECT * FROM deliveries WHERE thread_id=? AND state IN ('queued','sent','working') LIMIT 1",
-          input.thread_id!,
-        );
+    const d = C.first(
+      tx,
+      input.delivery_id
+        ? "SELECT * FROM deliveries WHERE id=?"
+        : "SELECT * FROM deliveries WHERE thread_id=? AND state IN ('queued','sent','working') LIMIT 1",
+      (input.delivery_id ?? input.thread_id)!,
+    );
     C.ok(d, "unknown delivery");
     C.ok(
       d.state === "queued" || d.state === "sent" || d.state === "working",
@@ -263,7 +225,7 @@ export async function deliveriesCancel(
   });
 }
 
-export function deliveriesGet(sql: SqlReader, input: { delivery_id: string }) {
+export function deliveriesGet(sql: SqlReader, input: In<"get">) {
   const delivery = C.first(
     sql,
     "SELECT * FROM deliveries WHERE id=?",
@@ -276,15 +238,11 @@ export function deliveriesGet(sql: SqlReader, input: { delivery_id: string }) {
     delivery,
     thread,
     messages: C.readMessages(sql, thread.id, snap),
-    captures: C.readCaptures(sql, thread.id, snap),
+    captures: Cap.readCaptures(sql, thread.id, snap),
   };
 }
 
-export async function deliveriesAck(
-  sql: Sql,
-  input: { key: string; delivery_id: string; generation: number },
-) {
-  C.int(input.generation, 1, Number.MAX_SAFE_INTEGER, "generation");
+export async function deliveriesAck(sql: Sql, input: In<"ack">) {
   return C.write(sql, "deliveries.ack", input, (tx) => {
     const { d, t } = activeDelivery(tx, input.delivery_id, input.generation);
     let cursor = C.head(tx);
@@ -306,17 +264,7 @@ export async function deliveriesAck(
   });
 }
 
-export async function deliveriesFinish(
-  sql: Sql,
-  input: {
-    key: string;
-    delivery_id: string;
-    generation: number;
-    body: string;
-    harness?: string;
-  },
-) {
-  C.int(input.generation, 1, Number.MAX_SAFE_INTEGER, "generation");
+export async function deliveriesFinish(sql: Sql, input: In<"finish">) {
   C.text(input.body, 16384, "message body");
   const harness = C.runtime(input.harness ?? "agent")!;
   return C.write(sql, "deliveries.finish", input, (tx) => {

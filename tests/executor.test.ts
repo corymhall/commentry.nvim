@@ -224,6 +224,8 @@ test("auto-provisioned checkouts, drafts vs immutable sent messages, and batch c
       body: "Updated draft body",
     });
     assert.equal(edited.thread.title, "Refined draft");
+    assert.equal(edited.thread.last_seq, edited.cursor);
+    assert.equal(edited.thread.content_seq, edited.cursor);
     const detail = await h.call("inbox.thread", {
       thread_id: draft.thread.id,
     });
@@ -485,7 +487,7 @@ test("agent attribution on unread, unsent, read_state, resolve, and batch send",
     assert.equal(agentThread.thread.unread, true);
     assert.equal(agentThread.thread.unsent, false);
 
-    // Batch send in worktree sends only the unsent human thread and skips the agent-only thread.
+    // Batch send in worktree sends only the unsent human thread (unsent=1 filtered in SQL).
     const batchSend = await h.call("deliveries.send", {
       key: "batch-send-1",
       repo_key: checkoutA1.repo_key,
@@ -496,7 +498,17 @@ test("agent attribution on unread, unsent, read_state, resolve, and batch send",
       batchSend.items.map((i: { thread_id: string }) => i.thread_id),
       [humanThread.thread.id],
     );
-    assert.deepEqual(batchSend.skipped_thread_ids, [agentThread.thread.id]);
+    assert.deepEqual(batchSend.skipped_thread_ids, []);
+    // Explicit thread_ids reports unsendable (agent-only) threads in skipped_thread_ids.
+    const explicitAgentSend = await h.call("deliveries.send", {
+      key: "explicit-agent-send",
+      thread_ids: [agentThread.thread.id],
+      target_session: "pi:s1",
+    });
+    assert.deepEqual(explicitAgentSend.items, []);
+    assert.deepEqual(explicitAgentSend.skipped_thread_ids, [
+      agentThread.thread.id,
+    ]);
 
     // Agent reply marks human thread unread without flipping unsent to true.
     const agentReply = await h.call("threads.reply", {
@@ -842,6 +854,13 @@ test("inbox.sync scopes (worktree/project/all), after short-circuit, changed_pat
     assert.deepEqual(withPaths.changed_paths, ["src/a.ts"]);
     assert.equal(withPaths.thread.messages.length, 2);
 
+    // Stale paths_after > current (e.g. pre-cutover cursor) falls back to 0 and returns all paths.
+    const stalePaths = await h.call("inbox.sync", {
+      project_id: tA1.project_id,
+      paths_after: 999999,
+    });
+    assert.deepEqual(stalePaths.changed_paths, ["src/a.ts", "src/b.ts"]);
+
     // inbox.changes pages committed changes filtered by thread_id.
     const ch1 = await h.call("inbox.changes", {
       thread_id: tA1.thread.id,
@@ -1018,4 +1037,51 @@ test("offline MCP fixture speaks unversioned tools.commentry.* paths without com
   assert.equal(synced.unchanged, false);
   assert.equal(synced.threads.length, 1);
   assert.equal(synced.threads[0].id, created.thread.id);
+});
+
+test("deliveries.send scope batch reaches unsent thread past >25 already-sent open threads", async () => {
+  const h = await setupHarness();
+  try {
+    // Create and send 27 open threads in checkoutA1.
+    for (let i = 0; i < 27; i++) {
+      const created = await h.call("threads.create", {
+        key: `bulk-create-${i}`,
+        checkout: checkoutA1,
+        title: `Thread ${i}`,
+        body: `Body ${i}`,
+      });
+      await h.call("deliveries.send", {
+        key: `bulk-send-${i}`,
+        thread_id: created.thread.id,
+        target_session: "pi:bulk",
+      });
+    }
+    // Create thread #28 (unsent human) and #29 (agent-only).
+    const unsent28 = await h.call("threads.create", {
+      key: "bulk-create-28",
+      checkout: checkoutA1,
+      title: "Thread 28 unsent",
+      body: "Please pick me up",
+    });
+    await h.call("threads.create", {
+      key: "bulk-create-29-agent",
+      checkout: checkoutA1,
+      agent_runtime: "pi",
+      title: "Thread 29 agent",
+      body: "Agent note",
+    });
+    const res = await h.call("deliveries.send", {
+      key: "bulk-scope-send",
+      repo_key: checkoutA1.repo_key,
+      worktree_key: checkoutA1.worktree_key,
+      target_session: "pi:bulk",
+    });
+    assert.deepEqual(
+      res.items.map((x: { thread_id: string }) => x.thread_id),
+      [unsent28.thread.id],
+    );
+    assert.deepEqual(res.skipped_thread_ids, []);
+  } finally {
+    h.close();
+  }
 });

@@ -1,206 +1,14 @@
-import type { Sql, SqlReader, SqlRow } from "apps";
+import type { Sql, SqlReader } from "apps";
+import type { In } from "./api.js";
+import * as Cap from "./captures.js";
 import * as C from "./core.js";
 
-const pathKinds =
-  "'thread.created','thread.edited','thread.discarded','thread.resolved','thread.reopened','message.created','capture.created','delivery.queued','delivery.sent','delivery.working','delivery.completed','delivery.canceled'";
-
-type ThreadItem = {
-  title: string;
-  body?: string;
-  draft?: boolean;
-  checkout?: C.CheckoutInput;
-  project_id?: string;
-  worktree_id?: string;
-  origin_thread_id?: string;
-  captures?: readonly C.CaptureInput[];
-};
-
-export function inboxSync(
-  sql: SqlReader,
-  input: C.ScopeInput & {
-    after?: number;
-    paths_after?: number;
-    limit?: number;
-    after_id?: string;
-    thread_id?: string;
-    known_content_seq?: number;
-    include_resolved?: boolean;
-  },
-) {
-  const s = C.resolveScope(sql, input),
-    current = C.head(sql);
-  if (input.after !== undefined) {
-    const since = C.int(input.after, 0, Number.MAX_SAFE_INTEGER, "after");
-    if (
-      since === current ||
-      (since < current &&
-        (s.empty ||
-          (s.kind !== "all" &&
-            !C.first(
-              sql,
-              `SELECT 1 FROM changes c WHERE c.seq>?${s.where("c")} LIMIT 1`,
-              since,
-              ...s.args,
-            ))))
-    ) {
-      return { unchanged: true, cursor: current };
-    }
-  }
-  const size = C.int(input.limit ?? 100, 1, 100, "limit"),
-    res = input.include_resolved === false ? " AND t.status<>'resolved'" : "";
-  const raw = s.empty
-    ? []
-    : C.queryThreads(
-        sql,
-        `${s.where("t")}${res} AND t.id>? ORDER BY t.id ASC LIMIT ?`,
-        ...s.args,
-        input.after_id ?? "",
-        size + 1,
-      );
-  const threads = raw.slice(0, size),
-    next = raw.length > size ? threads[threads.length - 1]!.id : null;
-  const changed_paths =
-    input.paths_after === undefined
-      ? undefined
-      : s.empty
-        ? []
-        : C.all<{ path: string }>(
-            sql,
-            `SELECT DISTINCT cap.path FROM changes c JOIN captures cap ON cap.thread_id=c.thread_id WHERE c.seq>?${s.where("c")} AND c.kind IN (${pathKinds}) AND cap.path IS NOT NULL ORDER BY cap.path ASC`,
-            C.int(input.paths_after, 0, current, "paths_after"),
-            ...s.args,
-          ).map((r) => r.path);
-  const row =
-    input.thread_id && !s.empty
-      ? (threads.find((t) => t.id === input.thread_id) ??
-        C.queryThreads(
-          sql,
-          ` AND t.id=?${s.where("t")}`,
-          input.thread_id,
-          ...s.args,
-        )[0])
-      : undefined;
-  const thread =
-    row && input.known_content_seq !== row.content_seq
-      ? {
-          summary: row,
-          messages: C.readMessages(sql, row.id, current),
-          captures: C.readCaptures(sql, row.id, current),
-        }
-      : undefined;
-  return {
-    unchanged: false,
-    cursor: current,
-    ...(s.kind === "project"
-      ? { project: s.project }
-      : s.kind === "worktree"
-        ? { project: s.project, worktree: s.worktree }
-        : {
-            projects: C.all(
-              sql,
-              "SELECT * FROM projects ORDER BY name ASC, id ASC LIMIT 100",
-            ),
-          }),
-    threads,
-    next,
-    ...(changed_paths !== undefined ? { changed_paths } : {}),
-    ...(thread ? { thread } : {}),
-  };
-}
-
-export function inboxThread(
-  sql: SqlReader,
-  input: { thread_id: string; snapshot?: number },
-) {
-  const current = C.head(sql),
-    snapshot = C.int(input.snapshot ?? current, 0, current, "snapshot"),
-    thread = C.getThread(sql, input.thread_id);
-  return {
-    thread,
-    messages: C.readMessages(sql, thread.id, snapshot),
-    captures: C.readCaptures(sql, thread.id, snapshot),
-    snapshot,
-  };
-}
-
-export function inboxLocations(
-  sql: SqlReader,
-  input: C.ScopeInput & { path?: string; after?: number; limit?: number },
-) {
-  const s = C.resolveScope(sql, input),
-    prev = C.int(input.after ?? 0, 0, Number.MAX_SAFE_INTEGER, "after"),
-    size = C.int(input.limit ?? 20, 1, 50, "limit"),
-    snapshot = C.head(sql);
-  if (s.empty) return { items: [], cursor: prev, has_more: false, snapshot };
-  const rows = C.all<SqlRow>(
-    sql,
-    `SELECT ${C.captureCols}, t.title AS t_title, t.status AS t_status, t.unread AS t_unread, t.unsent AS t_unsent, t.created_at AS t_created_at,
-       (SELECT json_object('author_kind',m.author_kind,'author_label',m.author_label,'body',m.body) FROM messages m WHERE m.thread_id=t.id ORDER BY m.seq DESC LIMIT 1) AS latest_json
-     FROM captures c JOIN blobs b ON b.digest=c.digest JOIN (${C.threadSelect}) t ON t.id=c.thread_id
-     WHERE t.status<>'discarded'${s.where("t")} AND c.path IS NOT NULL AND c.seq>?${input.path !== undefined ? " AND c.path=?" : ""} ORDER BY c.seq ASC LIMIT ?`,
-    ...s.args,
-    prev,
-    ...(input.path !== undefined ? [input.path] : []),
-    size + 1,
-  );
-  const page = rows.slice(0, size);
-  const items = page.map(
-    ({
-      t_title,
-      t_status,
-      t_unread,
-      t_unsent,
-      t_created_at,
-      latest_json,
-      ...cap
-    }) => ({
-      thread_id: cap.thread_id,
-      title: t_title,
-      status: t_status,
-      unread: t_unread === 1,
-      unsent: t_unsent === 1,
-      created_at: t_created_at,
-      latest_message:
-        typeof latest_json === "string" ? JSON.parse(latest_json) : null,
-      capture: C.mapCapture(cap),
-    }),
-  );
-  return {
-    items,
-    cursor: page.length ? (page[page.length - 1]!.seq as number) : prev,
-    has_more: rows.length > size,
-    snapshot,
-  };
-}
-
-export function inboxChanges(
-  sql: SqlReader,
-  input: C.ScopeInput & { after?: number; limit?: number; thread_id?: string },
-) {
-  const s = C.resolveScope(sql, input),
-    prev = C.int(input.after ?? 0, 0, Number.MAX_SAFE_INTEGER, "after"),
-    size = C.int(input.limit ?? 50, 1, 100, "limit");
-  if (s.empty) return { items: [], cursor: prev, has_more: false };
-  const rows = C.all(
-    sql,
-    `SELECT seq,project_id,worktree_id,thread_id,kind,record_id,at FROM changes c WHERE c.seq>?${s.where("c")}${input.thread_id ? " AND c.thread_id=?" : ""} ORDER BY c.seq ASC LIMIT ?`,
-    prev,
-    ...s.args,
-    ...(input.thread_id ? [input.thread_id] : []),
-    size + 1,
-  );
-  const items = rows.slice(0, size);
-  return {
-    items,
-    cursor: items.length ? (items[items.length - 1]!.seq as number) : prev,
-    has_more: rows.length > size,
-  };
-}
+type ThreadItem = NonNullable<In<"create">["items"]>[number];
 
 function createOne(
   tx: SqlReader,
-  item: ThreadItem,
-  caps: readonly C.PreparedCapture[],
+  item: Omit<ThreadItem, "item_key">,
+  caps: readonly Cap.PreparedCapture[],
   agent: string | null,
 ) {
   C.text(item.title, 512, "title");
@@ -263,7 +71,7 @@ function createOne(
       ? (C.insertMessage(tx, ref, kind, agent, item.body, null, null, now)
           .id as string)
       : null;
-  const capture_ids = C.insertCaptures(tx, ref, caps, now);
+  const capture_ids = Cap.insertCaptures(tx, ref, caps, now);
   return {
     thread: C.getThread(tx, tid),
     message_id,
@@ -273,27 +81,12 @@ function createOne(
   };
 }
 
-export async function threadsCreate(
-  sql: Sql,
-  input: {
-    key: string;
-    checkout?: C.CheckoutInput;
-    project_id?: string;
-    worktree_id?: string;
-    agent_runtime?: string;
-    title?: string;
-    body?: string;
-    draft?: boolean;
-    origin_thread_id?: string;
-    captures?: readonly C.CaptureInput[];
-    items?: readonly (ThreadItem & { item_key: string })[];
-  },
-) {
+export async function threadsCreate(sql: Sql, input: In<"create">) {
   const agent = C.runtime(input.agent_runtime),
     batch = input.items !== undefined;
   C.ok(batch !== (input.title !== undefined), "specify either title or items");
   if (!batch) {
-    const caps = await C.prepareCaptures(input.captures);
+    const caps = await Cap.prepareCaptures(input.captures);
     return C.write(sql, "threads.create", input, (tx) => ({
       ...createOne(tx, { ...input, title: input.title! }, caps, agent),
       cursor: C.head(tx),
@@ -309,32 +102,33 @@ export async function threadsCreate(
   const prep = await Promise.all(
     raw.map(async (it) => ({
       it: (C.text(it.item_key, 160, "item_key"), it),
-      caps: await C.prepareCaptures(it.captures),
+      caps: await Cap.prepareCaptures(it.captures),
     })),
   );
   return C.write(sql, "threads.create", input, (tx) => ({
-    items: prep.map(({ it, caps }) => {
-      const dst =
-        it.checkout || it.project_id
-          ? {}
-          : {
-              checkout: input.checkout,
-              project_id: input.project_id,
-              worktree_id: input.worktree_id,
-            };
-      return {
-        item_key: it.item_key,
-        ...createOne(tx, { ...dst, ...it }, caps, agent),
-      };
-    }),
+    items: prep.map(({ it, caps }) => ({
+      item_key: it.item_key,
+      ...createOne(
+        tx,
+        {
+          ...(it.checkout || it.project_id
+            ? {}
+            : {
+                checkout: input.checkout,
+                project_id: input.project_id,
+                worktree_id: input.worktree_id,
+              }),
+          ...it,
+        },
+        caps,
+        agent,
+      ),
+    })),
     cursor: C.head(tx),
   }));
 }
 
-export async function threadsEditDraft(
-  sql: Sql,
-  input: { key: string; thread_id: string; title: string; body: string },
-) {
+export async function threadsEditDraft(sql: Sql, input: In<"edit_draft">) {
   C.text(input.title, 512, "title");
   C.text(input.body, 16384, "message body");
   return C.write(sql, "threads.edit_draft", input, (tx) => {
@@ -354,17 +148,14 @@ export async function threadsEditDraft(
       now,
       msg.id,
     );
-    return {
-      thread: C.getThread(tx, t.id),
-      message_id: msg.id,
-      cursor: C.log(tx, "thread.edited", msg.id, t, true, now),
-    };
+    const cursor = C.log(tx, "thread.edited", msg.id, t, true, now);
+    return { thread: C.getThread(tx, t.id), message_id: msg.id, cursor };
   });
 }
 
 export async function threadsDiscardDraft(
   sql: Sql,
-  input: { key: string; thread_id: string },
+  input: In<"discard_draft">,
 ) {
   return C.write(sql, "threads.discard_draft", input, (tx) => {
     const t = C.getThread(tx, input.thread_id);
@@ -374,20 +165,10 @@ export async function threadsDiscardDraft(
   });
 }
 
-export async function threadsReply(
-  sql: Sql,
-  input: {
-    key: string;
-    thread_id: string;
-    body: string;
-    reply_to_id?: string;
-    agent_runtime?: string;
-    captures?: readonly C.CaptureInput[];
-  },
-) {
+export async function threadsReply(sql: Sql, input: In<"reply">) {
   C.text(input.body, 16384, "message body");
   const agent = C.runtime(input.agent_runtime),
-    caps = await C.prepareCaptures(input.captures);
+    caps = await Cap.prepareCaptures(input.captures);
   return C.write(sql, "threads.reply", input, (tx) => {
     const t = C.getThread(tx, input.thread_id);
     C.ok(t.status !== "draft", "cannot reply to an unsent draft");
@@ -412,24 +193,17 @@ export async function threadsReply(
         null,
         now,
       );
+    const capture_ids = Cap.insertCaptures(tx, t, caps, now);
     return {
       message,
-      capture_ids: C.insertCaptures(tx, t, caps, now),
+      capture_ids,
       thread: C.getThread(tx, t.id),
       cursor: C.head(tx),
     };
   });
 }
 
-export async function threadsReadState(
-  sql: Sql,
-  input: {
-    key: string;
-    thread_id: string;
-    seen_seq?: number;
-    unread?: boolean;
-  },
-) {
+export async function threadsReadState(sql: Sql, input: In<"read_state">) {
   C.ok(
     input.seen_seq !== undefined || input.unread !== undefined,
     "specify seen_seq or unread",
@@ -460,10 +234,7 @@ export async function threadsReadState(
   });
 }
 
-export async function threadsResolve(
-  sql: Sql,
-  input: { key: string; thread_id: string; resolved: boolean },
-) {
+export async function threadsResolve(sql: Sql, input: In<"resolve">) {
   return C.write(sql, "threads.resolve", input, (tx) => {
     const t = C.getThread(tx, input.thread_id);
     C.ok(t.status !== "draft", "cannot resolve an unsent draft");
