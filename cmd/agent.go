@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 
@@ -8,7 +9,10 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const maxDeliveryBytes = 2 * 1024 * 1024
+const (
+	maxDeliveryBytes = 2 * 1024 * 1024
+	maxHookBytes     = 64 * 1024
+)
 
 func newAgent(directory *string) *cobra.Command {
 	var project string
@@ -18,24 +22,25 @@ func newAgent(directory *string) *cobra.Command {
 	}
 	root.PersistentFlags().StringVar(&project, "project", "", "Checkout directory, defaults to the current directory")
 	root.AddCommand(
-		newAgentList(directory, &project),
+		newAgentList(&project),
 		newAgentStatus(directory, &project),
 		newAgentSelect(directory, &project),
 		newAgentDetach(directory, &project),
 		newAgentFocus(directory, &project),
 		newAgentDeliver(directory, &project),
 		newAgentLinkAgy(directory, &project),
+		newAgentSyncAgyHook(directory),
 	)
 	return root
 }
 
-func newAgentList(directory, project *string) *cobra.Command {
+func newAgentList(project *string) *cobra.Command {
 	return &cobra.Command{
 		Use:   "list",
 		Short: "Discover live agent sessions in this checkout",
 		Args:  emitArgs(cobra.NoArgs),
 		RunE: func(command *cobra.Command, _ []string) error {
-			result, err := agent.DiscoverIn(command.Context(), *directory, *project)
+			result, err := agent.Discover(command.Context(), *project)
 			return emit(command, result, err)
 		},
 	}
@@ -127,18 +132,37 @@ func newAgentDeliver(directory, project *string) *cobra.Command {
 }
 
 func newAgentLinkAgy(directory, project *string) *cobra.Command {
-	var selectTarget bool
-	command := &cobra.Command{
+	return &cobra.Command{
 		Use:   "link-agy",
 		Short: "Link the current agy session for native Commentry delivery",
 		Args:  emitArgs(cobra.NoArgs),
 		RunE: func(command *cobra.Command, _ []string) error {
-			result, err := agent.LinkAgy(command.Context(), *directory, *project, selectTarget)
+			result, err := agent.LinkAgy(command.Context(), *directory, *project)
 			return emit(command, result, err)
 		},
 	}
-	command.Flags().BoolVar(&selectTarget, "select", false, "Also select this agy session for the checkout")
-	return command
+}
+
+func newAgentSyncAgyHook(directory *string) *cobra.Command {
+	return &cobra.Command{
+		Use:   "sync-agy-hook",
+		Short: "Sync an already-linked agy session's conversation ID from a hook payload",
+		Args:  cobra.NoArgs,
+		RunE: func(command *cobra.Command, _ []string) error {
+			raw, err := io.ReadAll(io.LimitReader(command.InOrStdin(), maxHookBytes))
+			if err == nil && len(raw) > 0 {
+				var payload struct {
+					ConversationID string `json:"conversationId"`
+					CWD            string `json:"cwd"`
+				}
+				if json.Unmarshal(raw, &payload) == nil && payload.ConversationID != "" {
+					_, _ = agent.SyncAgyHook(command.Context(), *directory, payload.ConversationID, payload.CWD)
+				}
+			}
+			_, err = fmt.Fprintln(command.OutOrStdout(), "{}")
+			return err
+		},
+	}
 }
 
 func readDeliveryText(command *cobra.Command, text string) (string, error) {

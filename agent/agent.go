@@ -9,33 +9,24 @@ import (
 
 // Discover lists live agent sessions for a checkout across harnesses.
 func Discover(ctx context.Context, project string) (Discovery, error) {
-	return DiscoverIn(ctx, "", project)
+	return discoverWith(ctx, defaultHarnesses(), project)
 }
 
-// DiscoverIn lists live agent sessions for a checkout using stateDir for local
-// harness links.
-func DiscoverIn(ctx context.Context, stateDir, project string) (Discovery, error) {
-	return discoverWith(ctx, defaultHarnesses(), stateDir, project)
-}
-
-func discoverWith(ctx context.Context, harnesses []Harness, stateDir, project string) (Discovery, error) {
-	canonical, dir, err := resolvePaths(ctx, stateDir, project)
+func discoverWith(ctx context.Context, harnesses []Harness, project string) (Discovery, error) {
+	canonical, err := inbox.Project(ctx, project)
 	if err != nil {
 		return Discovery{}, err
 	}
 	combined := Discovery{Sessions: []Target{}, Errors: []string{}}
 	seen := map[string]struct{}{}
 	for _, h := range harnesses {
-		found, discoverErr := h.Discover(ctx, canonical, dir)
+		found, discoverErr := h.Discover(ctx, canonical)
 		if discoverErr != nil {
 			combined.Errors = append(combined.Errors, discoverErr.Error())
 			continue
 		}
 		for _, session := range found.Sessions {
 			if _, dup := seen[session.ID]; dup {
-				continue
-			}
-			if mergeLinkedAgyWithRex(dir, canonical, &combined, session) {
 				continue
 			}
 			seen[session.ID] = struct{}{}
@@ -83,7 +74,7 @@ func selectWith(ctx context.Context, harnesses []Harness, stateDir, project, id 
 	if err != nil {
 		return Target{}, err
 	}
-	found, err := discoverWith(ctx, harnesses, dir, canonical)
+	found, err := discoverWith(ctx, harnesses, canonical)
 	if err != nil {
 		return Target{}, err
 	}

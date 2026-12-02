@@ -1,5 +1,5 @@
-// Package agybridge submits Commentry notifications to local Antigravity
-// sessions through the agentapi CLI without using terminal paste.
+// Package agybridge submits Commentry notifications to local Antigravity CLI
+// (agy) sessions through the agentapi CLI without using terminal paste.
 package agybridge
 
 import (
@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -25,9 +24,6 @@ const (
 	linksLockName = ".lock"
 	maxAncestors  = 12
 	psCallTimeout = time.Second
-	dataDirCLI    = "antigravity-cli"
-	dataDirApp    = "antigravity"
-	dataDirIDE    = "antigravity-ide"
 )
 
 // Server identifies a loopback Antigravity language server and its CSRF token.
@@ -35,31 +31,26 @@ const (
 type Server struct {
 	Address string
 	Token   string
-	Product string
-	Via     string
 }
 
-// Link stores a local agy CLI conversation hand-over in a 0600 file under the
-// Commentry state directory.
+// Link stores an agy process's active conversation and loopback agentapi
+// hand-over in a 0600 file keyed by PID under the Commentry state directory.
 type Link struct {
+	PID            int    `json:"pid"`
 	ConversationID string `json:"conversation_id"`
 	Address        string `json:"address"`
 	Token          string `json:"token"`
 	Project        string `json:"project"`
-	PID            int    `json:"pid,omitempty"`
-	Product        string `json:"product,omitempty"`
 	LinkedAt       string `json:"linked_at"`
 }
 
 // LinkSummary reports a saved hand-over without exposing its CSRF token.
 type LinkSummary struct {
+	PID            int    `json:"pid"`
 	ConversationID string `json:"conversation_id"`
 	Address        string `json:"address"`
 	Project        string `json:"project"`
-	PID            int    `json:"pid,omitempty"`
-	Product        string `json:"product,omitempty"`
 	LinkedAt       string `json:"linked_at"`
-	Selected       bool   `json:"selected,omitempty"`
 }
 
 // Ancestor describes one process in the parent process chain.
@@ -71,27 +62,17 @@ type Ancestor struct {
 // Summary returns a token-free view of the link safe for CLI output.
 func (l Link) Summary() LinkSummary {
 	return LinkSummary{
+		PID:            l.PID,
 		ConversationID: l.ConversationID,
 		Address:        l.Address,
 		Project:        l.Project,
-		PID:            l.PID,
-		Product:        l.Product,
 		LinkedAt:       l.LinkedAt,
 	}
 }
 
 // Server returns the loopback server descriptor for this link.
 func (l Link) Server() Server {
-	product := l.Product
-	if product == "" {
-		product = "cli"
-	}
-	return Server{
-		Address: l.Address,
-		Token:   l.Token,
-		Product: product,
-		Via:     "link",
-	}
+	return Server{Address: l.Address, Token: l.Token}
 }
 
 // IsConversationID reports whether value is a canonical UUID string.
@@ -169,22 +150,21 @@ func LinksDir(stateDir string) string {
 	return filepath.Join(stateDir, linksDirName)
 }
 
-func linkFilePath(stateDir, conversationID string) (string, error) {
-	id := strings.ToLower(strings.TrimSpace(conversationID))
-	if !IsConversationID(id) {
-		return "", fmt.Errorf("invalid agy conversation ID %q", conversationID)
+func linkFilePath(stateDir string, pid int) (string, error) {
+	if pid <= 0 {
+		return "", fmt.Errorf("invalid agy PID %d", pid)
 	}
-	return filepath.Join(LinksDir(stateDir), id+".json"), nil
+	return filepath.Join(LinksDir(stateDir), strconv.Itoa(pid)+".json"), nil
 }
 
-// SaveLink validates and atomically writes an agy hand-over file with 0600
-// permissions while pruning links whose agy process has exited.
+// SaveLink validates and atomically writes a PID-keyed agy hand-over file with
+// 0600 permissions while pruning links whose agy process has exited.
 func SaveLink(stateDir string, link Link) (Link, error) {
 	normalized, err := normalizeLink(link)
 	if err != nil {
 		return Link{}, err
 	}
-	path, err := linkFilePath(stateDir, normalized.ConversationID)
+	path, err := linkFilePath(stateDir, normalized.PID)
 	if err != nil {
 		return Link{}, err
 	}
@@ -195,13 +175,8 @@ func SaveLink(stateDir string, link Link) (Link, error) {
 		if chmodErr := os.Chmod(dir, 0o700); chmodErr != nil {
 			return chmodErr
 		}
-		pruneDeadLinksLocked(dir, normalized.ConversationID)
-		raw, marshalErr := json.MarshalIndent(normalized, "", "  ")
-		if marshalErr != nil {
-			return marshalErr
-		}
-		raw = append(raw, '\n')
-		return writeSecretFileAtomic(path, raw)
+		pruneDeadLinksLocked(dir, normalized.PID)
+		return writeLinkAtomic(path, normalized)
 	})
 	if err != nil {
 		return Link{}, err
@@ -209,294 +184,29 @@ func SaveLink(stateDir string, link Link) (Link, error) {
 	return normalized, nil
 }
 
-func normalizeLink(link Link) (Link, error) {
-	id := strings.ToLower(strings.TrimSpace(link.ConversationID))
-	if !IsConversationID(id) {
-		return Link{}, fmt.Errorf("invalid ANTIGRAVITY_CONVERSATION_ID")
-	}
-	address, ok := LoopbackAddress(link.Address)
-	if !ok {
-		return Link{}, fmt.Errorf("invalid loopback ANTIGRAVITY_LS_ADDRESS")
-	}
-	if !IsToken(link.Token) {
-		return Link{}, fmt.Errorf("invalid ANTIGRAVITY_CSRF_TOKEN")
-	}
-	project := canonicalPath(link.Project)
-	if project == "" || project == "." {
-		return Link{}, fmt.Errorf("project directory is required")
-	}
-	linkedAt := link.LinkedAt
-	if linkedAt == "" {
-		linkedAt = time.Now().UTC().Format(time.RFC3339)
-	}
-	product := link.Product
-	if product == "" {
-		product = "cli"
-	}
-	return Link{
-		ConversationID: id,
-		Address:        address,
-		Token:          link.Token,
-		Project:        project,
-		PID:            link.PID,
-		Product:        product,
-		LinkedAt:       linkedAt,
-	}, nil
-}
-
-func writeSecretFileAtomic(path string, content []byte) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".agy-link-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(content); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
-}
-
-// LoadLinks returns valid live links stored under stateDir, newest first, and
-// removes links whose recorded agy PID has exited.
-func LoadLinks(stateDir string) ([]Link, error) {
-	dir := LinksDir(stateDir)
-	entries, err := os.ReadDir(dir)
-	if errors.Is(err, os.ErrNotExist) {
-		return []Link{}, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	links := make([]Link, 0, len(entries))
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
-			continue
-		}
-		path := filepath.Join(dir, entry.Name())
-		link, ok := readValidLink(path)
-		if !ok {
-			continue
-		}
-		if link.PID > 0 && !PIDAlive(link.PID) {
-			_ = os.Remove(path)
-			continue
-		}
-		links = append(links, link)
-	}
-	sort.Slice(links, func(i, j int) bool {
-		if links[i].LinkedAt != links[j].LinkedAt {
-			return links[i].LinkedAt > links[j].LinkedAt
-		}
-		return links[i].ConversationID < links[j].ConversationID
-	})
-	return links, nil
-}
-
-// LoadLinksForProject returns live links matching the canonical checkout path.
-func LoadLinksForProject(stateDir, project string) ([]Link, error) {
-	links, err := LoadLinks(stateDir)
-	if err != nil {
-		return nil, err
-	}
-	canonical := canonicalPath(project)
-	matched := make([]Link, 0, len(links))
-	for _, link := range links {
-		if canonicalPath(link.Project) == canonical {
-			matched = append(matched, link)
-		}
-	}
-	return matched, nil
-}
-
-func canonicalPath(path string) string {
-	trimmed := strings.TrimSpace(path)
-	if trimmed == "" {
-		return ""
-	}
-	cleaned := filepath.Clean(trimmed)
-	if realPath, err := filepath.EvalSymlinks(cleaned); err == nil {
-		return filepath.Clean(realPath)
-	}
-	return cleaned
-}
-
-// FindLink resolves a live link by exact conversation ID, or by project and
-// agy PID when conversationID is empty.
-func FindLink(stateDir, project, conversationID string, pid int) (*Link, error) {
-	if conversationID != "" {
-		path, err := linkFilePath(stateDir, conversationID)
-		if err != nil {
-			return nil, err
-		}
-		link, ok := readValidLink(path)
-		if !ok {
-			return nil, nil
-		}
-		if link.PID > 0 && !PIDAlive(link.PID) {
-			_ = os.Remove(path)
-			return nil, nil
-		}
-		return &link, nil
-	}
+// LoadLink returns the live hand-over for pid, pruning it if the process has
+// exited. Missing links return (nil, nil).
+func LoadLink(stateDir string, pid int) (*Link, error) {
 	if pid <= 0 {
 		return nil, nil
 	}
-	links, err := LoadLinksForProject(stateDir, project)
+	path, err := linkFilePath(stateDir, pid)
 	if err != nil {
 		return nil, err
 	}
-	for _, link := range links {
-		if link.PID == pid {
-			found := link
-			return &found, nil
-		}
+	link, ok := readValidLink(path)
+	if !ok {
+		return nil, nil
 	}
-	return nil, nil
-}
-
-func readValidLink(path string) (Link, bool) {
-	// #nosec G304 G703 -- path is inside the Commentry state directory's agy-links folder.
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return Link{}, false
+	if !PIDAlive(link.PID) {
+		_ = os.Remove(path)
+		return nil, nil
 	}
-	var parsed Link
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return Link{}, false
-	}
-	normalized, err := normalizeLink(parsed)
-	if err != nil {
-		return Link{}, false
-	}
-	return normalized, true
-}
-
-func pruneDeadLinksLocked(dir, keepID string) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return
-	}
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
-			continue
-		}
-		path := filepath.Join(dir, entry.Name())
-		link, ok := readValidLink(path)
-		if !ok || link.ConversationID == keepID {
-			continue
-		}
-		if link.PID > 0 && !PIDAlive(link.PID) {
-			_ = os.Remove(path)
-		}
-	}
-}
-
-// LoadHubs reads live Antigravity App and IDE daemon hub files under homeDir.
-func LoadHubs(homeDir string) []Server {
-	if homeDir == "" {
-		return nil
-	}
-	type candidate struct {
-		server Server
-		mod    time.Time
-	}
-	var found []candidate
-	for _, spec := range []struct{ product, dir string }{
-		{product: "app", dir: dataDirApp},
-		{product: "ide", dir: dataDirIDE},
-	} {
-		daemonDir := filepath.Join(homeDir, ".gemini", spec.dir, "daemon")
-		entries, err := os.ReadDir(daemonDir)
-		if err != nil {
-			continue
-		}
-		for _, entry := range entries {
-			if entry.IsDir() || !isHubFilename(entry.Name()) {
-				continue
-			}
-			srv, mod, ok := readHubFile(filepath.Join(daemonDir, entry.Name()), spec.product)
-			if ok {
-				found = append(found, candidate{server: srv, mod: mod})
-			}
-		}
-	}
-	sort.Slice(found, func(i, j int) bool {
-		return found[i].mod.After(found[j].mod)
-	})
-	servers := make([]Server, 0, len(found))
-	for _, item := range found {
-		servers = append(servers, item.server)
-	}
-	return servers
-}
-
-func isHubFilename(name string) bool {
-	if !strings.HasPrefix(name, "hub_") || !strings.HasSuffix(name, ".json") {
-		return false
-	}
-	digits := strings.TrimSuffix(strings.TrimPrefix(name, "hub_"), ".json")
-	if digits == "" {
-		return false
-	}
-	for i := range len(digits) {
-		if digits[i] < '0' || digits[i] > '9' {
-			return false
-		}
-	}
-	return true
-}
-
-func readHubFile(path, product string) (Server, time.Time, bool) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return Server{}, time.Time{}, false
-	}
-	// #nosec G304 G703 -- path is a validated hub_<port>.json under the user's .gemini daemon dir.
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return Server{}, time.Time{}, false
-	}
-	var hub struct {
-		PID       int    `json:"pid"`
-		HTTPPort  int    `json:"httpPort"`
-		CSRFToken string `json:"csrfToken"`
-	}
-	if err := json.Unmarshal(raw, &hub); err != nil {
-		return Server{}, time.Time{}, false
-	}
-	address, ok := LoopbackAddress(fmt.Sprintf("localhost:%d", hub.HTTPPort))
-	if !ok || !IsToken(hub.CSRFToken) || !PIDAlive(hub.PID) {
-		return Server{}, time.Time{}, false
-	}
-	return Server{
-		Address: address,
-		Token:   hub.CSRFToken,
-		Product: product,
-		Via:     "hub",
-	}, info.ModTime(), true
+	return &link, nil
 }
 
 // LinkFromEnv reads ANTIGRAVITY_* variables from the current agent shell,
-// rejects print-mode runs, and writes a 0600 hand-over link file.
+// rejects print-mode runs, and writes a 0600 PID-keyed hand-over file.
 func LinkFromEnv(ctx context.Context, stateDir, project string) (Link, error) {
 	return linkFromEnvWith(ctx, stateDir, project, os.Getenv, func() []Ancestor {
 		return walkAncestors(ctx, os.Getppid())
@@ -519,6 +229,10 @@ func linkFromEnvWith(
 	if hasPrintRun(above) {
 		return Link{}, fmt.Errorf("non-interactive agy print runs (-p/--print/--prompt) exit after one turn and cannot be linked")
 	}
+	pid := agyAncestorPID(above)
+	if pid <= 0 {
+		return Link{}, fmt.Errorf("could not locate enclosing agy process PID")
+	}
 	canonical, err := inbox.Project(ctx, project)
 	if err != nil {
 		return Link{}, err
@@ -527,25 +241,201 @@ func linkFromEnvWith(
 	if err != nil {
 		return Link{}, err
 	}
-	link := Link{
+	return SaveLink(dir, Link{
+		PID:            pid,
 		ConversationID: strings.ToLower(conversationID),
 		Address:        address,
 		Token:          token,
 		Project:        canonical,
-		PID:            agyAncestorPID(above),
-		Product:        productFromDataDir(getenv("ANTIGRAVITY_APP_DATA_DIR")),
-	}
-	return SaveLink(dir, link)
+	})
 }
 
-func productFromDataDir(dataDir string) string {
-	switch filepath.Base(strings.TrimRight(dataDir, "/\\")) {
-	case dataDirApp:
-		return "app"
-	case dataDirIDE:
-		return "ide"
-	default:
-		return "cli"
+// SyncHookConversation updates the active conversation ID on an already-linked
+// agy process from a PreInvocation hook payload. Unlinked PIDs are a no-op.
+func SyncHookConversation(ctx context.Context, stateDir, conversationID, cwd string) (bool, error) {
+	return syncHookWith(ctx, stateDir, conversationID, cwd, func() []Ancestor {
+		return walkAncestors(ctx, os.Getppid())
+	})
+}
+
+func syncHookWith(
+	ctx context.Context,
+	stateDir, conversationID, cwd string,
+	ancestors func() []Ancestor,
+) (bool, error) {
+	id := strings.ToLower(strings.TrimSpace(conversationID))
+	if !IsConversationID(id) {
+		return false, nil
+	}
+	pid := agyAncestorPID(ancestors())
+	if pid <= 0 {
+		return false, nil
+	}
+	dir, err := inbox.StateDir(stateDir)
+	if err != nil {
+		return false, err
+	}
+	path, err := linkFilePath(dir, pid)
+	if err != nil {
+		return false, err
+	}
+	if _, statErr := os.Stat(path); errors.Is(statErr, os.ErrNotExist) {
+		return false, nil
+	}
+	return updateLinkedConversation(ctx, dir, path, id, cwd)
+}
+
+func updateLinkedConversation(ctx context.Context, dir, path, id, cwd string) (bool, error) {
+	updated := false
+	lockPath := filepath.Join(LinksDir(dir), linksLockName)
+	err := inbox.WithFileLock(lockPath, func() error {
+		link, ok := readValidLink(path)
+		if !ok || !PIDAlive(link.PID) {
+			return nil
+		}
+		nextProject := resolveHookProject(ctx, cwd, link.Project)
+		if link.ConversationID == id && link.Project == nextProject {
+			return nil
+		}
+		link.ConversationID = id
+		link.Project = nextProject
+		link.LinkedAt = time.Now().UTC().Format(time.RFC3339Nano)
+		if writeErr := writeLinkAtomic(path, link); writeErr != nil {
+			return writeErr
+		}
+		updated = true
+		return nil
+	})
+	return updated, err
+}
+
+func resolveHookProject(ctx context.Context, cwd, fallback string) string {
+	if strings.TrimSpace(cwd) == "" {
+		return fallback
+	}
+	if resolved, err := inbox.Project(ctx, cwd); err == nil {
+		return resolved
+	}
+	return fallback
+}
+
+func normalizeLink(link Link) (Link, error) {
+	if link.PID <= 0 {
+		return Link{}, fmt.Errorf("invalid agy PID")
+	}
+	id := strings.ToLower(strings.TrimSpace(link.ConversationID))
+	if !IsConversationID(id) {
+		return Link{}, fmt.Errorf("invalid ANTIGRAVITY_CONVERSATION_ID")
+	}
+	address, ok := LoopbackAddress(link.Address)
+	if !ok {
+		return Link{}, fmt.Errorf("invalid loopback ANTIGRAVITY_LS_ADDRESS")
+	}
+	if !IsToken(link.Token) {
+		return Link{}, fmt.Errorf("invalid ANTIGRAVITY_CSRF_TOKEN")
+	}
+	project := canonicalPath(link.Project)
+	if project == "" || project == "." {
+		return Link{}, fmt.Errorf("project directory is required")
+	}
+	linkedAt := link.LinkedAt
+	if linkedAt == "" {
+		linkedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	return Link{
+		PID:            link.PID,
+		ConversationID: id,
+		Address:        address,
+		Token:          link.Token,
+		Project:        project,
+		LinkedAt:       linkedAt,
+	}, nil
+}
+
+func canonicalPath(path string) string {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return ""
+	}
+	cleaned := filepath.Clean(trimmed)
+	if realPath, err := filepath.EvalSymlinks(cleaned); err == nil {
+		return filepath.Clean(realPath)
+	}
+	return cleaned
+}
+
+func writeLinkAtomic(path string, link Link) error {
+	raw, err := json.MarshalIndent(link, "", "  ")
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".agy-link-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func readValidLink(path string) (Link, bool) {
+	// #nosec G304 G703 -- path is inside the Commentry state directory's agy-links folder.
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return Link{}, false
+	}
+	var parsed Link
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return Link{}, false
+	}
+	normalized, err := normalizeLink(parsed)
+	if err != nil {
+		return Link{}, false
+	}
+	return normalized, true
+}
+
+func pruneDeadLinksLocked(dir string, keepPID int) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name())
+		stem := strings.TrimSuffix(entry.Name(), ".json")
+		pid, err := strconv.Atoi(stem)
+		if err != nil || pid <= 0 {
+			// Remove legacy non-PID link files (e.g. UUID-named files).
+			_ = os.Remove(path)
+			continue
+		}
+		if pid != keepPID && !PIDAlive(pid) {
+			_ = os.Remove(path)
+		}
 	}
 }
 

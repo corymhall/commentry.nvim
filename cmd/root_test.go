@@ -224,13 +224,11 @@ func TestAgentDeliverTargetFlagRejectsMismatch(t *testing.T) {
 	}
 }
 
-// TestAgentLinkAgyContract verifies link-agy requires ANTIGRAVITY_* env vars,
-// never emits the CSRF token in JSON stdout, and supports --select.
-func TestAgentLinkAgyContract(t *testing.T) {
+// TestAgentLinkAgyAndSyncHookContract verifies link-agy requires ANTIGRAVITY_*
+// variables and sync-agy-hook always emits valid empty hook JSON on stdout.
+func TestAgentLinkAgyAndSyncHookContract(t *testing.T) {
 	state := filepath.Join(t.TempDir(), "state")
 	project := t.TempDir()
-	csrfFixture := "fixture-value-never-print-me"
-	convID := "fd53c57a-6e66-407e-89d7-47c977c88142"
 
 	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "")
 	t.Setenv("ANTIGRAVITY_LS_ADDRESS", "")
@@ -240,29 +238,16 @@ func TestAgentLinkAgyContract(t *testing.T) {
 		t.Fatalf("expected missing env error, got %+v err=%v", missingEnv, missingErr)
 	}
 
-	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", convID)
-	t.Setenv("ANTIGRAVITY_LS_ADDRESS", "localhost:51234")
-	t.Setenv("ANTIGRAVITY_CSRF_TOKEN", csrfFixture)
-	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", "/tmp/.gemini/antigravity-cli")
-
-	linkedEnv, err := runCLI(t, "", "--directory", state, "agent", "link-agy", "--project", project, "--select")
-	if err != nil || !linkedEnv.OK {
-		t.Fatalf("link-agy failed: %+v err=%v", linkedEnv, err)
+	var out, errBuf bytes.Buffer
+	root := cmd.NewRootCmd()
+	root.SetOut(&out)
+	root.SetErr(&errBuf)
+	root.SetIn(strings.NewReader(`{"hookEventName":"PreInvocation","conversationId":"fd53c57a-6e66-407e-89d7-47c977c88142","cwd":"` + project + `"}`))
+	root.SetArgs([]string{"--directory", state, "agent", "sync-agy-hook"})
+	if err := root.ExecuteContext(t.Context()); err != nil {
+		t.Fatalf("sync-agy-hook failed: %v", err)
 	}
-	if strings.Contains(string(linkedEnv.Result), csrfFixture) {
-		t.Fatalf("link-agy leaked CSRF token in stdout: %s", linkedEnv.Result)
-	}
-	var summary struct {
-		ConversationID string `json:"conversation_id"`
-		Selected       bool   `json:"selected"`
-	}
-	if err := json.Unmarshal(linkedEnv.Result, &summary); err != nil || summary.ConversationID != convID || !summary.Selected {
-		t.Fatalf("unexpected link-agy summary: %s err=%v", linkedEnv.Result, err)
-	}
-	if _, err := os.Stat(filepath.Join(state, "agy-links", convID+".json")); err != nil {
-		t.Fatalf("expected saved agy link file: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(state, "targets.json")); err != nil {
-		t.Fatalf("expected selected target in targets.json: %v", err)
+	if strings.TrimSpace(out.String()) != "{}" {
+		t.Fatalf("expected {} hook output, got %q", out.String())
 	}
 }

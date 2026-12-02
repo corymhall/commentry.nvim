@@ -21,6 +21,5 @@ and `commentry.deliveries.*` and to load its references. Pass the skill's
 version and revision when reading a reference. If the skill is unavailable,
 report the failure. Do not guess a write path or use another inbox.
 
-In Antigravity CLI (`agy`), run `commentry agent link-agy` (or
-`commentry agent link-agy --select` to attach it immediately) once per `agy`
-launch when asked to enable native Commentry delivery for the current session.
+In Antigravity CLI (`agy`), run `commentry agent link-agy` once per `agy`
+launch when prompted to enable native Commentry delivery for the current pane.

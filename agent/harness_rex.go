@@ -25,7 +25,7 @@ func (rexHarness) Handles(harnessName string) bool {
 	return harnessName != ""
 }
 
-func (rexHarness) Discover(ctx context.Context, project, _ string) (Discovery, error) {
+func (rexHarness) Discover(ctx context.Context, project string) (Discovery, error) {
 	var found struct {
 		Agents []rexAgent `json:"agents"`
 		Errors []string   `json:"errors"`

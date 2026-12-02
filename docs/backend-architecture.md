@@ -70,14 +70,15 @@ durable records.
     normalized Git `repo_key`/`worktree_key`/`name`, and explicit user
     overrides in `overrides.json`.
   - `commentry agent` (`list`, `status`, `select`, `detach`, `focus`,
-    `deliver`, `link-agy`) manages per-worktree targets in `targets.json` and
-    `0600` agy hand-over links in `agy-links/`, submitting `COMMENTRY_BATCH`
-    notices through pluggable `agent.Harness` adapters (Pi native Unix socket
-    via `pibridge`, Antigravity native `agentapi` via `agybridge`, and Rex
-    terminal panes via `rex`). New harnesses must stay pure-local, fail closed
-    as `offline` with an empty session on inspect failure, verify expected
-    target and session identity before submitting, and never fall back from
-    native transport errors to terminal paste.
+    `deliver`, `link-agy`, `sync-agy-hook`) manages per-worktree targets in
+    `targets.json` and PID-keyed `0600` agy hand-over links in `agy-links/`,
+    submitting `COMMENTRY_BATCH` notices through pluggable `agent.Harness`
+    adapters (Pi native Unix socket via `pibridge`, Antigravity native
+    `agentapi` via `agybridge` with first-send Rex bootstrap for unlinked panes,
+    and Rex terminal panes via `rex`). New harnesses must stay pure-local, fail
+    closed as `offline` with an empty session on inspect failure, verify
+    expected target and session identity before submitting, and never fall back
+    from native transport errors to terminal paste.
 - Keep transport acceptance, agent acknowledgement (`working`), and a saved
   answer (`completed`) distinct. Inspect the target session before resending an
   uncertain submission. Resume paused Executor calls rather than replaying

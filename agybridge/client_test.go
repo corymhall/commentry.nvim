@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -46,10 +47,6 @@ func fakeAgentAPI(mode string) error {
 	case "get-conversation-metadata":
 		if mode == "not-found" {
 			return fmt.Errorf("NotFound: trajectory not found for token %s", os.Getenv("ANTIGRAVITY_CSRF_TOKEN"))
-		}
-		if mode == "empty-meta" {
-			_, _ = fmt.Fprintln(os.Stdout, `{"response":{}}`)
-			return nil
 		}
 		_, _ = fmt.Fprintf(os.Stdout, `{"response":{"conversationMetadata":{"metadata":{"rootConversationId":%q,"workspaceUris":["file:///project"]}}}}`+"\n", os.Args[2])
 		return nil
@@ -115,42 +112,50 @@ func assertTokenValidation(t *testing.T) {
 	}
 }
 
-// TestLinkSaveLoadPermissionsAndPrune checks 0700/0600 permissions, dead-PID
-// pruning, lookup by PID, and removal.
+// TestLinkSaveLoadPermissionsAndPrune checks 0700/0600 permissions, PID-keyed
+// lookup, and dead-PID pruning.
 func TestLinkSaveLoadPermissionsAndPrune(t *testing.T) {
 	t.Parallel()
 	stateDir := t.TempDir()
 	project := filepath.Join(t.TempDir(), "repo")
-	deadID := "11111111-2222-3333-4444-555555555555"
+	pid := os.Getpid()
+	deadPID := 99999999
+
+	// #nosec G101 -- Synthetic test fixture value, not a real CSRF token.
+	if _, err := SaveLink(stateDir, Link{
+		PID:            deadPID,
+		ConversationID: "11111111-2222-3333-4444-555555555555",
+		Address:        "localhost:49252",
+		Token:          "fixture-csrf-value-dead",
+		Project:        project,
+	}); err != nil {
+		t.Fatalf("SaveLink dead failed: %v", err)
+	}
 
 	// #nosec G101 -- Synthetic test fixture value, not a real CSRF token.
 	saved, err := SaveLink(stateDir, Link{
+		PID:            pid,
 		ConversationID: strings.ToUpper(testConvID),
 		Address:        "http://127.0.0.1:49251/",
 		Token:          "fixture-csrf-value-live",
 		Project:        project,
-		PID:            os.Getpid(),
 	})
 	if err != nil {
 		t.Fatalf("SaveLink failed: %v", err)
 	}
-	if saved.ConversationID != testConvID || saved.Address != "127.0.0.1:49251" || saved.Product != "cli" {
+	if saved.ConversationID != testConvID || saved.Address != "127.0.0.1:49251" || saved.PID != pid {
 		t.Fatalf("unexpected saved link: %+v", saved)
 	}
 	assertPerm(t, LinksDir(stateDir), 0o700)
-	assertPerm(t, filepath.Join(LinksDir(stateDir), testConvID+".json"), 0o600)
+	assertPerm(t, filepath.Join(LinksDir(stateDir), strconv.Itoa(pid)+".json"), 0o600)
 
-	// #nosec G101 -- Synthetic test fixture value, not a real CSRF token.
-	if _, err := SaveLink(stateDir, Link{
-		ConversationID: deadID,
-		Address:        "localhost:49252",
-		Token:          "fixture-csrf-value-dead",
-		Project:        project,
-		PID:            99999999,
-	}); err != nil {
-		t.Fatalf("SaveLink dead failed: %v", err)
+	if _, err := os.Stat(filepath.Join(LinksDir(stateDir), strconv.Itoa(deadPID)+".json")); !os.IsNotExist(err) {
+		t.Fatalf("expected dead link to be pruned, stat err=%v", err)
 	}
-	assertPrunedAndLookup(t, stateDir, project, deadID)
+	loaded, err := LoadLink(stateDir, pid)
+	if err != nil || loaded == nil || loaded.ConversationID != testConvID {
+		t.Fatalf("LoadLink failed: %+v err=%v", loaded, err)
+	}
 }
 
 func assertPerm(t *testing.T, path string, want os.FileMode) {
@@ -161,73 +166,52 @@ func assertPerm(t *testing.T, path string, want os.FileMode) {
 	}
 }
 
-func assertPrunedAndLookup(t *testing.T, stateDir, project, deadID string) {
-	t.Helper()
-	links, err := LoadLinksForProject(stateDir, project)
-	if err != nil || len(links) != 1 || links[0].ConversationID != testConvID {
-		t.Fatalf("expected only live link, got %+v err=%v", links, err)
-	}
-	if _, err := os.Stat(filepath.Join(LinksDir(stateDir), deadID+".json")); !os.IsNotExist(err) {
-		t.Fatalf("expected dead link to be pruned, stat err=%v", err)
-	}
-	found, err := FindLink(stateDir, project, "", os.Getpid())
-	if err != nil || found == nil || found.ConversationID != testConvID {
-		t.Fatalf("FindLink by PID failed: %+v err=%v", found, err)
-	}
-}
-
-// TestLinkFromEnvRejectsPrintRunsAndMissingVars checks env parsing and print
-// run rejection.
-func TestLinkFromEnvRejectsPrintRunsAndMissingVars(t *testing.T) {
+// TestLinkFromEnvAndSyncHook checks print-run rejection, env linking, and
+// PreInvocation conversation updates without touching unlinked processes.
+func TestLinkFromEnvAndSyncHook(t *testing.T) {
 	t.Parallel()
 	stateDir := t.TempDir()
 	project := t.TempDir()
+	pid := os.Getpid()
+	ancestors := func() []Ancestor { return []Ancestor{{PID: pid, Args: []string{"/Users/test/.local/bin/agy"}}} }
+	// #nosec G101 -- Synthetic test fixture value, not a real CSRF token.
 	env := map[string]string{
 		"ANTIGRAVITY_CONVERSATION_ID": testConvID,
 		"ANTIGRAVITY_LS_ADDRESS":      "localhost:55000",
-		"ANTIGRAVITY_CSRF_TOKEN":      "token-value-123456",
-		"ANTIGRAVITY_APP_DATA_DIR":    "/Users/test/.gemini/antigravity-cli",
+		"ANTIGRAVITY_CSRF_TOKEN":      "fixture-csrf-value-1234",
 	}
 	getenv := func(k string) string { return env[k] }
 
+	// Unlinked process is a no-op for the hook.
+	if updated, err := syncHookWith(t.Context(), stateDir, testConvID, project, ancestors); err != nil || updated {
+		t.Fatalf("expected unlinked hook no-op, got updated=%v err=%v", updated, err)
+	}
+
+	// Print runs are rejected.
 	if _, err := linkFromEnvWith(t.Context(), stateDir, project, getenv, func() []Ancestor {
-		return []Ancestor{{PID: os.Getpid(), Args: []string{"/usr/local/bin/agy", "-p", "hello"}}}
+		return []Ancestor{{PID: pid, Args: []string{"/usr/local/bin/agy", "-p", "hello"}}}
 	}); err == nil || !strings.Contains(err.Error(), "print") {
 		t.Fatalf("expected print run rejection, got %v", err)
 	}
 
-	link, err := linkFromEnvWith(t.Context(), stateDir, project, getenv, func() []Ancestor {
-		return []Ancestor{{PID: os.Getpid(), Args: []string{"/Users/test/.local/bin/agy"}}}
-	})
-	if err != nil || link.PID != os.Getpid() || link.ConversationID != testConvID || link.Product != "cli" {
-		t.Fatalf("expected linked agy CLI session, got %+v err=%v", link, err)
+	link, err := linkFromEnvWith(t.Context(), stateDir, project, getenv, ancestors)
+	if err != nil || link.PID != pid || link.ConversationID != testConvID {
+		t.Fatalf("expected linked agy session, got %+v err=%v", link, err)
 	}
 
-	delete(env, "ANTIGRAVITY_CSRF_TOKEN")
-	if _, err := linkFromEnvWith(t.Context(), stateDir, project, getenv, func() []Ancestor { return nil }); err == nil {
-		t.Fatal("expected error when ANTIGRAVITY_CSRF_TOKEN is missing")
+	// Switching to a new conversation inside the same agy PID updates the link in place.
+	nextConv := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	updated, err := syncHookWith(t.Context(), stateDir, nextConv, project, ancestors)
+	if err != nil || !updated {
+		t.Fatalf("expected hook conversation update, got updated=%v err=%v", updated, err)
 	}
-}
-
-// TestLoadHubsReadsLiveHubFilesOnly verifies dead hub PIDs are ignored.
-func TestLoadHubsReadsLiveHubFilesOnly(t *testing.T) {
-	t.Parallel()
-	home := t.TempDir()
-	daemonDir := filepath.Join(home, ".gemini", "antigravity", "daemon")
-	if err := os.MkdirAll(daemonDir, 0o700); err != nil {
-		t.Fatal(err)
+	loaded, err := LoadLink(stateDir, pid)
+	if err != nil || loaded == nil || loaded.ConversationID != nextConv || loaded.Address != "localhost:55000" {
+		t.Fatalf("unexpected synced link: %+v err=%v", loaded, err)
 	}
-	liveHub := fmt.Sprintf(`{"pid":%d,"httpPort":49251,"csrfToken":"hub-secret-token-1"}`, os.Getpid())
-	deadHub := `{"pid":99999999,"httpPort":49252,"csrfToken":"hub-secret-token-2"}`
-	if err := os.WriteFile(filepath.Join(daemonDir, "hub_49251.json"), []byte(liveHub), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(daemonDir, "hub_49252.json"), []byte(deadHub), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	hubs := LoadHubs(home)
-	if len(hubs) != 1 || hubs[0].Address != "localhost:49251" || hubs[0].Product != "app" || hubs[0].Via != "hub" {
-		t.Fatalf("unexpected hubs: %+v", hubs)
+	// Repeating the same conversation ID is a no-op.
+	if updatedAgain, err := syncHookWith(t.Context(), stateDir, nextConv, project, ancestors); err != nil || updatedAgain {
+		t.Fatalf("expected idempotent hook no-op, got updated=%v err=%v", updatedAgain, err)
 	}
 }
 
@@ -243,8 +227,8 @@ func TestProbeAndSendWithFakeAgentAPI(t *testing.T) {
 	t.Setenv("COMMENTRY_TEST_AGENTAPI_LOG", logPath)
 	t.Setenv("COMMENTRY_TEST_AGENTAPI_MODE", "ok")
 
-	secret := "super-secret-csrf-token"
-	srv := Server{Address: "localhost:51234", Token: secret, Product: "cli", Via: "link"}
+	csrfFixture := "fixture-csrf-scrub-token"
+	srv := Server{Address: "localhost:51234", Token: csrfFixture}
 
 	meta, err := Probe(t.Context(), srv, testConvID)
 	if err != nil || meta.RootConversationID != testConvID || len(meta.WorkspaceURIs) != 1 {
@@ -267,17 +251,14 @@ func TestProbeAndSendWithFakeAgentAPI(t *testing.T) {
 		t.Fatalf("Send must probe before send-message:\n%s", rawLog)
 	}
 
-	// Failure paths must scrub the CSRF token from returned errors.
 	t.Setenv("COMMENTRY_TEST_AGENTAPI_MODE", "not-found")
-	if err := Send(t.Context(), srv, testConvID, "hello"); err == nil || strings.Contains(err.Error(), secret) {
+	if err := Send(t.Context(), srv, testConvID, "hello"); err == nil || strings.Contains(err.Error(), csrfFixture) {
 		t.Fatalf("expected scrubbed error on not-found, got: %v", err)
 	}
-
 	t.Setenv("COMMENTRY_TEST_AGENTAPI_MODE", "send-fail")
-	if err := Send(t.Context(), srv, testConvID, "hello"); err == nil || strings.Contains(err.Error(), secret) {
+	if err := Send(t.Context(), srv, testConvID, "hello"); err == nil || strings.Contains(err.Error(), csrfFixture) {
 		t.Fatalf("expected scrubbed error on send-fail, got: %v", err)
 	}
-
 	t.Setenv("COMMENTRY_TEST_AGENTAPI_MODE", "send-missing-receipt")
 	if err := Send(t.Context(), srv, testConvID, "hello"); err == nil || !strings.Contains(err.Error(), "missing sendMessage receipt") {
 		t.Fatalf("expected missing receipt error, got: %v", err)

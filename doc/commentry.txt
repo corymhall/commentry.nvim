@@ -184,13 +184,15 @@ Pi normally uses native Unix socket delivery. Set COMMENTRY_PI_TRANSPORT=rex
 for an intentional terminal fallback. Native delivery errors never trigger
 fallback.
 
-For agy (Antigravity CLI), run `commentry agent link-agy` inside the agy
-session once per launch (or `commentry agent link-agy --select` to attach it
-immediately) to save a 0600 loopback agentapi hand-over in
-$XDG_STATE_HOME/commentry/agy-links/. Native agy delivery uses `agentapi
-send-message` without touching the terminal and works with or without Rex. Set
-COMMENTRY_AGY_TRANSPORT=rex for an intentional Rex terminal fallback; native
-delivery errors never trigger fallback.
+For agy (Antigravity CLI) in Rex, attaching an unlinked pane sends the first
+delivery through Rex with an instruction for agy to run
+`commentry agent link-agy`. Once linked, subsequent deliveries switch
+automatically to native `agentapi send-message` without touching the terminal.
+Configure `commentry agent sync-agy-hook` as a PreInvocation hook in
+~/.gemini/config/hooks.json so /new and /resume inside the same agy pane keep
+the active conversation in sync. Set COMMENTRY_AGY_TRANSPORT=rex for plain Rex
+delivery; once linked, native delivery errors never fall back to terminal
+paste.
 
 Local overrides and selected agent targets live in $XDG_STATE_HOME/commentry/
 (independent of $NVIM_APPNAME). Install the shared Commentry skill for agent

@@ -216,10 +216,7 @@ function M.choose(project, scope, done)
     local sessions = discovery.sessions or {}
     if #sessions == 0 then
       local extra = discovery.errors and #discovery.errors > 0 and (" " .. table.concat(discovery.errors, " ")) or ""
-      Util.warn(
-        "No running agents found in this project. Load integrations/rex/agents.lua in Rex or run 'commentry agent link-agy' inside agy."
-          .. extra
-      )
+      Util.warn("No running agents found in this project. Load integrations/rex/agents.lua in Rex." .. extra)
       return
     end
     vim.ui.select(sessions, {

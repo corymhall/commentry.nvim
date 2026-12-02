@@ -167,7 +167,6 @@ func fakeRex(t *testing.T) *fixture {
 	t.Setenv("NVIM_APPNAME", "isolated-profile")
 	t.Setenv("COMMENTRY_PI_TRANSPORT", "")
 	t.Setenv("COMMENTRY_AGY_TRANSPORT", "")
-	t.Setenv("COMMENTRY_AGY_HOME", filepath.Join(root, "agy-home"))
 	return f
 }
 

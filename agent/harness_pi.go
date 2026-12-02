@@ -15,7 +15,7 @@ func (piHarness) Handles(harnessName string) bool {
 	return harnessName == "pi" && os.Getenv("COMMENTRY_PI_TRANSPORT") != "rex"
 }
 
-func (piHarness) Discover(_ context.Context, _, _ string) (Discovery, error) {
+func (piHarness) Discover(_ context.Context, _ string) (Discovery, error) {
 	// Pi sessions running in Rex panes are discovered in a single Rex query
 	// by rexHarness with harness="pi".
 	return Discovery{}, nil

@@ -60,7 +60,7 @@ type DeliveryResult struct {
 // for a coding agent runtime (such as Pi, agy via agentapi, or Codex via Rex).
 type Harness interface {
 	Handles(harnessName string) bool
-	Discover(ctx context.Context, project, directory string) (Discovery, error)
+	Discover(ctx context.Context, project string) (Discovery, error)
 	Inspect(ctx context.Context, target Target, directory string) (Status, error)
 	Focus(ctx context.Context, target Target) error
 	Deliver(ctx context.Context, target Target, req DeliveryRequest) (DeliveryResult, error)

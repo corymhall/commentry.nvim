@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 )
@@ -27,59 +26,28 @@ type Metadata struct {
 	WorkspaceURIs      []string
 }
 
-// HomeDir returns the user's home directory, respecting COMMENTRY_AGY_HOME
-// for isolated tests.
-func HomeDir() string {
-	if override := strings.TrimSpace(os.Getenv("COMMENTRY_AGY_HOME")); override != "" {
-		return override
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return ""
-	}
-	return home
-}
-
-// FindClient locates the local agentapi executable invocation.
-func FindClient(homeDir, product string) ([]string, error) {
+// FindClient locates the local agentapi executable invocation for agy CLI.
+func FindClient() ([]string, error) {
 	if override := strings.TrimSpace(os.Getenv("COMMENTRY_AGY_CLIENT")); override != "" {
 		return []string{override}, nil
 	}
-	if homeDir != "" {
-		for _, dir := range productDataDirs(product) {
-			candidate := filepath.Join(homeDir, ".gemini", dir, "bin", "agentapi")
-			if isExecutableFile(candidate) {
-				return []string{candidate}, nil
-			}
+	home, err := os.UserHomeDir()
+	if err == nil && home != "" {
+		candidate := filepath.Join(home, ".gemini", "antigravity-cli", "bin", "agentapi")
+		if isExecutableFile(candidate) {
+			return []string{candidate}, nil
 		}
 	}
 	if agyPath, err := exec.LookPath("agy"); err == nil {
 		return []string{agyPath, "agentapi"}, nil
 	}
-	if homeDir != "" {
-		localAgy := filepath.Join(homeDir, ".local", "bin", "agy")
+	if err == nil && home != "" {
+		localAgy := filepath.Join(home, ".local", "bin", "agy")
 		if isExecutableFile(localAgy) {
 			return []string{localAgy, "agentapi"}, nil
 		}
 	}
-	if runtime.GOOS == "darwin" {
-		const appServer = "/Applications/Antigravity.app/Contents/Resources/bin/language_server"
-		if isExecutableFile(appServer) {
-			return []string{appServer, "agentapi"}, nil
-		}
-	}
 	return nil, fmt.Errorf("agentapi client not found; ensure agy is installed on PATH")
-}
-
-func productDataDirs(product string) []string {
-	switch product {
-	case "app":
-		return []string{dataDirApp, dataDirCLI, dataDirIDE}
-	case "ide":
-		return []string{dataDirIDE, dataDirCLI, dataDirApp}
-	default:
-		return []string{dataDirCLI, dataDirApp, dataDirIDE}
-	}
 }
 
 func isExecutableFile(path string) bool {
@@ -136,7 +104,7 @@ func runAgentAPI(ctx context.Context, server Server, timeout time.Duration, args
 	if !IsToken(server.Token) {
 		return nil, fmt.Errorf("invalid agy server token")
 	}
-	client, err := FindClient(HomeDir(), server.Product)
+	client, err := FindClient()
 	if err != nil {
 		return nil, err
 	}
@@ -144,7 +112,7 @@ func runAgentAPI(ctx context.Context, server Server, timeout time.Duration, args
 	defer cancel()
 
 	fullArgs := append(append([]string{}, client[1:]...), args...)
-	// #nosec G204 -- client is resolved from local Antigravity paths or PATH; arguments are passed directly without a shell.
+	// #nosec G204 -- client is resolved from local agy paths or PATH; arguments are passed directly without a shell.
 	cmd := exec.CommandContext(callCtx, client[0], fullArgs...)
 	cmd.Env = agentAPIEnv(os.Environ(), address, server.Token)
 	var stdout, stderr bytes.Buffer
