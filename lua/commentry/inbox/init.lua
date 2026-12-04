@@ -137,7 +137,7 @@ local function hydrate_scope(view, scope, thread_id)
   if view.closed then
     return
   end
-  local saved, progress_err = Api.progress(view.project, scope, view.whole)
+  local saved, progress_err = Api.progress(view.project, scope, view.scope_mode, view.tag)
   if progress_err then
     Util.warn(progress_err)
   end
@@ -154,14 +154,16 @@ function M.open(filter, opts)
   local origin = vim.api.nvim_get_current_win()
   Render.highlights()
   local project = Source.project(opts and opts.project)
-  local thread_id, whole = opts and opts.thread, (opts and opts.whole) and true or false
+  local thread_id = opts and opts.thread
+  local scope_mode = opts and opts.scope_mode or ((opts and opts.whole) and "project" or "worktree")
+  local whole = scope_mode == "project"
+  local tag = opts and opts.tag
   local cached = Api.cached_scope(project)
   if
     active
     and (
       active.closed
       or active.project ~= project
-      or active.whole ~= whole
       or (cached and active.sync.scope and not vim.deep_equal(active.sync.scope, cached))
     )
   then
@@ -171,8 +173,22 @@ function M.open(filter, opts)
     vim.api.nvim_set_current_tabpage(active.tab)
     active.project, active.pin_id = project, nil
     active.filter = filter and filter ~= "" and filter or "open"
+    local target_id = thread_id
+    if active.scope_mode ~= scope_mode or active.tag ~= tag then
+      active.scope_mode = scope_mode
+      active.whole = whole
+      active.tag = tag
+      active.location_threads = nil
+      active.sync.request_id = (active.sync.request_id or 0) + 1
+      active.sync.cursor = nil
+      active.sync.paths_cursor = nil
+      active.sync.saved = active.sync.scope and (Api.progress(project, active.sync.scope, scope_mode, tag) or {}) or {}
+      if not target_id and type(active.sync.saved.thread_id) == "string" then
+        target_id = active.sync.saved.thread_id
+      end
+    end
     Layout.apply(active)
-    Sync.refresh(active, thread_id, { focus = thread_id ~= nil, seen = thread_id ~= nil })
+    Sync.refresh(active, target_id, { focus = thread_id ~= nil, seen = thread_id ~= nil })
     if vim.api.nvim_win_is_valid(origin) and vim.bo[vim.api.nvim_win_get_buf(origin)].buftype == "" then
       active.origin_win = origin
     end
@@ -182,7 +198,12 @@ function M.open(filter, opts)
   local view = {
     tab = vim.api.nvim_get_current_tabpage(),
     project = project,
+    scope_mode = scope_mode,
     whole = whole,
+    tag = tag,
+    tags = {},
+    projects = {},
+    worktrees = {},
     context = 4,
     filter = filter and filter ~= "" and filter or "open",
     source_win = -1,
@@ -225,8 +246,8 @@ function M.open(filter, opts)
   return view
 end
 
-function M.new_thread(initial, source, project)
-  return Actions.new_thread(active, initial, source, project)
+function M.new_thread(initial, source, project, target)
+  return Actions.new_thread(active, initial, source, project, target)
 end
 
 M.comment = Actions.comment

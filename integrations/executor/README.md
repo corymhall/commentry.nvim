@@ -17,19 +17,21 @@ mise run test_executor
 The tests run against isolated SQLite databases. Deploy a clean bundle of this
 directory with Executor app management using the existing app ID. A Git commit
 does not deploy the app. Do not upload `node_modules`, `README.md`, credentials,
-test fixtures, or lockfiles. Never edit applied migrations (`0001`–`0013`);
+test fixtures, or lockfiles. Never edit applied migrations (`0001`–`0014`);
 always append a new numbered migration and keep all applied migrations in the
 deployment bundle.
 
 Migration `0012_clean_schema.sql` drops all retired `v2_*` tables without
 migrating history and creates 9 `STRICT` tables (`projects`, `worktrees`,
 `threads`, `messages`, `blobs`, `captures`, `deliveries`, `changes`,
-`receipts`). Back up or export any prior data before deploying the cutover.
+`receipts`). Migration `0014_scopes_and_tags.sql` makes `threads.project_id`
+nullable for global threads and adds `thread_tags` (10 `STRICT` tables total).
+Back up or export any prior data before deploying the cutover.
 
 ## Access and API
 
 Commentry is single-owner and relies directly on Executor's authenticated user
-or org (`requirements = {}`). Discover the 16 tools and schemas under
+or org (`requirements = {}`). Discover the 17 tools and schemas under
 `commentry.inbox`, `commentry.threads`, and `commentry.deliveries` with
 `executor search`. See the [Commentry skill](skills/commentry/SKILL.md) for
 conversation, capture, and delivery workflows.

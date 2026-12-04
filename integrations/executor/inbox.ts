@@ -4,12 +4,19 @@ import * as captures from "./captures.js";
 import * as core from "./core.js";
 
 const PATH_CHANGE_KINDS =
-  "'thread.created','thread.edited','thread.discarded','thread.resolved','thread.reopened','message.created','capture.created','delivery.queued','delivery.sent','delivery.working','delivery.completed','delivery.canceled'";
+  "'thread.created','thread.edited','thread.discarded','thread.resolved','thread.reopened','thread.moved','message.created','capture.created','delivery.queued','delivery.sent','delivery.working','delivery.completed','delivery.canceled'";
 
 const CONTENT_CHANGE_KINDS =
   "'thread.created','thread.edited','message.created','capture.created','delivery.completed'";
 
 export function inboxSync(sql: SqlReader, input: ToolInput<"sync">) {
+  core.assertCondition(
+    !(input.tag !== undefined && input.tags !== undefined),
+    "specify tag or tags, not both",
+  );
+  const filterTags = core.parseTags(
+    input.tag !== undefined ? [input.tag] : input.tags,
+  );
   const scope = core.resolveScope(sql, input);
   const currentSeq = core.currentChangeSeq(sql);
 
@@ -40,13 +47,20 @@ export function inboxSync(sql: SqlReader, input: ToolInput<"sync">) {
   const pageLimit = core.requireInteger(input.limit ?? 100, 1, 100, "limit");
   const resolvedFilter =
     input.include_resolved === false ? " AND t.status<>'resolved'" : "";
+  const tagFilter = filterTags
+    .map(
+      () =>
+        " AND EXISTS(SELECT 1 FROM thread_tags tt WHERE tt.thread_id=t.id AND tt.tag=?)",
+    )
+    .join("");
 
   const fetchedThreads = scope.empty
     ? []
     : core.queryThreads(
         sql,
-        `${scope.where("t")}${resolvedFilter} AND t.id>? ORDER BY t.id ASC LIMIT ?`,
+        `${scope.where("t")}${resolvedFilter}${tagFilter} AND t.id>? ORDER BY t.id ASC LIMIT ?`,
         ...scope.args,
+        ...filterTags,
         input.after_id ?? "",
         pageLimit + 1,
       );
@@ -54,6 +68,16 @@ export function inboxSync(sql: SqlReader, input: ToolInput<"sync">) {
   const threads = fetchedThreads.slice(0, pageLimit);
   const next =
     fetchedThreads.length > pageLimit ? threads[threads.length - 1]!.id : null;
+
+  const scopeTags = scope.empty
+    ? []
+    : core
+        .queryAll<{ tag: string }>(
+          sql,
+          `SELECT DISTINCT tt.tag FROM thread_tags tt JOIN threads t ON t.id=tt.thread_id WHERE t.status<>'discarded'${scope.where("t")}${resolvedFilter} ORDER BY tt.tag ASC`,
+          ...scope.args,
+        )
+        .map((row) => row.tag);
 
   let changedPaths: string[] | undefined;
   if (input.paths_after !== undefined) {
@@ -114,20 +138,34 @@ export function inboxSync(sql: SqlReader, input: ToolInput<"sync">) {
           ...(input.worktree_key !== undefined
             ? { worktree: scope.worktree }
             : {}),
+          worktrees: scope.project
+            ? core.queryAll(
+                sql,
+                "SELECT * FROM worktrees WHERE project_id=? ORDER BY name ASC, id ASC LIMIT 100",
+                scope.project.id as string,
+              )
+            : [],
         }
       : scope.kind === "worktree"
         ? { project: scope.project, worktree: scope.worktree }
-        : {
-            projects: core.queryAll(
-              sql,
-              "SELECT * FROM projects ORDER BY name ASC, id ASC LIMIT 100",
-            ),
-          };
+        : scope.kind === "global"
+          ? {}
+          : {
+              projects: core.queryAll(
+                sql,
+                "SELECT * FROM projects ORDER BY name ASC, id ASC LIMIT 100",
+              ),
+              worktrees: core.queryAll(
+                sql,
+                "SELECT * FROM worktrees ORDER BY project_id ASC, name ASC, id ASC LIMIT 500",
+              ),
+            };
 
   return {
     unchanged: false,
     cursor: currentSeq,
     ...scopePayload,
+    tags: scopeTags,
     threads,
     next,
     ...(changedPaths !== undefined ? { changed_paths: changedPaths } : {}),

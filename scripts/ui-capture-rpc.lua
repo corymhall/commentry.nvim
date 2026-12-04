@@ -114,13 +114,18 @@ local ok, err = xpcall(function()
           body = "Include both candidate locations in this error.",
           source = { kind = "text", lines = { "Found two matching excerpts.", "Unable to choose a destination." } },
         })
-        _G.capture_general = create_thread({ project = capture.project, body = "Can we make the next milestone smaller?" })
+        _G.capture_general = create_thread({
+          project = capture.project,
+          body = "Can we make the next milestone smaller?",
+          tags = { "ideas", "ui" },
+        })
         answer(capture_general, "Yes. Ship source navigation first, then improve the thread layout.")
         post(capture_general, "Keep the existing captures and reply drafts intact.")
         answer(capture_general, "Agreed. Those invariants stay unchanged; this is a presentation change.")
         local question = create_thread({
           project = capture.project,
           body = "The timeout branch returns nil without explaining why. The parser wrapper and tests also need review.",
+          tags = { "feedback" },
           source = { kind = "text", lines = { "From our chat: retries share a ten second deadline." }, origin = "clipboard" },
         })
         local location = assert(Source.capture(buf, 3, 6))

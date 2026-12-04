@@ -17,6 +17,7 @@ function M.popup(opts)
     }
   end
   local size = dimensions()
+  local current_title = opts.title or "Commentry"
   local function label(text)
     return " " .. Render.clip(text, math.max(1, size.width - 4)) .. " "
   end
@@ -29,7 +30,7 @@ function M.popup(opts)
       style = "rounded",
       padding = { 0, 1 },
       text = {
-        top = label(opts.title or "Commentry"),
+        top = label(current_title),
         top_align = "left",
         bottom = label(opts.footer or "q close"),
         bottom_align = "right",
@@ -51,6 +52,12 @@ function M.popup(opts)
     },
   })
   popup:mount()
+  function popup.set_title(text)
+    current_title = text or "Commentry"
+    local width = popup.winid and vim.api.nvim_win_is_valid(popup.winid) and vim.api.nvim_win_get_width(popup.winid)
+      or size.width
+    popup.border:set_text("top", " " .. Render.clip(current_title, math.max(1, width - 4)) .. " ", "left")
+  end
   -- NUI owns cleanup, including its separate padding/border window.
   local group = vim.api.nvim_create_augroup("CommentryPopup" .. popup.bufnr, { clear = true })
   local function cleanup()
@@ -83,7 +90,7 @@ function M.popup(opts)
         return
       end
       size = dimensions()
-      popup.border:set_text("top", label(opts.title or "Commentry"), "left")
+      popup.border:set_text("top", label(current_title), "left")
       popup.border:set_text("bottom", label(opts.footer or "q close"), "right")
       popup:update_layout({ size = size, position = "50%" })
     end,
@@ -96,6 +103,27 @@ local function escape(text)
   return text:gsub("%%", "%%%%"):gsub("[\r\n]", " ")
 end
 
+local function scope_label(view)
+  local mode = view.scope_mode or (view.whole and "project" or "worktree")
+  local name = vim.fs.basename(view.project)
+  local base
+  if mode == "global" then
+    base = "global"
+  elseif mode == "all" then
+    base = "all"
+  elseif mode == "unassigned" then
+    base = name .. " / unassigned"
+  elseif mode == "project" then
+    base = name .. " / project"
+  else
+    base = name
+  end
+  if type(view.tag) == "string" and view.tag ~= "" then
+    base = base .. " / #" .. view.tag
+  end
+  return base .. " / " .. view.filter
+end
+
 function M.headers(view)
   if not vim.api.nvim_win_is_valid(view.list_win) then
     return
@@ -105,14 +133,13 @@ function M.headers(view)
   for _, row in ipairs(view.threads) do
     unread = unread + (row.unread and 1 or 0)
   end
-  local scope = vim.fs.basename(view.project)
   local width = vim.api.nvim_win_get_width(view.list_win)
   vim.wo[view.list_win].winbar = "%#CommentryInboxTitle# Inbox %*%=%#CommentryInboxMuted#"
     .. #view.threads
     .. " / "
     .. unread
     .. " new "
-  vim.wo[view.list_win].statusline = " " .. escape(Render.clip(scope .. " / " .. view.filter, math.max(1, width - 2)))
+  vim.wo[view.list_win].statusline = " " .. escape(Render.clip(scope_label(view), math.max(1, width - 2)))
   if vim.api.nvim_win_is_valid(view.source_win) then
     vim.wo[view.source_win].winbar = "%#CommentryInboxTitle# Source and changes"
     vim.wo[view.source_win].statusline = " %#CommentryInboxMuted#za fold  gl sections  gf code%=%* %l/%L "
@@ -133,7 +160,11 @@ M.help_lines = {
   ":write  Save the reply, then s sends it",
   "n       New standalone thread",
   "Enter   Open and mark read",
-  "f       Filter threads",
+  "f       Filter threads by status",
+  "v       Switch inbox scope",
+  "t       Filter threads by tag",
+  "T       Edit selected thread tags",
+  "M       Move thread to another scope",
   "gy      Copy thread reference for another agent",
   "Ctrl-h/j/k/l  Move between panels",
   "Tab / Shift-Tab  Cycle panels",

@@ -1,4 +1,4 @@
--- Async client for the 16 unversioned Commentry Executor tools and scope cache.
+-- Async client for the 17 unversioned Commentry Executor tools and scope cache.
 local CLI = require("commentry.inbox.cli")
 local Evidence = require("commentry.inbox.evidence")
 local Executor = require("commentry.executor")
@@ -18,19 +18,32 @@ function M.call(tool, input, done)
   return Executor.call(tool, input or {}, done)
 end
 
-function M.scope_filter(scope, whole)
+function M.scope_filter(scope, mode)
+  local scope_mode = type(mode) == "string" and mode or (mode and "project" or "worktree")
+  if scope_mode == "global" then
+    return { scope = "global" }
+  end
+  if scope_mode == "all" then
+    return { scope = "all" }
+  end
   local ov = scope and scope.override
   if ov and type(ov.project_id) == "string" and ov.project_id ~= "" then
-    if whole or not ov.worktree_id or ov.worktree_id == "" then
+    if scope_mode == "unassigned" then
+      return { scope = "project", project_id = ov.project_id, unassigned_only = true }
+    end
+    if scope_mode == "project" or not ov.worktree_id or ov.worktree_id == "" then
       return { scope = "project", project_id = ov.project_id }
     end
     return { scope = "worktree", project_id = ov.project_id, worktree_id = ov.worktree_id }
   end
   local ck = scope and scope.checkout
   if not ck then
-    return { scope = "all" }
+    return { scope = "all", unassigned_only = scope_mode == "unassigned" and true or nil }
   end
-  return whole and { scope = "project", repo_key = ck.repo_key }
+  if scope_mode == "unassigned" then
+    return { scope = "project", repo_key = ck.repo_key, unassigned_only = true }
+  end
+  return scope_mode == "project" and { scope = "project", repo_key = ck.repo_key }
     or { scope = "worktree", repo_key = ck.repo_key, worktree_key = ck.worktree_key }
 end
 
@@ -149,21 +162,25 @@ function M.choose_project(project, on_bound, on_error)
   end)
 end
 
-local function sync_filter(scope, whole)
-  local input = M.scope_filter(scope, whole)
+local function sync_filter(scope, mode, tag)
+  local input = M.scope_filter(scope, mode)
   local ov = scope and scope.override
   local has_override_worktree = ov and type(ov.worktree_id) == "string" and ov.worktree_id ~= ""
-  if whole and input.scope == "project" and not has_override_worktree then
+  if input.scope == "project" and not has_override_worktree then
     local ck = scope and scope.checkout
     if ck and type(ck.worktree_key) == "string" and ck.worktree_key ~= "" then
       input.worktree_key = ck.worktree_key
     end
   end
+  if type(tag) == "string" and tag ~= "" then
+    input.tag = tag
+  end
   return input
 end
 
 function M.sync(scope, req, done)
-  local input = sync_filter(scope, req.whole)
+  local mode = req.scope_mode or req.whole
+  local input = sync_filter(scope, mode, req.tag)
   input.after, input.paths_after, input.limit = req.after, req.paths_after, 100
   input.thread_id, input.known_content_seq, input.include_resolved = req.requested, req.known_content_seq, true
   M.call("inbox.sync", input, function(first, err)
@@ -172,7 +189,7 @@ function M.sync(scope, req, done)
     end
     local threads = vim.deepcopy(first.threads or {})
     local function more(after_id)
-      local page_in = M.scope_filter(scope, req.whole)
+      local page_in = sync_filter(scope, mode, req.tag)
       page_in.limit, page_in.after_id, page_in.include_resolved = 100, after_id, true
       M.call("inbox.sync", page_in, function(page, page_err)
         if not page then
@@ -197,18 +214,31 @@ end
 
 function M.summary(thread, checkout, scope, opts)
   local foreign = opts and opts.foreign_worktree == true or false
+  local project_id = type(thread.project_id) == "string" and thread.project_id or nil
+  local worktree_id = type(thread.worktree_id) == "string" and thread.worktree_id or nil
   local project = checkout
-  if foreign then
+  if foreign or project_id == nil then
     project = nil
+  end
+  local tags = {}
+  if type(thread.tags) == "table" then
+    for _, tag in ipairs(thread.tags) do
+      if type(tag) == "string" and tag ~= "" then
+        tags[#tags + 1] = tag
+      end
+    end
   end
   return {
     id = thread.id,
-    project_id = thread.project_id,
-    worktree_id = type(thread.worktree_id) == "string" and thread.worktree_id or nil,
+    project_id = project_id,
+    worktree_id = worktree_id,
     scope = scope,
     title = one_line(thread.title),
     project = project,
     foreign_worktree = foreign,
+    global = project_id == nil,
+    unassigned = project_id ~= nil and worktree_id == nil,
+    tags = tags,
     status = thread.status,
     draft = thread.status == "draft",
     resolved = thread.status == "resolved",
@@ -256,9 +286,20 @@ function M.create(scope, input, key, done)
     draft = input.draft,
     origin_thread_id = origin,
     captures = #captures > 0 and captures or nil,
+    tags = type(input.tags) == "table" and #input.tags > 0 and input.tags or nil,
   }
+  local scope_mode = input.scope_mode or "worktree"
   local ov = scope and scope.override
-  if ov and type(ov.project_id) == "string" and ov.project_id ~= "" then
+  if scope_mode == "global" then
+    args.global = true
+  elseif scope_mode == "unassigned" then
+    if ov and type(ov.project_id) == "string" and ov.project_id ~= "" then
+      args.project_id = ov.project_id
+    else
+      args.checkout = scope and scope.checkout or nil
+      args.project_only = true
+    end
+  elseif ov and type(ov.project_id) == "string" and ov.project_id ~= "" then
     args.project_id = ov.project_id
     args.worktree_id = type(ov.worktree_id) == "string" and ov.worktree_id ~= "" and ov.worktree_id or nil
   else
@@ -271,6 +312,22 @@ function M.create(scope, input, key, done)
     local id = type(result) == "table" and type(result.thread) == "table" and result.thread.id or nil
     done(id, err, result)
   end)
+end
+
+function M.organize(thread_id, patch, key, done)
+  local args = {
+    key = key or M.key(),
+    thread_id = thread_id,
+    global = patch.global,
+    checkout = patch.checkout,
+    project_only = patch.project_only,
+    project_id = patch.project_id,
+    worktree_id = patch.worktree_id,
+    tags = patch.tags,
+    add_tags = patch.add_tags,
+    remove_tags = patch.remove_tags,
+  }
+  M.call("threads.organize", args, done)
 end
 
 function M.edit_draft(thread_id, body, key, done)

@@ -73,7 +73,7 @@ local function submit_notice(project, recipient, items, mode, done)
   end)
 end
 
-function M.send(project, scope, thread_id, mode, done)
+function M.send(project, scope, thread_id, mode, done, expected_scope)
   mode = mode or "queue"
   CLI.agent("status", project, nil, nil, function(status, status_err)
     if not status then
@@ -91,7 +91,11 @@ function M.send(project, scope, thread_id, mode, done)
       end
       return
     end
-    local input = thread_id and { thread_id = thread_id } or Api.scope_filter(scope, false)
+    local input = thread_id and (expected_scope and Api.scope_filter(scope, expected_scope) or {})
+      or Api.scope_filter(scope, false)
+    if thread_id then
+      input.thread_id = thread_id
+    end
     input.key = Api.key()
     input.mode = mode
     input.target_session = recipient and recipient.session or nil

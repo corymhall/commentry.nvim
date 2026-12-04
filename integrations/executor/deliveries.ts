@@ -265,7 +265,7 @@ export async function deliveriesDeliverQueued(
       if (input.delivery_id) {
         const candidate = core.queryFirst<{
           id: string;
-          project_id: string;
+          project_id: string | null;
           worktree_id: string | null;
         }>(
           tx,
@@ -281,7 +281,7 @@ export async function deliveriesDeliverQueued(
       } else if (input.thread_id) {
         const candidate = core.queryFirst<{
           id: string;
-          project_id: string;
+          project_id: string | null;
           worktree_id: string | null;
         }>(
           tx,
@@ -321,7 +321,7 @@ export async function deliveriesDeliverQueued(
         const threadId = delivery.thread_id as string;
 
         const seq = core.appendChange(tx, "delivery.sent", deliveryId, {
-          project_id: delivery.project_id as string,
+          project_id: delivery.project_id as string | null,
           worktree_id: delivery.worktree_id as string | null,
           id: threadId,
         });

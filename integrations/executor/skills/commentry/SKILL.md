@@ -24,7 +24,7 @@ retention window. Changing the operation or payload with an active key fails.
 
 | Operation | Tool |
 | --- | --- |
-| Sync threads for a worktree, project, or all projects | `inbox.sync` |
+| Sync threads for a worktree, project, global, or all scopes | `inbox.sync` |
 | Read one thread summary, messages, and captures | `inbox.thread` |
 | Read file-backed captures for a worktree or project | `inbox.locations` |
 | Page committed changes after a sequence cursor | `inbox.changes` |
@@ -34,14 +34,31 @@ retention window. Changing the operation or payload with an active key fails.
 | Append an immutable message and optional captures | `threads.reply` |
 | Advance `seen_seq` or toggle explicit unread state | `threads.read_state` |
 | Mark a thread resolved or reopen it | `threads.resolve` |
+| Move a thread across scopes and/or update its tags | `threads.organize` |
 
 For `inbox.sync`, scope by `worktree_key` (with `repo_key`), `project_id`,
-`worktree_id`, or `scope: "all"`. Supply `after` for quiet-poll `unchanged`
-checks and `thread_id` + `known_content_seq` to prefetch messages and captures
-only when content changed. Pass `checkout` (`repo_key`, `worktree_key`, `name`)
-to `threads.create` to auto-provision projects and worktrees. See
+`worktree_id`, `scope: "global"`, or `scope: "all"`. Pass `unassigned_only: true`
+with `project` or `all` scope to list threads not yet assigned to a worktree
+(e.g. a project backlog), and pass `tag` or `tags` for AND-matched tag views.
+Supply `after` for quiet-poll `unchanged` checks and `thread_id` +
+`known_content_seq` to prefetch messages and captures only when content changed.
+`threads.create` accepts optional `tags` (lowercase slugs
+`^[a-z0-9][a-z0-9_-]{0,31}$`), creates a global thread when `global: true` or
+target fields are omitted, creates a project-unassigned thread when
+`project_only: true` is passed with `checkout` (or `project_id` without
+`worktree_id`), and auto-provisions projects and worktrees when `checkout`
+(`repo_key`, `worktree_key`, `name`) is passed. See
 [Batch publication](references/reviews.md) for creating multiple threads in one
 transaction.
+
+Use `threads.organize` to move a thread between `global`, project-unassigned
+(`project_id` or `checkout` with `project_only: true`), and a worktree
+(`worktree_id` or `checkout`), and/or to update tags (`tags`, `add_tags`,
+`remove_tags`). When handling a delivered backlog or global thread that asks
+for a new worktree, create the Git worktree locally, then call
+`threads.organize` with the new worktree's `checkout` (and optional tag updates
+such as `remove_tags: ["backlog"]`) before finishing with `deliveries.finish`;
+generation and snapshot fencing stay intact across the move.
 
 For ordinary agent-authored writes through Executor, pass `agent_runtime` at
 the top level on `threads.create` or `threads.reply`. Use a lowercase harness

@@ -21,7 +21,7 @@ local function remember_progress(view, thread)
   local sync = view.sync
   local progress = sync.scope and { cursor = sync.cursor, thread_id = thread and thread.id or sync.saved.thread_id }
   if progress and not vim.deep_equal(progress, sync.saved) then
-    local ok, err = Api.save_progress(view.project, sync.scope, progress, view.whole)
+    local ok, err = Api.save_progress(view.project, sync.scope, progress, view.scope_mode, view.tag)
     if not ok then
       Util.warn("Unable to save Commentry progress: " .. err)
     end
@@ -267,8 +267,29 @@ local function handle_sync(view, select_id, opts, paths_after, result, err)
     end
   elseif not editing and not result.unchanged then
     sync.error = nil
-    sync.project_id = type(result.project) == "table" and result.project.id or sync.project_id
+    view.tags = type(result.tags) == "table" and result.tags or {}
+    if type(result.projects) == "table" then
+      view.projects = result.projects
+    end
+    if type(result.worktrees) == "table" then
+      view.worktrees = result.worktrees
+    end
     local override = sync.scope and sync.scope.override
+    local checkout = sync.scope and sync.scope.checkout
+    local override_proj = override
+        and type(override.project_id) == "string"
+        and override.project_id ~= ""
+        and override.project_id
+      or nil
+    sync.project_id = type(result.project) == "table" and result.project.id or override_proj or sync.project_id
+    if not sync.project_id and checkout and type(checkout.repo_key) == "string" then
+      for _, proj in ipairs(view.projects or {}) do
+        if proj.repo_key == checkout.repo_key then
+          sync.project_id = proj.id
+          break
+        end
+      end
+    end
     local override_wt = override
         and type(override.worktree_id) == "string"
         and override.worktree_id ~= ""
@@ -279,17 +300,27 @@ local function handle_sync(view, select_id, opts, paths_after, result, err)
         and result.worktree.id ~= ""
         and result.worktree.id
       or nil
-    sync.worktree_id = override_wt or result_wt
+    local resolved_wt = override_wt or result_wt
+    if not resolved_wt and type(result.project) ~= "table" and sync.project_id and checkout then
+      for _, wt in ipairs(view.worktrees or {}) do
+        if wt.project_id == sync.project_id and wt.worktree_key == checkout.worktree_key then
+          resolved_wt = wt.id
+          break
+        end
+      end
+    end
+    sync.worktree_id = resolved_wt or (type(result.project) ~= "table" and sync.worktree_id or nil)
     sync.prefetched = type(result.thread) == "table" and result.thread or nil
     local saved = sync.cursor == nil and sync.saved.cursor
     sync.cursor = type(saved) == "number" and math.max(0, math.min(math.floor(saved), result.cursor)) or result.cursor
     local found = false
     local threads = vim.tbl_map(function(row)
       found = found or row.id == select_id
-      local foreign = view.whole
-        and type(row.worktree_id) == "string"
-        and row.worktree_id ~= ""
-        and row.worktree_id ~= sync.worktree_id
+      local row_proj = type(row.project_id) == "string" and row.project_id or nil
+      local row_wt = type(row.worktree_id) == "string" and row.worktree_id or nil
+      local other_project = row_proj ~= nil and row_proj ~= sync.project_id
+      local other_worktree = row_wt ~= nil and row_wt ~= sync.worktree_id
+      local foreign = other_project or other_worktree
       local summary = Api.summary(row, view.project, sync.scope, { foreign_worktree = foreign })
       local history = sync.history[row.id]
       if history and history.version == summary.content_seq then
@@ -300,14 +331,17 @@ local function handle_sync(view, select_id, opts, paths_after, result, err)
     if select_id and not found then
       sync.opening = nil
       if opts.focus then
-        Util.warn("Conversation was not found in this project")
+        Util.warn("Conversation was not found in this view")
       end
       select_id = nil
     end
     M.show_threads(view, threads, select_id)
-    local changed = type(result.changed_paths) == "table" and result.changed_paths or nil
-    Locations.refresh_project(view.project, sync.scope, result.cursor, paths_after, changed)
-    sync.paths_cursor = result.cursor
+    local changed = view.scope_mode == "worktree" and type(result.changed_paths) == "table" and result.changed_paths
+      or nil
+    if view.scope_mode == "worktree" then
+      Locations.refresh_project(view.project, sync.scope, result.cursor, paths_after, changed)
+      sync.paths_cursor = result.cursor
+    end
     if #view.threads == 0 then
       remember_progress(view)
     end
@@ -350,17 +384,31 @@ function M.refresh(view, select_id, opts)
     Render.list(view)
     M.render_detail(view)
   end
-  local paths_after = opts.poll and sync.paths_cursor or nil
+  sync.request_id = (sync.request_id or 0) + 1
+  local req_id = sync.request_id
+  local paths_after = opts.poll and view.scope_mode == "worktree" and sync.paths_cursor or nil
   Api.sync(sync.scope, {
     requested = target_id,
     known_content_seq = target_id and sync.history[target_id] and sync.history[target_id].version or nil,
     paths_after = paths_after,
+    scope_mode = view.scope_mode,
     whole = view.whole,
+    tag = view.tag,
     after = opts.poll and sync.cursor or nil,
   }, function(result, err)
-    if not view.closed then
-      handle_sync(view, select_id, opts, paths_after, result, err)
+    if view.closed then
+      return
     end
+    if sync.request_id ~= req_id then
+      sync.catalog = nil
+      local pending = sync.pending
+      sync.pending = nil
+      if pending then
+        M.refresh(view, pending.id, pending.opts)
+      end
+      return
+    end
+    handle_sync(view, select_id, opts, paths_after, result, err)
   end)
 end
 

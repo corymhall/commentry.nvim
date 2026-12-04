@@ -5,6 +5,87 @@ import * as core from "./core.js";
 
 type ThreadItemInput = NonNullable<ToolInput<"create">["items"]>[number];
 
+type TargetInput = {
+  global?: boolean;
+  project_only?: boolean;
+  checkout?: ThreadItemInput["checkout"];
+  project_id?: string;
+  worktree_id?: string;
+};
+
+function resolveTargetScope(
+  tx: SqlReader,
+  target: TargetInput,
+  defaultGlobal: boolean,
+): { project_id: string | null; worktree_id: string | null } | null {
+  if (target.project_only) {
+    core.assertCondition(
+      Boolean(target.checkout),
+      "project_only requires checkout",
+    );
+  }
+  if (target.global === true) {
+    core.assertCondition(
+      !target.checkout && !target.project_id && !target.worktree_id,
+      "global cannot be combined with checkout, project_id, or worktree_id",
+    );
+    return { project_id: null, worktree_id: null };
+  }
+
+  core.assertCondition(
+    !(target.checkout && target.project_id),
+    "specify checkout or project_id, not both",
+  );
+  if (target.worktree_id) {
+    core.assertCondition(
+      Boolean(target.project_id),
+      "worktree_id requires project_id",
+    );
+  }
+
+  if (target.checkout) {
+    if (target.project_only) {
+      return {
+        project_id: core.ensureProject(tx, target.checkout),
+        worktree_id: null,
+      };
+    }
+    return core.ensureCheckout(tx, target.checkout);
+  }
+
+  if (target.project_id) {
+    core.assertCondition(
+      core.queryFirst(
+        tx,
+        "SELECT 1 FROM projects WHERE id=?",
+        target.project_id,
+      ),
+      "unknown project",
+    );
+    if (target.worktree_id) {
+      core.assertCondition(
+        core.queryFirst(
+          tx,
+          "SELECT 1 FROM worktrees WHERE id=? AND project_id=?",
+          target.worktree_id,
+          target.project_id,
+        ),
+        "unknown worktree",
+      );
+    }
+    return {
+      project_id: target.project_id,
+      worktree_id: target.worktree_id ?? null,
+    };
+  }
+
+  core.assertCondition(
+    target.global !== false,
+    "global=false requires checkout or project_id",
+  );
+  return defaultGlobal ? { project_id: null, worktree_id: null } : null;
+}
+
 function createSingleThread(
   tx: SqlReader,
   item: Omit<ThreadItemInput, "item_key">,
@@ -25,46 +106,12 @@ function createSingleThread(
     );
   }
 
-  core.assertCondition(
-    Boolean(item.checkout) !== Boolean(item.project_id),
-    "specify checkout or project_id, not both",
-  );
-
-  let projectId: string;
-  let worktreeId: string | null = null;
-
-  if (item.checkout) {
-    core.assertCondition(
-      !item.worktree_id,
-      "specify checkout or worktree_id, not both",
-    );
-    const provisioned = core.ensureCheckout(tx, item.checkout);
-    projectId = provisioned.project_id;
-    worktreeId = provisioned.worktree_id;
-  } else {
-    core.assertCondition(
-      core.queryFirst(
-        tx,
-        "SELECT 1 FROM projects WHERE id=?",
-        item.project_id!,
-      ),
-      "unknown project",
-    );
-    projectId = item.project_id!;
-
-    if (item.worktree_id) {
-      core.assertCondition(
-        core.queryFirst(
-          tx,
-          "SELECT 1 FROM worktrees WHERE id=? AND project_id=?",
-          item.worktree_id,
-          projectId,
-        ),
-        "unknown worktree",
-      );
-      worktreeId = item.worktree_id;
-    }
-  }
+  const tags = core.parseTags(item.tags);
+  const { project_id: projectId, worktree_id: worktreeId } = resolveTargetScope(
+    tx,
+    item,
+    true,
+  )!;
 
   if (item.origin_thread_id) {
     core.requireThread(tx, item.origin_thread_id);
@@ -94,6 +141,7 @@ function createSingleThread(
     worktree_id: worktreeId,
   };
   core.appendChange(tx, "thread.created", threadId, threadRef, true, now);
+  core.setThreadTags(tx, threadId, tags);
 
   let messageId: string | null = null;
   if (item.body !== undefined) {
@@ -167,20 +215,25 @@ export async function threadsCreate(sql: Sql, input: ToolInput<"create">) {
 
   return core.runIdempotentWrite(sql, "threads.create", input, (tx) => ({
     items: preparedItems.map(({ item, preparedCaptures }) => {
-      const inheritedTarget =
-        item.checkout || item.project_id
-          ? {}
-          : {
-              checkout: input.checkout,
-              project_id: input.project_id,
-              worktree_id: input.worktree_id,
-            };
+      const hasOwnTarget =
+        item.global !== undefined ||
+        Boolean(item.checkout || item.project_id || item.worktree_id);
+      const inheritedTarget = hasOwnTarget
+        ? {}
+        : {
+            global: input.global,
+            project_only: input.project_only,
+            checkout: input.checkout,
+            project_id: input.project_id,
+            worktree_id: input.worktree_id,
+          };
+      const inheritedTags = item.tags !== undefined ? {} : { tags: input.tags };
 
       return {
         item_key: item.item_key,
         ...createSingleThread(
           tx,
-          { ...inheritedTarget, ...item },
+          { ...inheritedTarget, ...inheritedTags, ...item },
           preparedCaptures,
           agentRuntime,
         ),
@@ -369,5 +422,108 @@ export async function threadsResolve(sql: Sql, input: ToolInput<"resolve">) {
     }
 
     return { thread: core.requireThread(tx, thread.id), cursor };
+  });
+}
+
+export async function threadsOrganize(sql: Sql, input: ToolInput<"organize">) {
+  const hasScopeChange =
+    input.global !== undefined ||
+    Boolean(input.checkout || input.project_id || input.worktree_id);
+  const hasTagChange =
+    input.tags !== undefined ||
+    input.add_tags !== undefined ||
+    input.remove_tags !== undefined;
+
+  core.assertCondition(
+    hasScopeChange || hasTagChange,
+    "specify scope or tag changes",
+  );
+  core.assertCondition(
+    !(
+      input.tags !== undefined &&
+      (input.add_tags !== undefined || input.remove_tags !== undefined)
+    ),
+    "specify tags or add_tags/remove_tags, not both",
+  );
+
+  const explicitTags =
+    input.tags !== undefined ? core.parseTags(input.tags) : undefined;
+  const addTags = core.parseTags(input.add_tags);
+  const removeTags = new Set(core.parseTags(input.remove_tags));
+
+  return core.runIdempotentWrite(sql, "threads.organize", input, (tx) => {
+    const thread = core.requireThread(tx, input.thread_id);
+    const resolvedTarget = resolveTargetScope(tx, input, false);
+    const nextProjectId = resolvedTarget
+      ? resolvedTarget.project_id
+      : thread.project_id;
+    const nextWorktreeId = resolvedTarget
+      ? resolvedTarget.worktree_id
+      : thread.worktree_id;
+    const scopeChanged =
+      nextProjectId !== thread.project_id ||
+      nextWorktreeId !== thread.worktree_id;
+    const now = Date.now();
+
+    if (scopeChanged) {
+      tx.exec(
+        "UPDATE threads SET project_id=?,worktree_id=? WHERE id=?",
+        nextProjectId,
+        nextWorktreeId,
+        thread.id,
+      );
+      core.appendChange(
+        tx,
+        "thread.moved",
+        thread.id,
+        {
+          project_id: thread.project_id,
+          worktree_id: thread.worktree_id,
+          id: thread.id,
+        },
+        false,
+        now,
+      );
+      core.appendChange(
+        tx,
+        "thread.moved",
+        thread.id,
+        {
+          project_id: nextProjectId,
+          worktree_id: nextWorktreeId,
+          id: thread.id,
+        },
+        false,
+        now,
+      );
+    }
+
+    if (hasTagChange) {
+      const nextTags =
+        explicitTags ??
+        core.parseTags([
+          ...thread.tags.filter((tag) => !removeTags.has(tag)),
+          ...addTags,
+        ]);
+      if (core.setThreadTags(tx, thread.id, nextTags)) {
+        core.appendChange(
+          tx,
+          "thread.tagged",
+          thread.id,
+          {
+            project_id: nextProjectId,
+            worktree_id: nextWorktreeId,
+            id: thread.id,
+          },
+          false,
+          now,
+        );
+      }
+    }
+
+    return {
+      thread: core.requireThread(tx, thread.id),
+      cursor: core.currentChangeSeq(tx),
+    };
   });
 }

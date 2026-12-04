@@ -7,12 +7,17 @@ export type SqlParam = string | number | null;
 
 export type ScopeInput = Pick<
   ToolInput<"sync">,
-  "scope" | "repo_key" | "worktree_key" | "project_id" | "worktree_id"
+  | "scope"
+  | "unassigned_only"
+  | "repo_key"
+  | "worktree_key"
+  | "project_id"
+  | "worktree_id"
 >;
 
 export type ThreadRef = {
   id: string;
-  project_id: string;
+  project_id: string | null;
   worktree_id: string | null;
 };
 
@@ -24,8 +29,9 @@ export type ChangeScope = {
 
 export type ThreadSummary = Record<string, unknown> & {
   id: string;
-  project_id: string;
+  project_id: string | null;
   worktree_id: string | null;
+  tags: string[];
   status: string;
   seen_seq: number;
   last_seq: number;
@@ -35,7 +41,8 @@ export type ThreadSummary = Record<string, unknown> & {
 };
 
 export type ResolvedScope = {
-  kind: "worktree" | "project" | "all";
+  kind: "worktree" | "project" | "global" | "all";
+  unassignedOnly: boolean;
   project: SqlRow | null;
   worktree: SqlRow | null;
   empty: boolean;
@@ -97,6 +104,67 @@ export function parseAgentRuntime(value?: string): string | null {
     "invalid agent_runtime",
   );
   return value ?? null;
+}
+
+export const MAX_THREAD_TAGS = 16;
+
+export function parseTags(tags?: readonly string[]): string[] {
+  if (!tags || tags.length === 0) {
+    return [];
+  }
+  assertCondition(tags.length <= 32, "too many tags");
+  const unique = new Set<string>();
+  for (const tag of tags) {
+    assertCondition(/^[a-z0-9][a-z0-9_-]{0,31}$/.test(tag), "invalid tag");
+    unique.add(tag);
+  }
+  assertCondition(
+    unique.size <= MAX_THREAD_TAGS,
+    `expected at most ${MAX_THREAD_TAGS} tags`,
+  );
+  return Array.from(unique).sort();
+}
+
+export function setThreadTags(
+  tx: SqlReader,
+  threadId: string,
+  nextTags: readonly string[],
+): boolean {
+  const currentTags = queryAll<{ tag: string }>(
+    tx,
+    "SELECT tag FROM thread_tags WHERE thread_id=? ORDER BY tag ASC",
+    threadId,
+  ).map((row) => row.tag);
+
+  if (
+    currentTags.length === nextTags.length &&
+    currentTags.every((tag, index) => tag === nextTags[index])
+  ) {
+    return false;
+  }
+
+  const nextSet = new Set(nextTags);
+  const currentSet = new Set(currentTags);
+
+  for (const tag of currentTags) {
+    if (!nextSet.has(tag)) {
+      tx.exec(
+        "DELETE FROM thread_tags WHERE thread_id=? AND tag=?",
+        threadId,
+        tag,
+      );
+    }
+  }
+  for (const tag of nextTags) {
+    if (!currentSet.has(tag)) {
+      tx.exec(
+        "INSERT INTO thread_tags(thread_id,tag) VALUES (?,?)",
+        threadId,
+        tag,
+      );
+    }
+  }
+  return true;
 }
 
 export async function sha256Hex(value: string): Promise<string> {
@@ -178,6 +246,51 @@ export function appendChange(
   return seq;
 }
 
+function normalizeReceiptThread(thread: unknown) {
+  if (
+    thread &&
+    typeof thread === "object" &&
+    !Array.isArray(thread) &&
+    !("tags" in thread)
+  ) {
+    return { ...(thread as Record<string, unknown>), tags: [] };
+  }
+  return thread;
+}
+
+function normalizeReceiptResult<Result>(value: Result): Result {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return value;
+  }
+  const record = value as Record<string, unknown>;
+  let next: Record<string, unknown> | null = null;
+
+  if (record.thread !== undefined) {
+    const normalized = normalizeReceiptThread(record.thread);
+    if (normalized !== record.thread) {
+      next = { ...record, thread: normalized };
+    }
+  }
+  if (Array.isArray(record.items)) {
+    let changed = false;
+    const items = record.items.map((item) => {
+      if (item && typeof item === "object" && "thread" in item) {
+        const entry = item as Record<string, unknown>;
+        const normalized = normalizeReceiptThread(entry.thread);
+        if (normalized !== entry.thread) {
+          changed = true;
+          return { ...entry, thread: normalized };
+        }
+      }
+      return item;
+    });
+    if (changed) {
+      next = { ...(next ?? record), items };
+    }
+  }
+  return (next ?? value) as Result;
+}
+
 export async function runIdempotentWrite<
   Input extends { readonly key: string },
   Result,
@@ -208,7 +321,11 @@ export async function runIdempotentWrite<
         priorReceipt.op === operation && priorReceipt.input_hash === inputHash,
         "write key already used with different input",
       );
-      return { result: JSON.parse(priorReceipt.result_json) as Result };
+      return {
+        result: normalizeReceiptResult(
+          JSON.parse(priorReceipt.result_json) as Result,
+        ),
+      };
     }
 
     const result = apply(tx, input);
@@ -224,18 +341,12 @@ export async function runIdempotentWrite<
   }).result;
 }
 
-export function ensureCheckout(
+export function ensureProject(
   sql: SqlReader,
-  checkout: CheckoutInput,
-): { project_id: string; worktree_id: string } {
+  checkout: Pick<CheckoutInput, "repo_key" | "name">,
+): string {
   const repoKey = requireText(checkout.repo_key, 256, "repo_key");
-  const worktreeKey = requireText(checkout.worktree_key, 256, "worktree_key");
   const projectName = requireText(checkout.name, 256, "checkout name");
-  const worktreeName = requireText(
-    checkout.worktree_name ?? projectName,
-    256,
-    "worktree name",
-  );
   const now = Date.now();
 
   let projectId = queryFirst<{ id: string }>(
@@ -262,6 +373,23 @@ export function ensureCheckout(
       now,
     );
   }
+
+  return projectId;
+}
+
+export function ensureCheckout(
+  sql: SqlReader,
+  checkout: CheckoutInput,
+): { project_id: string; worktree_id: string } {
+  const projectId = ensureProject(sql, checkout);
+  const worktreeKey = requireText(checkout.worktree_key, 256, "worktree_key");
+  const projectName = requireText(checkout.name, 256, "checkout name");
+  const worktreeName = requireText(
+    checkout.worktree_name ?? projectName,
+    256,
+    "worktree name",
+  );
+  const now = Date.now();
 
   let worktreeId = queryFirst<{ id: string }>(
     sql,
@@ -296,6 +424,7 @@ export function ensureCheckout(
 export function resolveScope(sql: SqlReader, input: ScopeInput): ResolvedScope {
   const hasWorktreeFilter = Boolean(input.worktree_id || input.worktree_key);
   const hasProjectFilter = Boolean(input.project_id || input.repo_key);
+  const unassignedOnly = input.unassigned_only === true;
   const kind =
     input.scope ??
     (hasWorktreeFilter ? "worktree" : hasProjectFilter ? "project" : "all");
@@ -305,6 +434,26 @@ export function resolveScope(sql: SqlReader, input: ScopeInput): ResolvedScope {
       !(input.worktree_id && input.worktree_key),
     "conflicting scope identifiers",
   );
+  assertCondition(
+    !unassignedOnly || (kind !== "worktree" && kind !== "global"),
+    "unassigned_only cannot be used with worktree or global scope",
+  );
+
+  if (kind === "global") {
+    assertCondition(
+      !hasProjectFilter && !hasWorktreeFilter,
+      "scope 'global' cannot include filters",
+    );
+    return {
+      kind,
+      unassignedOnly: false,
+      project: null,
+      worktree: null,
+      empty: false,
+      args: [],
+      where: (tableAlias: string) => ` AND ${tableAlias}.project_id IS NULL`,
+    };
+  }
 
   if (kind === "all") {
     assertCondition(
@@ -313,11 +462,13 @@ export function resolveScope(sql: SqlReader, input: ScopeInput): ResolvedScope {
     );
     return {
       kind,
+      unassignedOnly,
       project: null,
       worktree: null,
       empty: false,
       args: [],
-      where: () => "",
+      where: (tableAlias: string) =>
+        unassignedOnly ? ` AND ${tableAlias}.worktree_id IS NULL` : "",
     };
   }
 
@@ -391,20 +542,26 @@ export function resolveScope(sql: SqlReader, input: ScopeInput): ResolvedScope {
 
   return {
     kind,
+    unassignedOnly,
     project,
     worktree,
     empty,
     args,
     where: (tableAlias: string) =>
       kind === "project"
-        ? ` AND ${tableAlias}.project_id=?`
+        ? unassignedOnly
+          ? ` AND ${tableAlias}.project_id=? AND ${tableAlias}.worktree_id IS NULL`
+          : ` AND ${tableAlias}.project_id=?`
         : ` AND ${tableAlias}.project_id=? AND ${tableAlias}.worktree_id=?`,
   };
 }
 
 export function matchesScope(scope: ResolvedScope, thread: ThreadRef): boolean {
+  if (scope.kind === "global") {
+    return thread.project_id === null;
+  }
   if (scope.kind === "all") {
-    return true;
+    return !scope.unassignedOnly || thread.worktree_id === null;
   }
   if (scope.empty || !scope.project) {
     return false;
@@ -415,7 +572,7 @@ export function matchesScope(scope: ResolvedScope, thread: ThreadRef): boolean {
   if (scope.kind === "worktree") {
     return Boolean(scope.worktree && thread.worktree_id === scope.worktree.id);
   }
-  return true;
+  return !scope.unassignedOnly || thread.worktree_id === null;
 }
 
 export function insertMessage(
@@ -455,6 +612,7 @@ export function insertMessage(
 
 export const THREAD_SELECT_SQL = `SELECT t.id,t.project_id,t.worktree_id,t.title,t.status,t.author_kind,t.author_label,
   t.seen_seq,t.last_seq,t.content_seq,t.origin_thread_id,t.created_at,
+  COALESCE((SELECT json_group_array(tag) FROM (SELECT tt.tag FROM thread_tags tt WHERE tt.thread_id=t.id ORDER BY tt.tag ASC)), '[]') AS tags_json,
   (t.unread_override=1 OR EXISTS(SELECT 1 FROM changes c WHERE c.thread_id=t.id AND c.seq>t.seen_seq AND (
     c.kind='delivery.completed' OR (c.kind='thread.created' AND t.author_kind='agent')
     OR (c.kind='message.created' AND EXISTS(SELECT 1 FROM messages m WHERE m.id=c.record_id AND m.author_kind='agent'))))) AS unread,
@@ -465,6 +623,7 @@ export const THREAD_SELECT_SQL = `SELECT t.id,t.project_id,t.worktree_id,t.title
 
 export function mapThreadRow(row: SqlRow): ThreadSummary {
   const {
+    tags_json: tagsJson,
     unread,
     unsent,
     delivery_id: deliveryId,
@@ -487,6 +646,8 @@ export function mapThreadRow(row: SqlRow): ThreadSummary {
 
   return {
     ...baseFields,
+    tags:
+      typeof tagsJson === "string" ? (JSON.parse(tagsJson) as string[]) : [],
     unread: unread === 1,
     unsent: unsent === 1,
     delivery,

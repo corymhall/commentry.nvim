@@ -42,24 +42,28 @@ automatic matching.
 
 INBOX                                             *commentry.inbox*
 
-:Commentry comment
+:Commentry comment [worktree|unassigned|global] [#tag...]
     Comment on the current line. Use a command range to capture multiple
-    lines. Ctrl-s or normal-mode Enter saves a draft. Normal-mode Esc, q, or
-    Ctrl-c cancels. Insert-mode Esc returns to normal mode.
+    lines, and optional destination scope or #tag arguments. Ctrl-s or
+    normal-mode Enter saves a draft. Normal-mode Esc, q, or Ctrl-c cancels.
+    Insert-mode Esc returns to normal mode.
 
 :Commentry capture-text [register]
     Comment on copied text. The default is the unnamed register. Use + for
     the system clipboard when a clipboard provider is available.
 
-:Commentry new-thread
-    Start a project conversation without captured text. Inside the inbox, n
-    starts a new conversation. Ctrl-s or normal-mode Enter saves; Ctrl-d
-    saves and sends directly.
+:Commentry new-thread [worktree|unassigned|global] [#tag...]
+    Start a conversation without captured text, optionally targeting a scope
+    and #tags. Inside the inbox, n starts a new conversation inheriting the
+    active view's scope and tag. Ctrl-s or normal-mode Enter saves; Ctrl-d
+    saves and sends directly; Ctrl-p cycles destination scope.
 
-:Commentry inbox [project|unread|read|open|resolved|queued]
-    Open the worktree inbox (or the whole repository with project). The
+:Commentry inbox [worktree|project|unassigned|global|all] [unread|read|open|resolved|queued] [#tag]
+    Open the worktree inbox, project (all worktrees), unassigned (project
+    backlog), global (no project), or all scopes, optionally combined with a
+    status filter and a #tag view (a lone #tag defaults to all scope). The
     default view excludes resolved threads. :Commentry inbox THREAD_ID opens a
-    specific thread in repository scope.
+    specific thread across all scopes.
 
 New comments start as drafts until sent. In the inbox, ge edits a draft and gd
 discards it after confirmation. Saving a draft does not send it. Press s to
@@ -81,7 +85,11 @@ Inbox keys:
     m          Choose queue or steer send mode.
     x          Resolve or reopen a thread.
     u          Toggle read or unread state.
-    f          Choose a filter.
+    f          Choose a status filter.
+    v          Switch inbox scope (worktree, unassigned, project, global, all).
+    t          Filter threads by tag.
+    T          Edit tags on the selected thread.
+    M          Move the selected thread to another scope.
     /, g/      Search from the list or any panel.
     gz         Maximize or restore the current panel.
     gy         Copy a thread reference.

@@ -100,21 +100,35 @@ function M.setup()
       return
     end
     if #scope == 36 and scope:match("^[%x%-]+$") then
-      require("commentry.inbox").open(nil, { thread = scope, whole = true })
+      require("commentry.inbox").open(nil, { thread = scope, scope_mode = "all", whole = true })
       return
     end
-    if scope == "project" then
-      require("commentry.inbox").open(nil, { whole = true })
+    if vim.tbl_contains({ "", "unread", "read", "open", "resolved", "queued" }, scope) then
+      require("commentry.inbox").open(scope)
       return
     end
-    if not vim.tbl_contains({ "", "unread", "read", "open", "resolved", "queued" }, scope) then
-      Util.error("Use :Commentry inbox [project|unread|read|open|resolved|queued]")
+    local parsed, err = require("commentry.inbox.organize").parse_inbox_args(scope)
+    if not parsed then
+      Util.error(err)
       return
     end
-    require("commentry.inbox").open(scope)
+    require("commentry.inbox").open(parsed.filter, {
+      scope_mode = parsed.scope_mode,
+      tag = parsed.tag,
+      whole = parsed.scope_mode == "project",
+    })
   end)
-  M.register("comment", function(args)
-    require("commentry.inbox").comment(args)
+  M.register("comment", function(args, extra)
+    if not extra or extra == "" then
+      require("commentry.inbox").comment(args)
+      return
+    end
+    local target, err = require("commentry.inbox.organize").parse_capture_args(extra)
+    if not target then
+      Util.error(err)
+      return
+    end
+    require("commentry.inbox").comment(args, target)
   end)
   M.register("edit", function()
     require("commentry.inbox").edit()
@@ -122,8 +136,17 @@ function M.setup()
   M.register("capture-text", function(_, register)
     require("commentry.inbox").capture_text(register)
   end)
-  M.register("new-thread", function()
-    require("commentry.inbox").new_thread()
+  M.register("new-thread", function(_, extra)
+    if not extra or extra == "" then
+      require("commentry.inbox").new_thread()
+      return
+    end
+    local target, err = require("commentry.inbox.organize").parse_capture_args(extra)
+    if not target then
+      Util.error(err)
+      return
+    end
+    require("commentry.inbox").new_thread(nil, nil, nil, target)
   end)
   M.register("open", function(_, args)
     if not Config.diffview.enabled then

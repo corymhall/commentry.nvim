@@ -41,19 +41,24 @@ app management only, so Pi and Neovim still need `executor login` above.
 
 In your checkout, open the worktree inbox with `:Commentry inbox`. The first
 save auto-provisions the project and worktree. Use `:Commentry inbox project`
-to view all worktrees in the repository, or `:Commentry inbox bind` to override
+to view all worktrees in the repository, `:Commentry inbox unassigned` for
+project backlog threads, `:Commentry inbox global` or `:Commentry inbox #ideas`
+for global and cross-project tag views, or `:Commentry inbox bind` to override
 the local checkout destination.
 
 ## Use the inbox
 
 Run `:Commentry comment` on a line, or select a range and run the command. Save
 a draft with `Ctrl-s`. Open `:Commentry inbox` to read, edit drafts, reply, or
-send threads. Press `?` inside the inbox for all keys.
+send threads. Inside the inbox, press `v` to switch scope, `t` to filter by
+tag, `T` to edit tags, and `M` to move a thread between global, project
+unassigned, and worktree scopes. Press `?` inside the inbox for all keys.
 
 Use `:Commentry capture-text +` to comment on clipboard text, or
-`:Commentry new-thread` to start a conversation without a capture (`Ctrl-d`
-saves and sends directly from the new-thread composer). Install `diffview.nvim`
-and use `:Commentry open` to comment on a diff.
+`:Commentry new-thread [unassigned|global] [#tag...]` to start a conversation
+without a capture (`Ctrl-d` saves and sends directly and `Ctrl-p` cycles scope
+from the new-thread composer). Install `diffview.nvim` and use `:Commentry open`
+to comment on a diff.
 
 For commands, keymaps, configuration, and integration details, run
 `:help commentry`.

@@ -2,6 +2,7 @@
 local Actions = require("commentry.inbox.actions")
 local Agent = require("commentry.inbox.agent")
 local Layout = require("commentry.inbox.layout")
+local Organize = require("commentry.inbox.organize")
 local Picker = require("commentry.inbox.picker")
 local Render = require("commentry.inbox.render")
 local Reply = require("commentry.inbox.reply")
@@ -179,6 +180,10 @@ local function build_mappings(view, on_close)
       end),
       "Filter inbox",
     },
+    v = { call_view(Organize.switch_scope), "Switch inbox scope" },
+    t = { call_view(Organize.filter_tag), "Filter threads by tag" },
+    T = { call_view(Organize.edit_tags), "Edit thread tags" },
+    M = { call_view(Organize.move_thread), "Move thread to another scope" },
     m = {
       choose({ "queue", "steer" }, "Send mode", function(mode)
         view.delivery_mode = mode
@@ -188,11 +193,19 @@ local function build_mappings(view, on_close)
     },
     s = {
       with_thread(function(thread)
-        if thread.foreign_worktree or not thread.project then
+        if thread.foreign_worktree then
           return Util.warn("Open the thread's worktree to deliver to its selected agent")
         end
         if not Reply.unsaved(view, nil, thread.id) then
-          Agent.send(thread.project, view.sync.scope, thread.id, view.delivery_mode, refresh_delivery)
+          local expected_scope = thread.global and "global" or thread.unassigned and "unassigned" or "worktree"
+          Agent.send(
+            thread.project or view.project,
+            view.sync.scope,
+            thread.id,
+            view.delivery_mode,
+            refresh_delivery,
+            expected_scope
+          )
         end
       end),
       "Queue, send, or resend selected thread",
@@ -262,10 +275,11 @@ function M.attach(view, on_close)
     gz = true,
     gy = true,
   }
+  local list_only = { v = true }
   vim.keymap.set("n", "/", find_thread, { buffer = view.list_buf, desc = "Find inbox conversation" })
   for _, buf in ipairs({ view.list_buf, view.source_buf, view.thread_buf }) do
     for key, mapping in pairs(mappings) do
-      if buf ~= view.thread_buf or thread_keys[key] then
+      if (buf ~= view.thread_buf or thread_keys[key]) and (buf == view.list_buf or not list_only[key]) then
         local cb = mapping[1]
         if delivery_keys[key] then
           cb = function()
@@ -273,13 +287,8 @@ function M.attach(view, on_close)
               return
             end
             local thread = Layout.selected(view)
-            local foreign = thread
-              and (
-                thread.foreign_worktree
-                or not thread.project
-                or (thread.worktree_id and thread.worktree_id ~= view.sync.worktree_id)
-              )
-            if view.whole and foreign and (key == "s" or key == "a") then
+            local foreign = thread and thread.foreign_worktree == true
+            if view.scope_mode ~= "worktree" and foreign and (key == "s" or key == "a") then
               return Util.warn("Open the thread's worktree to deliver to or inspect its selected agent")
             end
             mapping[1]()

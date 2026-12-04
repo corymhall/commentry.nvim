@@ -35,12 +35,18 @@ local function refresh_code(project, path, thread_id)
 end
 
 function M.inspect(thread)
+  local scope_label = thread.global and "Global" or thread.unassigned and "Project (unassigned)" or "Worktree"
+  local tags_label = type(thread.tags) == "table" and #thread.tags > 0 and ("#" .. table.concat(thread.tags, " #"))
+    or "None"
   local rows = {
     "Thread details",
     "",
     "ID       " .. thread.id,
-    "Project  " .. (thread.project_id or thread.project or "Unknown"),
-    "Checkout " .. (thread.project or "Different worktree"),
+    "Scope    " .. scope_label,
+    "Tags     " .. tags_label,
+    "Project  " .. (thread.project_id or thread.project or (thread.global and "Global" or "Unknown")),
+    "Checkout "
+      .. (thread.global and "Global" or thread.unassigned and "Unassigned" or (thread.project or "Different worktree")),
     "Created  "
       .. (thread.created_at or (thread.messages and thread.messages[1] and thread.messages[1].at) or "Unknown"),
     "Source   " .. (thread.source and (thread.source.path or thread.source.origin or "Copied text") or "Not loaded"),
@@ -111,13 +117,43 @@ local function create_with_guard(project, input_builder, fingerprint, key_state,
   end, { refresh = true })
 end
 
-function M.new_thread(active_view, initial, source, project)
+local function format_target_title(base, scope_mode, tags)
+  local parts = {}
+  if scope_mode == "global" then
+    parts[#parts + 1] = "global"
+  elseif scope_mode == "unassigned" then
+    parts[#parts + 1] = "unassigned"
+  end
+  if type(tags) == "table" and #tags > 0 then
+    parts[#parts + 1] = "#" .. table.concat(tags, " #")
+  end
+  return #parts > 0 and (base .. " (" .. table.concat(parts, ", ") .. ")") or base
+end
+
+function M.new_thread(active_view, initial, source, project, target)
   local view = active_view
       and not active_view.closed
       and vim.api.nvim_get_current_tabpage() == active_view.tab
       and active_view
     or nil
   project = project or (view and view.project) or Source.project()
+  local scope_mode = target and target.scope_mode
+  if not scope_mode and view then
+    if view.scope_mode == "global" or view.scope_mode == "all" then
+      scope_mode = "global"
+    elseif view.scope_mode == "unassigned" or view.scope_mode == "project" then
+      scope_mode = "unassigned"
+    end
+  end
+  scope_mode = scope_mode or "worktree"
+  local tags = target and target.tags and vim.deepcopy(target.tags)
+    or (view and type(view.tag) == "string" and view.tag ~= "" and { view.tag })
+    or {}
+
+  local function compose_title()
+    return format_target_title("New thread", scope_mode, tags)
+  end
+
   local fingerprint, key_state = Api.overrides_fingerprint(), {}
   local function dispatch(created)
     Agent.send(project, created.scope, created.id, view and view.delivery_mode or "queue", function()
@@ -126,43 +162,80 @@ function M.new_thread(active_view, initial, source, project)
       end
     end)
   end
-  return Layout.compose("New project thread", initial, function(body, finish)
-    if body ~= key_state.body then
-      key_state.body, key_state.key = body, Api.key()
-    end
-    local function build()
-      return {
-        project = project,
-        body = body,
-        draft = true,
-        source = source or { kind = "text", lines = {}, origin = "general" },
-      }
-    end
-    create_with_guard(project, build, fingerprint, key_state, function(created)
-      if created and view and not view.closed then
-        view.filter = "open"
-        Sync.refresh(view, created.id)
+  local next_scope = {
+    worktree = "unassigned",
+    unassigned = "global",
+    global = "worktree",
+  }
+  return Layout.compose(
+    compose_title(),
+    initial,
+    function(body, finish)
+      local submitted_scope = scope_mode
+      if body ~= key_state.body or submitted_scope ~= key_state.scope_mode then
+        key_state.body, key_state.scope_mode, key_state.key = body, submitted_scope, Api.key()
       end
-      finish(created)
-    end)
-  end, dispatch)
+      local function build()
+        return {
+          project = project,
+          body = body,
+          draft = true,
+          scope_mode = submitted_scope,
+          tags = #tags > 0 and tags or nil,
+          source = source or { kind = "text", lines = {}, origin = "general" },
+        }
+      end
+      create_with_guard(project, build, fingerprint, key_state, function(created)
+        if created and view and not view.closed then
+          view.filter = "open"
+          Sync.refresh(view, created.id)
+        end
+        finish(created)
+      end)
+    end,
+    dispatch,
+    {
+      footer = "Ctrl-s save / Ctrl-d send / Ctrl-p scope / Esc cancel",
+      bindings = {
+        {
+          key = "<C-p>",
+          desc = "Cycle destination scope (worktree, unassigned, global)",
+          fn = function(popup)
+            scope_mode = next_scope[scope_mode] or "worktree"
+            if popup.set_title then
+              popup.set_title(compose_title())
+            end
+            Util.info("Destination: " .. scope_mode)
+          end,
+        },
+      },
+    }
+  )
 end
 
-local function compose_capture(capture, title, on_saved)
+local function compose_capture(capture, title, on_saved, target)
+  local scope_mode = target and target.scope_mode or nil
+  local tags = target and target.tags or nil
+  local full_title = format_target_title(title, scope_mode, tags)
   local fingerprint, key_state = Api.overrides_fingerprint(), {}
-  Layout.compose(title, nil, function(body, finish)
+  Layout.compose(full_title, nil, function(body, finish)
     if body ~= key_state.body then
       key_state.body, key_state.key = body, Api.key()
     end
     local function build()
-      return vim.tbl_extend("force", capture, { body = body, draft = true })
+      return vim.tbl_extend("force", capture, {
+        body = body,
+        draft = true,
+        scope_mode = scope_mode,
+        tags = tags and #tags > 0 and tags or nil,
+      })
     end
     create_with_guard(capture.project, build, fingerprint, key_state, function(created)
       if not created then
         return finish(false)
       end
       Util.info("Saved inbox thread " .. created.id)
-      if on_saved then
+      if on_saved and (not scope_mode or scope_mode == "worktree") then
         on_saved(capture.project, capture.source.path)
       end
       finish(created)
@@ -170,7 +243,7 @@ local function compose_capture(capture, title, on_saved)
   end)
 end
 
-function M.comment(args)
+function M.comment(args, target)
   args = args or {}
   local row = vim.api.nvim_win_get_cursor(0)[1]
   local first = args.range and args.range > 0 and args.line1 or row
@@ -179,7 +252,7 @@ function M.comment(args)
   if not report(capture, err) then
     return
   end
-  compose_capture(capture, "Comment on " .. capture.source.path .. ":" .. first .. "-" .. last, refresh_code)
+  compose_capture(capture, "Comment on " .. capture.source.path .. ":" .. first .. "-" .. last, refresh_code, target)
 end
 
 function M.edit()
@@ -262,7 +335,7 @@ function M.copy_ref(view)
   end
   local text = table.concat({
     "Read this Commentry inbox thread and use it as context for my request.",
-    "Project: " .. (thread.project_id or view.sync.project_id or view.project),
+    "Project: " .. (thread.global and "Global" or thread.project_id or view.sync.project_id or view.project),
     "Thread: " .. thread.id,
     "Keep replies in the same thread.",
   }, "\n")

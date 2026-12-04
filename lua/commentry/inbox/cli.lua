@@ -114,20 +114,39 @@ function M.overrides_fingerprint()
   return ok and table.concat(lines, "\n") or ""
 end
 
-local function progress_path(checkout, scope, whole)
+local function progress_path(checkout, scope, scope_or_whole, tag)
   local dir = (scope and scope.directory) or M.directory()
   local ov = scope and scope.override
   local ck = scope and scope.checkout
+  local mode = type(scope_or_whole) == "string" and scope_or_whole or (scope_or_whole and "project" or "worktree")
+  local bucket
+  if mode == "global" then
+    bucket = "global"
+  elseif mode == "all" then
+    bucket = "all"
+  elseif mode == "unassigned" then
+    bucket = "unassigned"
+  elseif mode == "project" then
+    bucket = "whole-project"
+  else
+    bucket = (ov and ov.worktree_id) or (ck and ck.worktree_key) or ""
+  end
+  local scope_checkout = (mode == "global" or mode == "all") and "" or checkout
+  local scope_project = (mode == "global" or mode == "all") and ""
+    or (ov and ov.project_id or (ck and ck.repo_key) or "")
   local key = {
-    checkout,
-    ov and ov.project_id or (ck and ck.repo_key) or "",
-    whole and "whole-project" or (ov and ov.worktree_id) or (ck and ck.worktree_key) or "",
+    scope_checkout,
+    scope_project,
+    bucket,
   }
+  if type(tag) == "string" and tag ~= "" then
+    key[4] = tag
+  end
   return vim.fs.joinpath(dir, "progress", vim.fn.sha256(vim.json.encode(key)) .. ".json")
 end
 
-function M.progress(checkout, scope, whole)
-  local path = progress_path(checkout, scope, whole)
+function M.progress(checkout, scope, scope_or_whole, tag)
+  local path = progress_path(checkout, scope, scope_or_whole, tag)
   local stat, err, code = vim.uv.fs_stat(path)
   if not stat then
     return nil, code ~= "ENOENT" and err or nil
@@ -141,8 +160,8 @@ function M.progress(checkout, scope, whole)
   return data
 end
 
-function M.save_progress(checkout, scope, progress, whole)
-  local path = progress_path(checkout, scope, whole)
+function M.save_progress(checkout, scope, progress, scope_or_whole, tag)
+  local path = progress_path(checkout, scope, scope_or_whole, tag)
   local ok, err = pcall(vim.fn.mkdir, vim.fs.dirname(path), "p", 448)
   if not ok then
     return nil, tostring(err)

@@ -266,4 +266,51 @@ describe("inbox embedded UI", function()
       return true
     ]]))
   end)
+
+  it("renders scope headers and #tags across global, unassigned, and all views", function()
+    exec([[
+      create_thread({
+        project = vim.fn.getcwd(),
+        body = "Worktree tagged item",
+        tags = { "ideas" },
+        source = { kind = "text", origin = "general", lines = {} },
+      })
+      create_thread({
+        project = vim.fn.getcwd(),
+        body = "Unassigned backlog item",
+        scope_mode = "unassigned",
+        tags = { "backlog", "ideas" },
+        source = { kind = "text", origin = "general", lines = {} },
+      })
+      create_thread({
+        project = vim.fn.getcwd(),
+        body = "Global standalone idea",
+        scope_mode = "global",
+        tags = { "ideas" },
+        source = { kind = "text", origin = "general", lines = {} },
+      })
+      _G.view = assert(require("commentry.inbox").open("open", { scope_mode = "all", tag = "ideas" }))
+      ui_wait(function() return #view.threads == 3 and view.detail_thread ~= nil end)
+      assert(vim.wo[view.list_win].statusline:find("all / #ideas / open", 1, true) ~= nil)
+    ]])
+    local flush = bridge.screen.flushes
+    bridge:request("nvim_command", { "redraw!" }, 5000)
+    bridge:wait_until(5000, function()
+      return bridge.screen.flushes > flush
+    end)
+    local visible = {}
+    for _, window in ipairs(bridge.screen:snapshot("tagged-views").windows) do
+      for _, row in ipairs(window.rows) do
+        local text = {}
+        for _, chunk in ipairs(row) do
+          text[#text + 1] = chunk.text
+        end
+        visible[#visible + 1] = table.concat(text)
+      end
+    end
+    local screen_text = table.concat(visible, "\n")
+    assert.is_truthy(screen_text:find("#ideas", 1, true))
+    assert.is_truthy(screen_text:find("Global", 1, true))
+    assert.is_truthy(screen_text:find("Unassigned", 1, true))
+  end)
 end)

@@ -90,13 +90,13 @@ test("migration 0012 drops all v2 tables with populated rows and creates 9 STRIC
       "INSERT INTO v2_receipts VALUES ('ws1','m1','k1','h1','{}',9999999999999)",
     );
 
-    for (const file of loadMigrations((n) => n >= "0012_")) {
+    for (const file of loadMigrations((n) => n >= "0012_" && n < "0014_")) {
       db.sql.exec(file.content);
     }
 
     const tables = db.sql
       .exec<{ name: string; sql: string }>(
-        "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_executor_%' ORDER BY name",
       )
       .toArray();
     assert.deepEqual(
@@ -126,7 +126,125 @@ test("migration 0012 drops all v2 tables with populated rows and creates 9 STRIC
   }
 });
 
-test("app exposes single-owner requirements and exact 16 unversioned tools", async () => {
+test("migration 0014 allows nullable project_id, adds thread_tags, and preserves populated rows", async () => {
+  const db = database();
+  try {
+    db.sql.exec("PRAGMA foreign_keys=ON");
+    const dispatch = createAppHandler(app);
+    const runMigrate = async (files: ReturnType<typeof loadMigrations>) => {
+      const response = await dispatch(
+        new Request("https://executor.invalid/", {
+          method: "POST",
+          body: JSON.stringify({ operation: "migrate" }),
+        }),
+        {
+          ...hostContext({ app: {}, user: {} }),
+          storage: db.storage,
+          files,
+        },
+      );
+      const body = await response.json();
+      assert.equal(response.ok, true);
+      assert.equal(body.ok, true, JSON.stringify(body));
+    };
+
+    await runMigrate(loadMigrations((n) => n < "0014_"));
+    db.sql.exec("INSERT INTO projects VALUES ('p1','rk1','alpha',100)");
+    db.sql.exec("INSERT INTO worktrees VALUES ('w1','p1','wk1','main',100)");
+    db.sql.exec(
+      "INSERT INTO threads VALUES ('t1','p1','w1','Root','open','human',NULL,0,0,5,5,NULL,100)",
+    );
+    db.sql.exec(
+      "INSERT INTO threads VALUES ('t2','p1','w1','Child','open','human',NULL,0,0,6,6,'t1',101)",
+    );
+    db.sql.exec(
+      "INSERT INTO messages VALUES ('m1','t1',1,'human',NULL,'hi',NULL,NULL,100,NULL)",
+    );
+    db.sql.exec(
+      "INSERT INTO messages VALUES ('m2','t1',2,'agent','pi','yo','m1','d1',101,NULL)",
+    );
+    db.sql.exec("INSERT INTO blobs VALUES ('dig1','text','hello')");
+    db.sql.exec(
+      "INSERT INTO captures VALUES ('c1','t1','text','lbl','text/plain','dig1',NULL,NULL,NULL,NULL,NULL,3,100)",
+    );
+    db.sql.exec(
+      "INSERT INTO deliveries VALUES ('d1','t1','m1','hi','queue','completed',1,'s1','m2',2,4,2)",
+    );
+    db.sql.exec(
+      "INSERT INTO changes(seq,project_id,worktree_id,thread_id,kind,record_id,at) VALUES (10,'p1','w1','t1','thread.created','t1',100)",
+    );
+
+    await runMigrate(loadMigrations());
+
+    assert.deepEqual(db.sql.exec("PRAGMA foreign_key_check").toArray(), []);
+    assert.deepEqual(
+      db.sql
+        .exec(
+          "SELECT name FROM sqlite_master WHERE type='table' AND sql LIKE '%_new%'",
+        )
+        .toArray(),
+      [],
+    );
+
+    const tables = db.sql
+      .exec<{ name: string; sql: string }>(
+        "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_executor_%' ORDER BY name",
+      )
+      .toArray();
+    assert.deepEqual(
+      tables.map((t) => t.name),
+      [
+        "blobs",
+        "captures",
+        "changes",
+        "deliveries",
+        "messages",
+        "projects",
+        "receipts",
+        "thread_tags",
+        "threads",
+        "worktrees",
+      ],
+    );
+    for (const table of tables) {
+      assert.match(table.sql, /\bSTRICT\b/);
+    }
+
+    const child = db.sql
+      .exec<{ origin_thread_id: string }>(
+        "SELECT origin_thread_id FROM threads WHERE id='t2'",
+      )
+      .one();
+    assert.equal(child.origin_thread_id, "t1");
+    const reply = db.sql
+      .exec<{ reply_to_id: string }>(
+        "SELECT reply_to_id FROM messages WHERE id='m2'",
+      )
+      .one();
+    assert.equal(reply.reply_to_id, "m1");
+    const seqRow = db.sql
+      .exec<{ seq: number }>(
+        "SELECT seq FROM sqlite_sequence WHERE name='changes'",
+      )
+      .one();
+    assert.equal(seqRow.seq, 10);
+
+    // Global thread (project_id NULL) succeeds; (NULL, worktree_id) violates CHECK.
+    db.sql.exec(
+      "INSERT INTO threads(id,project_id,worktree_id,title,status,author_kind,created_at) VALUES ('tg',NULL,NULL,'Global','open','human',200)",
+    );
+    db.sql.exec("INSERT INTO thread_tags VALUES ('tg','ideas')");
+    assert.throws(() => {
+      db.sql.exec(
+        "INSERT INTO threads(id,project_id,worktree_id,title,status,author_kind,created_at) VALUES ('bad',NULL,'w1','Bad','open','human',200)",
+      );
+    });
+  } finally {
+    db.close();
+  }
+});
+
+test("app exposes single-owner requirements and exact 17 unversioned tools", async () => {
   const h = await setupHarness();
   try {
     const reqs = await h.invoke({ operation: "requirements" });
@@ -156,6 +274,7 @@ test("app exposes single-owner requirements and exact 16 unversioned tools", asy
       "threads.create",
       "threads.discard_draft",
       "threads.edit_draft",
+      "threads.organize",
       "threads.read_state",
       "threads.reply",
       "threads.resolve",
@@ -198,6 +317,10 @@ test("app exposes single-owner requirements and exact 16 unversioned tools", asy
       "snapshot",
     ]);
     assert.deepEqual(byName.get("threads.create")?.outputSchema?.required, [
+      "cursor",
+    ]);
+    assert.deepEqual(byName.get("threads.organize")?.outputSchema?.required, [
+      "thread",
       "cursor",
     ]);
     assert.deepEqual(byName.get("deliveries.get")?.outputSchema?.required, [
@@ -1816,6 +1939,391 @@ test("per-thread capture byte cap enforces 4 MiB limit across existing and incom
     const finalRead = await h.call("inbox.thread", { thread_id: tid });
     assert.equal(finalRead.captures.length, 16);
     assert.equal(finalRead.messages.length, 3);
+  } finally {
+    h.close();
+  }
+});
+
+test("global and project-unassigned scopes, tags, inbox.sync filtering, and threads.organize", async () => {
+  const h = await setupHarness();
+  try {
+    // 1. Create global threads (omitted target and explicit global: true) and tagged threads.
+    const g1 = await h.call("threads.create", {
+      key: "global-1",
+      title: "Cross-cutting idea",
+      body: "Explore unified theme tokens",
+      tags: ["ideas", "ui", "ideas"],
+    });
+    assert.equal(g1.project_id, null);
+    assert.equal(g1.worktree_id, null);
+    assert.deepEqual(g1.thread.tags, ["ideas", "ui"]);
+
+    const g2 = await h.call("threads.create", {
+      key: "global-2",
+      global: true,
+      title: "Global todo",
+      body: "Review backup schedule",
+      tags: ["todo"],
+    });
+    assert.equal(g2.project_id, null);
+
+    // 2. Create project-unassigned thread via checkout + project_only: true (no worktree row created).
+    const pu1 = await h.call("threads.create", {
+      key: "proj-unassigned-1",
+      checkout: checkoutA1,
+      project_only: true,
+      title: "Backlog item",
+      body: "Refactor retry loop",
+      tags: ["backlog", "ideas"],
+    });
+    assert.ok(pu1.project_id);
+    assert.equal(pu1.worktree_id, null);
+    assert.deepEqual(pu1.thread.tags, ["backlog", "ideas"]);
+
+    const beforeWorktreeSync = await h.call("inbox.sync", {
+      scope: "project",
+      repo_key: checkoutA1.repo_key,
+    });
+    assert.deepEqual(beforeWorktreeSync.worktrees, []);
+
+    // 3. Create worktree thread in A1 and batch with mixed global/project_only/tags.
+    const wt1 = await h.call("threads.create", {
+      key: "wt-1",
+      checkout: checkoutA1,
+      title: "Worktree bug",
+      body: "Fix timeout",
+      tags: ["bug"],
+    });
+    assert.equal(wt1.project_id, pu1.project_id);
+    assert.ok(wt1.worktree_id);
+
+    const batch = await h.call("threads.create", {
+      key: "batch-mixed",
+      checkout: checkoutA1,
+      project_only: true,
+      tags: ["backlog"],
+      items: [
+        { item_key: "a", title: "Inherited unassigned", body: "Item A" },
+        {
+          item_key: "b",
+          global: true,
+          title: "Explicit global",
+          body: "Item B",
+          tags: ["feedback"],
+        },
+      ],
+    });
+    assert.equal(batch.items[0].project_id, pu1.project_id);
+    assert.equal(batch.items[0].worktree_id, null);
+    assert.deepEqual(batch.items[0].thread.tags, ["backlog"]);
+    assert.equal(batch.items[1].project_id, null);
+    assert.equal(batch.items[1].worktree_id, null);
+    assert.deepEqual(batch.items[1].thread.tags, ["feedback"]);
+
+    // Reject invalid tags or conflicting target flags.
+    await assert.rejects(
+      h.call("threads.create", {
+        key: "bad-tag",
+        title: "Bad tag",
+        tags: ["NotValid"],
+      }),
+      /invalid tag/,
+    );
+    await assert.rejects(
+      h.call("threads.create", {
+        key: "bad-proj-only",
+        project_id: pu1.project_id,
+        project_only: true,
+        title: "Bad",
+      }),
+      /project_only requires checkout/,
+    );
+    await assert.rejects(
+      h.call("threads.create", {
+        key: "bad-global-combo",
+        global: true,
+        checkout: checkoutA1,
+        title: "Bad",
+      }),
+      /global cannot be combined/,
+    );
+
+    // 4. Sync scope & tag filtering + returned tags/worktrees metadata.
+    const globalSync = await h.call("inbox.sync", { scope: "global" });
+    assert.deepEqual(
+      globalSync.threads.map((t: { id: string }) => t.id).sort(),
+      [batch.items[1].thread.id, g1.thread.id, g2.thread.id].sort(),
+    );
+    assert.deepEqual(globalSync.tags, ["feedback", "ideas", "todo", "ui"]);
+
+    const unassignedSync = await h.call("inbox.sync", {
+      scope: "project",
+      repo_key: checkoutA1.repo_key,
+      worktree_key: checkoutA1.worktree_key,
+      unassigned_only: true,
+    });
+    assert.equal(unassignedSync.worktree.id, wt1.worktree_id);
+    assert.equal(unassignedSync.worktrees.length, 1);
+    assert.deepEqual(
+      unassignedSync.threads.map((t: { id: string }) => t.id).sort(),
+      [batch.items[0].thread.id, pu1.thread.id].sort(),
+    );
+    assert.deepEqual(unassignedSync.tags, ["backlog", "ideas"]);
+
+    const wtSync = await h.call("inbox.sync", {
+      repo_key: checkoutA1.repo_key,
+      worktree_key: checkoutA1.worktree_key,
+    });
+    assert.deepEqual(
+      wtSync.threads.map((t: { id: string }) => t.id),
+      [wt1.thread.id],
+    );
+
+    // Multi-tag AND filtering across all scopes.
+    const ideasAll = await h.call("inbox.sync", {
+      scope: "all",
+      tag: "ideas",
+    });
+    assert.deepEqual(
+      ideasAll.threads.map((t: { id: string }) => t.id).sort(),
+      [g1.thread.id, pu1.thread.id].sort(),
+    );
+    assert.equal(ideasAll.worktrees.length, 1);
+    assert.deepEqual(ideasAll.tags, [
+      "backlog",
+      "bug",
+      "feedback",
+      "ideas",
+      "todo",
+      "ui",
+    ]);
+
+    const ideasUi = await h.call("inbox.sync", {
+      scope: "all",
+      tags: ["ideas", "ui"],
+    });
+    assert.deepEqual(
+      ideasUi.threads.map((t: { id: string }) => t.id),
+      [g1.thread.id],
+    );
+
+    // 5. Quiet-poll `after` cursor invalidation on BOTH old and new scopes when moving.
+    const oldUnassignedCursor = unassignedSync.cursor;
+    const oldA2Sync = await h.call("inbox.sync", {
+      checkout: undefined,
+      repo_key: checkoutA2.repo_key,
+      worktree_key: checkoutA2.worktree_key,
+    });
+    assert.deepEqual(oldA2Sync.threads, []);
+
+    const movedToA2 = await h.call("threads.organize", {
+      key: "move-pu1-to-a2",
+      thread_id: pu1.thread.id,
+      checkout: checkoutA2,
+      remove_tags: ["backlog"],
+      add_tags: ["in-progress"],
+    });
+    assert.equal(movedToA2.thread.project_id, pu1.project_id);
+    assert.ok(movedToA2.thread.worktree_id);
+    assert.notEqual(movedToA2.thread.worktree_id, wt1.worktree_id);
+    assert.deepEqual(movedToA2.thread.tags, ["ideas", "in-progress"]);
+
+    // Old scope (project unassigned) must NOT short-circuit to unchanged: true!
+    const unassignedAfterMove = await h.call("inbox.sync", {
+      scope: "project",
+      repo_key: checkoutA1.repo_key,
+      unassigned_only: true,
+      after: oldUnassignedCursor,
+    });
+    assert.equal(unassignedAfterMove.unchanged, false);
+    assert.deepEqual(
+      unassignedAfterMove.threads.map((t: { id: string }) => t.id),
+      [batch.items[0].thread.id],
+    );
+
+    // New scope (worktree A2) sees the moved thread.
+    const a2AfterMove = await h.call("inbox.sync", {
+      repo_key: checkoutA2.repo_key,
+      worktree_key: checkoutA2.worktree_key,
+    });
+    assert.deepEqual(
+      a2AfterMove.threads.map((t: { id: string }) => t.id),
+      [pu1.thread.id],
+    );
+
+    // Idempotent replay on threads.organize returns identical result.
+    const replayed = await h.call("threads.organize", {
+      key: "move-pu1-to-a2",
+      thread_id: pu1.thread.id,
+      checkout: checkoutA2,
+      remove_tags: ["backlog"],
+      add_tags: ["in-progress"],
+    });
+    assert.deepEqual(replayed, movedToA2);
+
+    // Move worktree thread to global and replace tags.
+    const wt1BeforeMoveCursor = (
+      await h.call("inbox.sync", {
+        repo_key: checkoutA1.repo_key,
+        worktree_key: checkoutA1.worktree_key,
+      })
+    ).cursor;
+    const globalBeforeMoveCursor = (
+      await h.call("inbox.sync", { scope: "global" })
+    ).cursor;
+
+    const movedToGlobal = await h.call("threads.organize", {
+      key: "move-wt1-global",
+      thread_id: wt1.thread.id,
+      global: true,
+      tags: ["postmortem"],
+    });
+    assert.equal(movedToGlobal.thread.project_id, null);
+    assert.equal(movedToGlobal.thread.worktree_id, null);
+    assert.deepEqual(movedToGlobal.thread.tags, ["postmortem"]);
+
+    const wt1AfterMove = await h.call("inbox.sync", {
+      repo_key: checkoutA1.repo_key,
+      worktree_key: checkoutA1.worktree_key,
+      after: wt1BeforeMoveCursor,
+    });
+    assert.equal(wt1AfterMove.unchanged, false);
+    assert.deepEqual(wt1AfterMove.threads, []);
+
+    const globalAfterMove = await h.call("inbox.sync", {
+      scope: "global",
+      after: globalBeforeMoveCursor,
+    });
+    assert.equal(globalAfterMove.unchanged, false);
+    assert.ok(
+      globalAfterMove.threads.some(
+        (t: { id: string }) => t.id === wt1.thread.id,
+      ),
+    );
+  } finally {
+    h.close();
+  }
+});
+
+test("explicit delivery works on global/unassigned threads and survives organizing into a new worktree while working", async () => {
+  const h = await setupHarness();
+  try {
+    const globalThread = await h.call("threads.create", {
+      key: "deliv-global",
+      title: "Global task",
+      body: "Create a worktree and implement feature X",
+      tags: ["todo"],
+    });
+    const unassignedThread = await h.call("threads.create", {
+      key: "deliv-unassigned",
+      checkout: checkoutA1,
+      project_only: true,
+      title: "Project backlog task",
+      body: "Spin up a worktree for feature Y",
+      tags: ["backlog"],
+    });
+    const worktreeThread = await h.call("threads.create", {
+      key: "deliv-wt",
+      checkout: checkoutA1,
+      title: "Worktree task",
+      body: "Fix local bug",
+    });
+
+    // Bulk worktree send only sends worktreeThread (never global or unassigned).
+    const bulkSend = await h.call("deliveries.send", {
+      key: "bulk-wt-only",
+      repo_key: checkoutA1.repo_key,
+      worktree_key: checkoutA1.worktree_key,
+      target_session: "agent-wt1",
+    });
+    assert.deepEqual(
+      bulkSend.items.map((i: { thread_id: string }) => i.thread_id),
+      [worktreeThread.thread.id],
+    );
+
+    // Explicit single-thread send works on global and unassigned threads.
+    const sentGlobal = await h.call("deliveries.send", {
+      key: "send-global",
+      thread_id: globalThread.thread.id,
+      target_session: "agent-global",
+    });
+    assert.equal(sentGlobal.items.length, 1);
+
+    const sentUnassigned = await h.call("deliveries.send", {
+      key: "send-unassigned",
+      thread_id: unassignedThread.thread.id,
+      target_session: "agent-a2",
+    });
+    const dItem = sentUnassigned.items[0];
+    const acked = await h.call("deliveries.ack", {
+      key: "ack-unassigned",
+      delivery_id: dItem.delivery_id,
+      generation: dItem.generation,
+    });
+    assert.equal(acked.state, "working");
+
+    // Agent creates a new git worktree and moves the thread into it while working.
+    const organized = await h.call("threads.organize", {
+      key: "agent-move-working",
+      thread_id: unassignedThread.thread.id,
+      checkout: checkoutA2,
+      remove_tags: ["backlog"],
+    });
+    assert.ok(organized.thread.worktree_id);
+    assert.equal(organized.thread.delivery.id, dItem.delivery_id);
+    assert.equal(organized.thread.delivery.state, "working");
+
+    // Delivery finishes cleanly with generation fencing intact.
+    const finished = await h.call("deliveries.finish", {
+      key: "finish-moved",
+      delivery_id: dItem.delivery_id,
+      generation: dItem.generation,
+      body: "Created worktree and implemented feature Y.",
+      harness: "pi",
+    });
+    assert.equal(finished.state, "completed");
+
+    const finalThread = await h.call("inbox.thread", {
+      thread_id: unassignedThread.thread.id,
+    });
+    assert.equal(finalThread.thread.worktree_id, organized.thread.worktree_id);
+    assert.equal(finalThread.messages.length, 2);
+  } finally {
+    h.close();
+  }
+});
+
+test("replaying an unexpired pre-0014 receipt without thread.tags passes output validation", async () => {
+  const h = await setupHarness();
+  try {
+    const first = await h.call("threads.create", {
+      key: "pre-0014-replay",
+      checkout: checkoutA1,
+      title: "Legacy receipt",
+      body: "Original body",
+    });
+    const row = h.db.sql
+      .exec<{ result_json: string }>(
+        "SELECT result_json FROM receipts WHERE key=?",
+        "pre-0014-replay",
+      )
+      .one();
+    const legacy = JSON.parse(row.result_json);
+    delete legacy.thread.tags;
+    h.db.sql.exec(
+      "UPDATE receipts SET result_json=? WHERE key=?",
+      JSON.stringify(legacy),
+      "pre-0014-replay",
+    );
+
+    const replayed = await h.call("threads.create", {
+      key: "pre-0014-replay",
+      checkout: checkoutA1,
+      title: "Legacy receipt",
+      body: "Original body",
+    });
+    assert.equal(replayed.thread.id, first.thread.id);
+    assert.deepEqual(replayed.thread.tags, []);
   } finally {
     h.close();
   }

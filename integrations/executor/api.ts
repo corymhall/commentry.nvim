@@ -33,7 +33,8 @@ function stringEnum<T extends string>(...values: T[]): Schema<T> {
 const deliveryModeOption = stringEnum("queue", "steer").optional();
 
 const scopeFields = {
-  scope: stringEnum("worktree", "project", "all").optional(),
+  scope: stringEnum("worktree", "project", "global", "all").optional(),
+  unassigned_only: boolean().optional(),
   repo_key: optionalNonEmptyString,
   worktree_key: optionalNonEmptyString,
   project_id: optionalNonEmptyString,
@@ -66,10 +67,13 @@ const captureInput = object({
 const threadItemFields = {
   body: optionalNonEmptyString,
   draft: boolean().optional(),
+  global: boolean().optional(),
+  project_only: boolean().optional(),
   checkout: checkoutInput.optional(),
   project_id: optionalNonEmptyString,
   worktree_id: optionalNonEmptyString,
   origin_thread_id: optionalNonEmptyString,
+  tags: array(nonEmptyString).optional(),
   captures: array(captureInput).optional(),
 };
 
@@ -98,6 +102,8 @@ const inputs = {
     thread_id: optionalNonEmptyString,
     known_content_seq: optionalNumber,
     include_resolved: boolean().optional(),
+    tag: optionalNonEmptyString,
+    tags: array(nonEmptyString).optional(),
   }),
   thread: object({
     thread_id: nonEmptyString,
@@ -145,6 +151,17 @@ const inputs = {
   resolve: object({
     ...threadWriteFields,
     resolved: boolean(),
+  }),
+  organize: object({
+    ...threadWriteFields,
+    global: boolean().optional(),
+    checkout: checkoutInput.optional(),
+    project_only: boolean().optional(),
+    project_id: optionalNonEmptyString,
+    worktree_id: optionalNonEmptyString,
+    tags: array(nonEmptyString).optional(),
+    add_tags: array(nonEmptyString).optional(),
+    remove_tags: array(nonEmptyString).optional(),
   }),
   send: object({
     key: nonEmptyString,
@@ -262,7 +279,7 @@ const activeDeliveryShape = jsonObject({
 
 const threadSummaryShape = jsonObject({
   id: jsonNonEmptyString,
-  project_id: jsonNonEmptyString,
+  project_id: jsonNullableString,
   worktree_id: jsonNullableString,
   title: jsonNonEmptyString,
   status: threadStatusSchema,
@@ -273,6 +290,7 @@ const threadSummaryShape = jsonObject({
   content_seq: jsonNumber,
   origin_thread_id: jsonNullableString,
   created_at: jsonNumber,
+  tags: jsonArray(jsonNonEmptyString),
   unread: jsonBoolean,
   unsent: jsonBoolean,
   delivery: jsonNullable(activeDeliveryShape),
@@ -346,7 +364,7 @@ const createdThreadFields: Record<string, JsonSchemaNode> = {
   thread: threadSummaryShape,
   message_id: jsonNullableString,
   capture_ids: jsonArray(jsonNonEmptyString),
-  project_id: jsonNonEmptyString,
+  project_id: jsonNullableString,
   worktree_id: jsonNullableString,
 };
 
@@ -388,6 +406,8 @@ const outputs = {
         project: jsonNullable(projectShape),
         worktree: jsonNullable(worktreeShape),
         projects: jsonArray(projectShape),
+        worktrees: jsonArray(worktreeShape),
+        tags: jsonArray(jsonNonEmptyString),
         threads: jsonArray(threadSummaryShape),
         next: jsonNullableString,
         changed_paths: jsonArray(jsonNonEmptyString),
@@ -457,6 +477,12 @@ const outputs = {
     }),
   ),
   resolve: jsonSchema(
+    jsonObject({
+      thread: threadSummaryShape,
+      cursor: jsonNumber,
+    }),
+  ),
+  organize: jsonSchema(
     jsonObject({
       thread: threadSummaryShape,
       cursor: jsonNumber,
@@ -546,7 +572,7 @@ export const inbox = router(
     sync: defineQuery(
       inputs.sync,
       outputs.sync,
-      "Sync worktree, project, or all threads.",
+      "Sync worktree, project, global, or all threads.",
       inboxStore.inboxSync,
     ),
     thread: defineQuery(
@@ -612,10 +638,17 @@ export const threads = router(
       "Resolve or reopen a thread.",
       threadsStore.threadsResolve,
     ),
+    organize: defineMutation(
+      inputs.organize,
+      outputs.organize,
+      "Move a thread between scopes and/or update its tags.",
+      threadsStore.threadsOrganize,
+    ),
   },
   {
     title: "Threads",
-    description: "Create, draft, reply to, read-mark, and resolve threads.",
+    description:
+      "Create, draft, reply to, read-mark, resolve, and organize threads.",
   },
 );
 

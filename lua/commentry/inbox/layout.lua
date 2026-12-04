@@ -142,13 +142,15 @@ function M.details(rows)
 end
 
 -- Async composer: save(body, finish) calls finish(result) once persisted.
-function M.compose(title, initial, save, dispatch)
+function M.compose(title, initial, save, dispatch, opts)
+  local footer = (opts and opts.footer)
+    or (dispatch and "Ctrl-s save / Ctrl-d send / Esc cancel" or "Ctrl-s save / Esc cancel")
   local popup = UI.popup({
     title = title,
     width = math.min(100, math.max(60, math.floor(vim.o.columns * 0.6))),
     height = math.max(6, math.floor(vim.o.lines * 0.35)),
     filetype = "markdown",
-    footer = dispatch and "Ctrl-s save / Ctrl-d send / Esc cancel" or "Ctrl-s save / Esc cancel",
+    footer = footer,
   })
   if not popup then
     return
@@ -193,6 +195,13 @@ function M.compose(title, initial, save, dispatch)
     vim.keymap.set({ "n", "i" }, "<C-d>", function()
       submit(true)
     end, { buffer = buf, desc = "Save and send inbox message" })
+  end
+  for _, binding in ipairs(opts and opts.bindings or {}) do
+    vim.keymap.set(binding.modes or { "n", "i" }, binding.key, function()
+      if not submitting then
+        binding.fn(popup)
+      end
+    end, { buffer = buf, desc = binding.desc })
   end
   vim.keymap.set("n", "<CR>", function()
     submit(false)

@@ -15,7 +15,7 @@ from the repository root. Use `mise run ci` for the full local gate and
   delivery progress. Commit each mutation, its change records, and its retry
   receipt in one transaction.
 - Follow [Executor and client ownership](docs/backend-architecture.md).
-- Keep the Executor backend small and single-owner: 9 tables and 16 unversioned
+- Keep the Executor backend small and single-owner: 10 tables and 17 unversioned
   tools under `commentry.{inbox,threads,deliveries}`. Do not add tables, tools,
   or multi-tenant/lease layers without an active caller in the same change.
 - Keep `commentry executor-client` as the single Executor transport across the

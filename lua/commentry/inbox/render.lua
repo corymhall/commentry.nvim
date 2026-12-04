@@ -96,15 +96,19 @@ function M.list(view)
     local source = thread.source
     local location = source and source.kind == "file" and vim.fs.basename(source.path) .. ":" .. source.first
       or source and source.origin ~= "general" and "Text"
+      or thread.global and "Global"
+      or thread.unassigned and "Unassigned"
       or "Project"
-    if not view.project and thread.project then
+    if (view.scope_mode == "all" or not view.project) and thread.project then
       location = vim.fs.basename(thread.project) .. " / " .. location
     end
+    local tags_suffix = type(thread.tags) == "table" and #thread.tags > 0 and ("  #" .. table.concat(thread.tags, " #"))
+      or ""
     local label = M.clip(status, width)
     local remaining = width - vim.fn.strdisplaywidth(label) - 3
     local metadata = { { "   " .. label, "CommentryInbox" .. group } }
     if remaining > 3 then
-      metadata[#metadata + 1] = { " / " .. M.clip(location, remaining), "CommentryInboxMuted" }
+      metadata[#metadata + 1] = { " / " .. M.clip(location .. tags_suffix, remaining), "CommentryInboxMuted" }
     end
     if thread.unread then
       M.mark(view.list_buf, index - 1, "Unread")
