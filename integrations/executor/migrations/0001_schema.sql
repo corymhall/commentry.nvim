@@ -1,39 +1,5 @@
--- Clean single-owner schema cutover.
--- Drops all retired v2_* tables without migrating history and creates 9 STRICT tables.
-
-DROP TABLE IF EXISTS v2_attempts;
-DROP TABLE IF EXISTS v2_request_anchors;
-DROP TABLE IF EXISTS v2_request_history;
-DROP TABLE IF EXISTS v2_requests;
-DROP TABLE IF EXISTS v2_comparisons;
-DROP TABLE IF EXISTS v2_message_anchors;
-DROP TABLE IF EXISTS v2_thread_anchors;
-DROP TABLE IF EXISTS v2_thread_links;
-DROP TABLE IF EXISTS v2_anchors;
-DROP TABLE IF EXISTS v2_artifact_versions;
-DROP TABLE IF EXISTS v2_content;
-DROP TABLE IF EXISTS v2_artifacts;
-DROP TABLE IF EXISTS v2_message_revisions;
-DROP TABLE IF EXISTS v2_messages;
-DROP TABLE IF EXISTS v2_unread_overrides;
-DROP TABLE IF EXISTS v2_read_positions;
-DROP TABLE IF EXISTS v2_membership_recoveries;
-DROP TABLE IF EXISTS v2_changes;
-DROP TABLE IF EXISTS v2_thread_sessions;
-DROP TABLE IF EXISTS v2_collection_threads;
-DROP TABLE IF EXISTS v2_threads;
-DROP TABLE IF EXISTS v2_sessions;
-DROP TABLE IF EXISTS v2_collections;
-DROP TABLE IF EXISTS v2_repositories;
-DROP TABLE IF EXISTS v2_runtime_targets;
-DROP TABLE IF EXISTS v2_worktrees;
-DROP TABLE IF EXISTS v2_repo_projects;
-DROP TABLE IF EXISTS v2_projects;
-DROP TABLE IF EXISTS v2_empty_claim_receipts;
-DROP TABLE IF EXISTS v2_receipts;
-DROP TABLE IF EXISTS v2_bootstraps;
-DROP TABLE IF EXISTS v2_members;
-DROP TABLE IF EXISTS v2_workspaces;
+-- Clean single-owner V2 schema: 10 STRICT tables with nullable project_id,
+-- thread_tags, and deliveries.snapshot_seq.
 
 CREATE TABLE projects (
   id TEXT PRIMARY KEY NOT NULL,
@@ -54,7 +20,7 @@ CREATE INDEX worktrees_project ON worktrees(project_id, id);
 
 CREATE TABLE threads (
   id TEXT PRIMARY KEY NOT NULL,
-  project_id TEXT NOT NULL REFERENCES projects(id),
+  project_id TEXT REFERENCES projects(id),
   worktree_id TEXT REFERENCES worktrees(id),
   title TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('draft','open','resolved','discarded')),
@@ -65,10 +31,19 @@ CREATE TABLE threads (
   last_seq INTEGER NOT NULL DEFAULT 0,
   content_seq INTEGER NOT NULL DEFAULT 0,
   origin_thread_id TEXT REFERENCES threads(id),
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  CHECK(worktree_id IS NULL OR project_id IS NOT NULL)
 ) STRICT;
 CREATE INDEX threads_project ON threads(project_id, worktree_id, id);
 CREATE INDEX threads_last_seq ON threads(last_seq DESC, id);
+CREATE INDEX threads_global ON threads(id) WHERE project_id IS NULL;
+
+CREATE TABLE thread_tags (
+  thread_id TEXT NOT NULL REFERENCES threads(id),
+  tag TEXT NOT NULL,
+  PRIMARY KEY(thread_id, tag)
+) STRICT;
+CREATE INDEX thread_tags_tag ON thread_tags(tag, thread_id);
 
 CREATE TABLE messages (
   id TEXT PRIMARY KEY NOT NULL,
@@ -124,7 +99,8 @@ CREATE TABLE deliveries (
   target_session TEXT,
   result_message_id TEXT REFERENCES messages(id),
   created_seq INTEGER NOT NULL,
-  updated_seq INTEGER NOT NULL
+  updated_seq INTEGER NOT NULL,
+  snapshot_seq INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX deliveries_thread ON deliveries(thread_id, updated_seq DESC);
 CREATE UNIQUE INDEX deliveries_one_open ON deliveries(thread_id) WHERE state IN ('queued','sent','working');
@@ -142,6 +118,7 @@ CREATE TABLE changes (
 CREATE INDEX changes_project_seq ON changes(project_id, seq);
 CREATE INDEX changes_worktree_seq ON changes(project_id, worktree_id, seq);
 CREATE INDEX changes_thread_seq ON changes(thread_id, seq);
+CREATE INDEX changes_global_seq ON changes(seq) WHERE project_id IS NULL;
 
 CREATE TABLE receipts (
   key TEXT PRIMARY KEY NOT NULL,

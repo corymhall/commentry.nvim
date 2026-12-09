@@ -103,7 +103,8 @@ run = "integrations/executor/node_modules/.bin/prettier --write 'integrations/ex
 description = "Type-check and check formatting of the Executor app"
 run = """
 integrations/executor/node_modules/.bin/prettier --check 'integrations/executor/*.{ts,json}' 'tests/executor*.ts' tests/executor_loader.mjs 'integrations/pi/*.{ts,json}' 'tests/pi*.ts' scripts/pi-smoke.mjs
-integrations/executor/node_modules/.bin/tsc --ignoreConfig --noEmit --strict --skipLibCheck --module nodenext --moduleResolution nodenext --target es2022 integrations/executor/index.ts
+integrations/executor/node_modules/.bin/tsc -p integrations/executor/tsconfig.json --noEmit
+integrations/executor/node_modules/.bin/tsc -p tests/tsconfig.executor.json --noEmit
 """
 
 

@@ -1,86 +1,79 @@
-import {
-  array,
-  boolean,
-  jsonSchema,
-  mutation,
-  number,
-  object,
-  query,
-  router,
-  string,
-  type Infer,
-  type MutationContext,
-  type QueryContext,
-  type Schema,
-} from "apps";
-import * as deliveriesStore from "./deliveries.js";
-import * as inboxStore from "./inbox.js";
-import * as threadsStore from "./threads.js";
+import { Effect, Schema } from "effect";
+import { Tool, Toolkit } from "effect/ai";
+import { SqlClient } from "effect/sql";
+import { CommentryError } from "./core.ts";
+import * as deliveriesStore from "./deliveries.ts";
+import * as inboxStore from "./inbox.ts";
+import * as threadsStore from "./threads.ts";
 
-export const requirements = {};
+const nonEmptyString = Schema.String.check(Schema.isMinLength(1));
+const optionalNonEmptyString = Schema.optionalKey(nonEmptyString);
+const optionalFinite = Schema.optionalKey(Schema.Finite);
+const optionalBoolean = Schema.optionalKey(Schema.Boolean);
 
-type AppQueryContext = QueryContext<typeof requirements>;
-type AppMutationContext = MutationContext<typeof requirements>;
-
-const nonEmptyString = string({ minLength: 1 });
-const optionalNonEmptyString = nonEmptyString.optional();
-const optionalNumber = number().optional();
-
-function stringEnum<T extends string>(...values: T[]): Schema<T> {
-  return jsonSchema({ type: "string", enum: values }) as Schema<T>;
-}
-
-const deliveryModeOption = stringEnum("queue", "steer").optional();
+const deliveryModeSchema = Schema.Literals(["queue", "steer"]);
+const deliveryModeOption = Schema.optionalKey(deliveryModeSchema);
+const scopeKindSchema = Schema.Literals([
+  "worktree",
+  "project",
+  "global",
+  "all",
+]);
 
 const scopeFields = {
-  scope: stringEnum("worktree", "project", "global", "all").optional(),
-  unassigned_only: boolean().optional(),
+  scope: Schema.optionalKey(scopeKindSchema),
+  unassigned_only: optionalBoolean,
   repo_key: optionalNonEmptyString,
   worktree_key: optionalNonEmptyString,
   project_id: optionalNonEmptyString,
   worktree_id: optionalNonEmptyString,
 };
 
-const checkoutInput = object({
+const scopeInputSchema = Schema.Struct(scopeFields);
+export type ScopeInput = typeof scopeInputSchema.Type;
+
+const checkoutInput = Schema.Struct({
   repo_key: nonEmptyString,
   worktree_key: nonEmptyString,
   name: nonEmptyString,
   worktree_name: optionalNonEmptyString,
 });
+export type CheckoutInput = typeof checkoutInput.Type;
 
-const captureInput = object({
-  kind: stringEnum("file", "diff", "text", "quote"),
+const captureKindSchema = Schema.Literals(["file", "diff", "text", "quote"]);
+const captureEncodingSchema = Schema.Literals(["text", "base64"]);
+
+const captureInput = Schema.Struct({
+  kind: captureKindSchema,
   label: nonEmptyString,
   media_type: optionalNonEmptyString,
-  encoding: stringEnum("text", "base64").optional(),
-  data: string(),
+  encoding: Schema.optionalKey(captureEncodingSchema),
+  data: Schema.String,
   path: optionalNonEmptyString,
-  first_line: optionalNumber,
-  start_offset: optionalNumber,
-  end_offset: optionalNumber,
-  provenance: jsonSchema({ type: "object" }).optional() as Schema<
-    Record<string, unknown> | undefined,
-    true
-  >,
+  first_line: optionalFinite,
+  start_offset: optionalFinite,
+  end_offset: optionalFinite,
+  provenance: Schema.optionalKey(Schema.Record(Schema.String, Schema.Unknown)),
 });
+export type CaptureInput = typeof captureInput.Type;
 
 const threadItemFields = {
   body: optionalNonEmptyString,
-  draft: boolean().optional(),
-  global: boolean().optional(),
-  project_only: boolean().optional(),
-  checkout: checkoutInput.optional(),
+  draft: optionalBoolean,
+  global: optionalBoolean,
+  project_only: optionalBoolean,
+  checkout: Schema.optionalKey(checkoutInput),
   project_id: optionalNonEmptyString,
   worktree_id: optionalNonEmptyString,
   origin_thread_id: optionalNonEmptyString,
-  tags: array(nonEmptyString).optional(),
-  captures: array(captureInput).optional(),
+  tags: Schema.optionalKey(Schema.Array(nonEmptyString)),
+  captures: Schema.optionalKey(Schema.Array(captureInput)),
 };
 
 const pageFields = {
   ...scopeFields,
-  after: optionalNumber,
-  limit: optionalNumber,
+  after: optionalFinite,
+  limit: optionalFinite,
 };
 
 const threadWriteFields = {
@@ -91,89 +84,91 @@ const threadWriteFields = {
 const deliveryGenerationFields = {
   key: nonEmptyString,
   delivery_id: nonEmptyString,
-  generation: number(),
+  generation: Schema.Finite,
 };
 
 const inputs = {
-  sync: object({
+  sync: Schema.Struct({
     ...pageFields,
-    paths_after: optionalNumber,
+    paths_after: optionalFinite,
     after_id: optionalNonEmptyString,
     thread_id: optionalNonEmptyString,
-    known_content_seq: optionalNumber,
-    include_resolved: boolean().optional(),
+    known_content_seq: optionalFinite,
+    include_resolved: optionalBoolean,
     tag: optionalNonEmptyString,
-    tags: array(nonEmptyString).optional(),
+    tags: Schema.optionalKey(Schema.Array(nonEmptyString)),
   }),
-  thread: object({
+  thread: Schema.Struct({
     thread_id: nonEmptyString,
-    snapshot: optionalNumber,
+    snapshot: optionalFinite,
   }),
-  locations: object({
+  locations: Schema.Struct({
     ...pageFields,
     path: optionalNonEmptyString,
   }),
-  changes: object({
+  changes: Schema.Struct({
     ...pageFields,
     thread_id: optionalNonEmptyString,
   }),
-  create: object({
+  create: Schema.Struct({
     key: nonEmptyString,
     agent_runtime: optionalNonEmptyString,
     title: optionalNonEmptyString,
     ...threadItemFields,
-    items: array(
-      object({
-        item_key: nonEmptyString,
-        title: nonEmptyString,
-        ...threadItemFields,
-      }),
-    ).optional(),
+    items: Schema.optionalKey(
+      Schema.Array(
+        Schema.Struct({
+          item_key: nonEmptyString,
+          title: nonEmptyString,
+          ...threadItemFields,
+        }),
+      ),
+    ),
   }),
-  edit_draft: object({
+  edit_draft: Schema.Struct({
     ...threadWriteFields,
     title: nonEmptyString,
     body: nonEmptyString,
   }),
-  discard_draft: object(threadWriteFields),
-  reply: object({
+  discard_draft: Schema.Struct(threadWriteFields),
+  reply: Schema.Struct({
     ...threadWriteFields,
     body: nonEmptyString,
     reply_to_id: optionalNonEmptyString,
     agent_runtime: optionalNonEmptyString,
-    captures: array(captureInput).optional(),
+    captures: Schema.optionalKey(Schema.Array(captureInput)),
   }),
-  read_state: object({
+  read_state: Schema.Struct({
     ...threadWriteFields,
-    seen_seq: optionalNumber,
-    unread: boolean().optional(),
+    seen_seq: optionalFinite,
+    unread: optionalBoolean,
   }),
-  resolve: object({
+  resolve: Schema.Struct({
     ...threadWriteFields,
-    resolved: boolean(),
+    resolved: Schema.Boolean,
   }),
-  organize: object({
+  organize: Schema.Struct({
     ...threadWriteFields,
-    global: boolean().optional(),
-    checkout: checkoutInput.optional(),
-    project_only: boolean().optional(),
+    global: optionalBoolean,
+    checkout: Schema.optionalKey(checkoutInput),
+    project_only: optionalBoolean,
     project_id: optionalNonEmptyString,
     worktree_id: optionalNonEmptyString,
-    tags: array(nonEmptyString).optional(),
-    add_tags: array(nonEmptyString).optional(),
-    remove_tags: array(nonEmptyString).optional(),
+    tags: Schema.optionalKey(Schema.Array(nonEmptyString)),
+    add_tags: Schema.optionalKey(Schema.Array(nonEmptyString)),
+    remove_tags: Schema.optionalKey(Schema.Array(nonEmptyString)),
   }),
-  send: object({
+  send: Schema.Struct({
     key: nonEmptyString,
     ...scopeFields,
     thread_id: optionalNonEmptyString,
-    thread_ids: array(nonEmptyString).optional(),
-    include_drafts: boolean().optional(),
+    thread_ids: Schema.optionalKey(Schema.Array(nonEmptyString)),
+    include_drafts: optionalBoolean,
     instructions: optionalNonEmptyString,
     mode: deliveryModeOption,
     target_session: optionalNonEmptyString,
   }),
-  deliver_queued: object({
+  deliver_queued: Schema.Struct({
     key: nonEmptyString,
     ...scopeFields,
     target_session: nonEmptyString,
@@ -181,518 +176,510 @@ const inputs = {
     delivery_id: optionalNonEmptyString,
     thread_id: optionalNonEmptyString,
   }),
-  cancel: object({
+  cancel: Schema.Struct({
     key: nonEmptyString,
     delivery_id: optionalNonEmptyString,
     thread_id: optionalNonEmptyString,
-    generation: optionalNumber,
-    queued_only: boolean().optional(),
+    generation: optionalFinite,
+    queued_only: optionalBoolean,
   }),
-  get: object({
+  get: Schema.Struct({
     delivery_id: nonEmptyString,
   }),
-  ack: object(deliveryGenerationFields),
-  finish: object({
+  ack: Schema.Struct(deliveryGenerationFields),
+  finish: Schema.Struct({
     ...deliveryGenerationFields,
     body: nonEmptyString,
     harness: optionalNonEmptyString,
   }),
 };
 
-export type ToolInput<Key extends keyof typeof inputs> = Infer<
-  (typeof inputs)[Key]
->;
-export type CheckoutInput = Infer<typeof checkoutInput>;
-export type CaptureInput = Infer<typeof captureInput>;
+export type ToolInput<Key extends keyof typeof inputs> =
+  (typeof inputs)[Key]["Type"];
 
-type JsonSchemaNode = Record<string, unknown>;
+const nullableString = Schema.NullOr(Schema.String);
+const nullableNumber = Schema.NullOr(Schema.Finite);
 
-const jsonNonEmptyString: JsonSchemaNode = { type: "string", minLength: 1 };
-const jsonString: JsonSchemaNode = { type: "string" };
-const jsonNullableString: JsonSchemaNode = { type: ["string", "null"] };
-const jsonNumber: JsonSchemaNode = { type: "number" };
-const jsonNullableNumber: JsonSchemaNode = { type: ["number", "null"] };
-const jsonBoolean: JsonSchemaNode = { type: "boolean" };
-const jsonNullableObject: JsonSchemaNode = { type: ["object", "null"] };
-
-function jsonEnum(values: readonly string[]): JsonSchemaNode {
-  return { type: "string", enum: [...values] };
-}
-
-function jsonArray(items: JsonSchemaNode): JsonSchemaNode {
-  return { type: "array", items };
-}
-
-function jsonNullable(shape: JsonSchemaNode): JsonSchemaNode {
-  return { anyOf: [shape, { type: "null" }] };
-}
-
-function jsonObject(
-  properties: Record<string, JsonSchemaNode>,
-  required: readonly string[] = Object.keys(properties),
-): JsonSchemaNode {
-  return {
-    type: "object",
-    properties,
-    required: [...required],
-    additionalProperties: false,
-  };
-}
-
-const authorKindSchema = jsonEnum(["human", "agent"]);
-const deliveryModeSchema = jsonEnum(["queue", "steer"]);
-const threadStatusSchema = jsonEnum(["draft", "open", "resolved"]);
-const activeDeliveryStateSchema = jsonEnum(["queued", "sent", "working"]);
-const deliveryStateSchema = jsonEnum([
+const authorKindSchema = Schema.Literals(["human", "agent"]);
+const threadStatusSchema = Schema.Literals(["draft", "open", "resolved"]);
+const activeDeliveryStateSchema = Schema.Literals([
+  "queued",
+  "sent",
+  "working",
+]);
+const deliveryStateSchema = Schema.Literals([
   "queued",
   "sent",
   "working",
   "completed",
   "canceled",
 ]);
-const dispatchDeliveryStateSchema = jsonEnum(["queued", "sent"]);
-const captureKindSchema = jsonEnum(["file", "diff", "text", "quote"]);
-const captureEncodingSchema = jsonEnum(["text", "base64"]);
+const dispatchDeliveryStateSchema = Schema.Literals(["queued", "sent"]);
 
-const projectShape = jsonObject({
-  id: jsonNonEmptyString,
-  repo_key: jsonNonEmptyString,
-  name: jsonNonEmptyString,
-  created_at: jsonNumber,
+const projectShape = Schema.Struct({
+  id: nonEmptyString,
+  repo_key: nonEmptyString,
+  name: nonEmptyString,
+  created_at: Schema.Finite,
 });
 
-const worktreeShape = jsonObject({
-  id: jsonNonEmptyString,
-  project_id: jsonNonEmptyString,
-  worktree_key: jsonNonEmptyString,
-  name: jsonNonEmptyString,
-  created_at: jsonNumber,
+const worktreeShape = Schema.Struct({
+  id: nonEmptyString,
+  project_id: nonEmptyString,
+  worktree_key: nonEmptyString,
+  name: nonEmptyString,
+  created_at: Schema.Finite,
 });
 
-const activeDeliveryShape = jsonObject({
-  id: jsonNonEmptyString,
+const activeDeliveryShape = Schema.Struct({
+  id: nonEmptyString,
   state: activeDeliveryStateSchema,
-  generation: jsonNumber,
+  generation: Schema.Finite,
   mode: deliveryModeSchema,
-  target_session: jsonNullableString,
+  target_session: nullableString,
 });
 
-const threadSummaryShape = jsonObject({
-  id: jsonNonEmptyString,
-  project_id: jsonNullableString,
-  worktree_id: jsonNullableString,
-  title: jsonNonEmptyString,
+const threadSummaryShape = Schema.Struct({
+  id: nonEmptyString,
+  project_id: nullableString,
+  worktree_id: nullableString,
+  title: nonEmptyString,
   status: threadStatusSchema,
   author_kind: authorKindSchema,
-  author_label: jsonNullableString,
-  seen_seq: jsonNumber,
-  last_seq: jsonNumber,
-  content_seq: jsonNumber,
-  origin_thread_id: jsonNullableString,
-  created_at: jsonNumber,
-  tags: jsonArray(jsonNonEmptyString),
-  unread: jsonBoolean,
-  unsent: jsonBoolean,
-  delivery: jsonNullable(activeDeliveryShape),
+  author_label: nullableString,
+  seen_seq: Schema.Finite,
+  last_seq: Schema.Finite,
+  content_seq: Schema.Finite,
+  origin_thread_id: nullableString,
+  created_at: Schema.Finite,
+  tags: Schema.Array(nonEmptyString),
+  unread: Schema.Boolean,
+  unsent: Schema.Boolean,
+  delivery: Schema.NullOr(activeDeliveryShape),
 });
 
-const messageShape = jsonObject({
-  id: jsonNonEmptyString,
-  thread_id: jsonNonEmptyString,
-  seq: jsonNumber,
+const messageShape = Schema.Struct({
+  id: nonEmptyString,
+  thread_id: nonEmptyString,
+  seq: Schema.Finite,
   author_kind: authorKindSchema,
-  author_label: jsonNullableString,
-  body: jsonNonEmptyString,
-  reply_to_id: jsonNullableString,
-  delivery_id: jsonNullableString,
-  created_at: jsonNumber,
-  edited_at: jsonNullableNumber,
+  author_label: nullableString,
+  body: nonEmptyString,
+  reply_to_id: nullableString,
+  delivery_id: nullableString,
+  created_at: Schema.Finite,
+  edited_at: nullableNumber,
 });
 
-const captureShape = jsonObject({
-  id: jsonNonEmptyString,
-  thread_id: jsonNonEmptyString,
+const captureShape = Schema.Struct({
+  id: nonEmptyString,
+  thread_id: nonEmptyString,
   kind: captureKindSchema,
-  label: jsonNonEmptyString,
-  media_type: jsonNonEmptyString,
-  digest: jsonNonEmptyString,
+  label: nonEmptyString,
+  media_type: nonEmptyString,
+  digest: nonEmptyString,
   encoding: captureEncodingSchema,
-  data: jsonString,
-  path: jsonNullableString,
-  first_line: jsonNullableNumber,
-  start_offset: jsonNullableNumber,
-  end_offset: jsonNullableNumber,
-  provenance: jsonNullableObject,
-  seq: jsonNumber,
-  created_at: jsonNumber,
+  data: Schema.String,
+  path: nullableString,
+  first_line: nullableNumber,
+  start_offset: nullableNumber,
+  end_offset: nullableNumber,
+  provenance: Schema.NullOr(Schema.Record(Schema.String, Schema.Unknown)),
+  seq: Schema.Finite,
+  created_at: Schema.Finite,
 });
 
-const prefetchedThreadShape = jsonObject({
+const prefetchedThreadShape = Schema.Struct({
   summary: threadSummaryShape,
-  messages: jsonArray(messageShape),
-  captures: jsonArray(captureShape),
+  messages: Schema.Array(messageShape),
+  captures: Schema.Array(captureShape),
 });
 
-const latestMessagePreviewShape = jsonObject({
+const latestMessagePreviewShape = Schema.Struct({
   author_kind: authorKindSchema,
-  author_label: jsonNullableString,
-  body: jsonNonEmptyString,
+  author_label: nullableString,
+  body: nonEmptyString,
 });
 
-const locationItemShape = jsonObject({
-  thread_id: jsonNonEmptyString,
-  title: jsonNonEmptyString,
+const locationItemShape = Schema.Struct({
+  thread_id: nonEmptyString,
+  title: nonEmptyString,
   status: threadStatusSchema,
-  unread: jsonBoolean,
-  unsent: jsonBoolean,
-  created_at: jsonNumber,
-  latest_message: jsonNullable(latestMessagePreviewShape),
+  unread: Schema.Boolean,
+  unsent: Schema.Boolean,
+  created_at: Schema.Finite,
+  latest_message: Schema.NullOr(latestMessagePreviewShape),
   capture: captureShape,
 });
 
-const changeRecordShape = jsonObject({
-  seq: jsonNumber,
-  project_id: jsonNullableString,
-  worktree_id: jsonNullableString,
-  thread_id: jsonNullableString,
-  kind: jsonNonEmptyString,
-  record_id: jsonNonEmptyString,
-  at: jsonNumber,
+const changeRecordShape = Schema.Struct({
+  seq: Schema.Finite,
+  project_id: nullableString,
+  worktree_id: nullableString,
+  thread_id: nullableString,
+  kind: nonEmptyString,
+  record_id: nonEmptyString,
+  at: Schema.Finite,
 });
 
-const createdThreadFields: Record<string, JsonSchemaNode> = {
+const createdThreadFields = {
   thread: threadSummaryShape,
-  message_id: jsonNullableString,
-  capture_ids: jsonArray(jsonNonEmptyString),
-  project_id: jsonNullableString,
-  worktree_id: jsonNullableString,
+  message_id: nullableString,
+  capture_ids: Schema.Array(nonEmptyString),
+  project_id: nullableString,
+  worktree_id: nullableString,
 };
 
-const batchCreatedThreadItemShape = jsonObject({
-  item_key: jsonNonEmptyString,
+const optionalCreatedThreadFields = {
+  thread: Schema.optionalKey(threadSummaryShape),
+  message_id: Schema.optionalKey(nullableString),
+  capture_ids: Schema.optionalKey(Schema.Array(nonEmptyString)),
+  project_id: Schema.optionalKey(nullableString),
+  worktree_id: Schema.optionalKey(nullableString),
+};
+
+const batchCreatedThreadItemShape = Schema.Struct({
+  item_key: nonEmptyString,
   ...createdThreadFields,
 });
 
-const deliveryDispatchItemShape = jsonObject({
-  thread_id: jsonNonEmptyString,
-  delivery_id: jsonNonEmptyString,
-  generation: jsonNumber,
+const deliveryDispatchItemShape = Schema.Struct({
+  thread_id: nonEmptyString,
+  delivery_id: nonEmptyString,
+  generation: Schema.Finite,
   state: dispatchDeliveryStateSchema,
   mode: deliveryModeSchema,
-  target_session: jsonNullableString,
+  target_session: nullableString,
 });
 
-const deliveryRecordShape = jsonObject({
-  id: jsonNonEmptyString,
-  thread_id: jsonNonEmptyString,
-  trigger_message_id: jsonNullableString,
-  instructions: jsonNonEmptyString,
+const deliveryRecordShape = Schema.Struct({
+  id: nonEmptyString,
+  thread_id: nonEmptyString,
+  trigger_message_id: nullableString,
+  instructions: nonEmptyString,
   mode: deliveryModeSchema,
   state: deliveryStateSchema,
-  generation: jsonNumber,
-  target_session: jsonNullableString,
-  result_message_id: jsonNullableString,
-  created_seq: jsonNumber,
-  updated_seq: jsonNumber,
-  snapshot_seq: jsonNumber,
+  generation: Schema.Finite,
+  target_session: nullableString,
+  result_message_id: nullableString,
+  created_seq: Schema.Finite,
+  updated_seq: Schema.Finite,
+  snapshot_seq: Schema.Finite,
 });
 
 const outputs = {
-  sync: jsonSchema(
-    jsonObject(
-      {
-        unchanged: jsonBoolean,
-        cursor: jsonNumber,
-        project: jsonNullable(projectShape),
-        worktree: jsonNullable(worktreeShape),
-        projects: jsonArray(projectShape),
-        worktrees: jsonArray(worktreeShape),
-        tags: jsonArray(jsonNonEmptyString),
-        threads: jsonArray(threadSummaryShape),
-        next: jsonNullableString,
-        changed_paths: jsonArray(jsonNonEmptyString),
-        thread: prefetchedThreadShape,
-      },
-      ["unchanged", "cursor"],
-    ),
-  ),
-  thread: jsonSchema(
-    jsonObject({
-      thread: threadSummaryShape,
-      messages: jsonArray(messageShape),
-      captures: jsonArray(captureShape),
-      snapshot: jsonNumber,
-    }),
-  ),
-  locations: jsonSchema(
-    jsonObject({
-      items: jsonArray(locationItemShape),
-      cursor: jsonNumber,
-      has_more: jsonBoolean,
-      snapshot: jsonNumber,
-    }),
-  ),
-  changes: jsonSchema(
-    jsonObject({
-      items: jsonArray(changeRecordShape),
-      cursor: jsonNumber,
-      has_more: jsonBoolean,
-    }),
-  ),
-  create: jsonSchema(
-    jsonObject(
-      {
-        ...createdThreadFields,
-        items: jsonArray(batchCreatedThreadItemShape),
-        cursor: jsonNumber,
-      },
-      ["cursor"],
-    ),
-  ),
-  edit_draft: jsonSchema(
-    jsonObject({
-      thread: threadSummaryShape,
-      message_id: jsonNonEmptyString,
-      cursor: jsonNumber,
-    }),
-  ),
-  discard_draft: jsonSchema(
-    jsonObject({
-      thread_id: jsonNonEmptyString,
-      cursor: jsonNumber,
-    }),
-  ),
-  reply: jsonSchema(
-    jsonObject({
-      message: messageShape,
-      capture_ids: jsonArray(jsonNonEmptyString),
-      thread: threadSummaryShape,
-      cursor: jsonNumber,
-    }),
-  ),
-  read_state: jsonSchema(
-    jsonObject({
-      thread: threadSummaryShape,
-      cursor: jsonNumber,
-    }),
-  ),
-  resolve: jsonSchema(
-    jsonObject({
-      thread: threadSummaryShape,
-      cursor: jsonNumber,
-    }),
-  ),
-  organize: jsonSchema(
-    jsonObject({
-      thread: threadSummaryShape,
-      cursor: jsonNumber,
-    }),
-  ),
-  send: jsonSchema(
-    jsonObject({
-      items: jsonArray(deliveryDispatchItemShape),
-      skipped_thread_ids: jsonArray(jsonNonEmptyString),
-      cursor: jsonNumber,
-    }),
-  ),
-  deliver_queued: jsonSchema(
-    jsonObject({
-      items: jsonArray(deliveryDispatchItemShape),
-      cursor: jsonNumber,
-    }),
-  ),
-  cancel: jsonSchema(
-    jsonObject({
-      delivery_id: jsonNonEmptyString,
-      thread_id: jsonNonEmptyString,
-      cursor: jsonNumber,
-    }),
-  ),
-  get: jsonSchema(
-    jsonObject({
-      delivery: deliveryRecordShape,
-      thread: threadSummaryShape,
-      messages: jsonArray(messageShape),
-      captures: jsonArray(captureShape),
-    }),
-  ),
-  ack: jsonSchema(
-    jsonObject({
-      delivery_id: jsonNonEmptyString,
-      thread_id: jsonNonEmptyString,
-      generation: jsonNumber,
-      state: jsonEnum(["working"]),
-      delivery: deliveryRecordShape,
-      thread: threadSummaryShape,
-      messages: jsonArray(messageShape),
-      captures: jsonArray(captureShape),
-      cursor: jsonNumber,
-    }),
-  ),
-  finish: jsonSchema(
-    jsonObject({
-      delivery_id: jsonNonEmptyString,
-      thread_id: jsonNonEmptyString,
-      generation: jsonNumber,
-      state: jsonEnum(["completed"]),
-      message: messageShape,
-      cursor: jsonNumber,
-    }),
-  ),
+  sync: Schema.Struct({
+    unchanged: Schema.Boolean,
+    cursor: Schema.Finite,
+    project: Schema.optionalKey(Schema.NullOr(projectShape)),
+    worktree: Schema.optionalKey(Schema.NullOr(worktreeShape)),
+    projects: Schema.optionalKey(Schema.Array(projectShape)),
+    worktrees: Schema.optionalKey(Schema.Array(worktreeShape)),
+    tags: Schema.optionalKey(Schema.Array(nonEmptyString)),
+    threads: Schema.optionalKey(Schema.Array(threadSummaryShape)),
+    next: Schema.optionalKey(nullableString),
+    changed_paths: Schema.optionalKey(Schema.Array(nonEmptyString)),
+    thread: Schema.optionalKey(prefetchedThreadShape),
+  }),
+  thread: Schema.Struct({
+    thread: threadSummaryShape,
+    messages: Schema.Array(messageShape),
+    captures: Schema.Array(captureShape),
+    snapshot: Schema.Finite,
+  }),
+  locations: Schema.Struct({
+    items: Schema.Array(locationItemShape),
+    cursor: Schema.Finite,
+    has_more: Schema.Boolean,
+    snapshot: Schema.Finite,
+  }),
+  changes: Schema.Struct({
+    items: Schema.Array(changeRecordShape),
+    cursor: Schema.Finite,
+    has_more: Schema.Boolean,
+  }),
+  create: Schema.Struct({
+    ...optionalCreatedThreadFields,
+    items: Schema.optionalKey(Schema.Array(batchCreatedThreadItemShape)),
+    cursor: Schema.Finite,
+  }),
+  edit_draft: Schema.Struct({
+    thread: threadSummaryShape,
+    message_id: nonEmptyString,
+    cursor: Schema.Finite,
+  }),
+  discard_draft: Schema.Struct({
+    thread_id: nonEmptyString,
+    cursor: Schema.Finite,
+  }),
+  reply: Schema.Struct({
+    message: messageShape,
+    capture_ids: Schema.Array(nonEmptyString),
+    thread: threadSummaryShape,
+    cursor: Schema.Finite,
+  }),
+  read_state: Schema.Struct({
+    thread: threadSummaryShape,
+    cursor: Schema.Finite,
+  }),
+  resolve: Schema.Struct({
+    thread: threadSummaryShape,
+    cursor: Schema.Finite,
+  }),
+  organize: Schema.Struct({
+    thread: threadSummaryShape,
+    cursor: Schema.Finite,
+  }),
+  send: Schema.Struct({
+    items: Schema.Array(deliveryDispatchItemShape),
+    skipped_thread_ids: Schema.Array(nonEmptyString),
+    cursor: Schema.Finite,
+  }),
+  deliver_queued: Schema.Struct({
+    items: Schema.Array(deliveryDispatchItemShape),
+    cursor: Schema.Finite,
+  }),
+  cancel: Schema.Struct({
+    delivery_id: nonEmptyString,
+    thread_id: nonEmptyString,
+    cursor: Schema.Finite,
+  }),
+  get: Schema.Struct({
+    delivery: deliveryRecordShape,
+    thread: threadSummaryShape,
+    messages: Schema.Array(messageShape),
+    captures: Schema.Array(captureShape),
+  }),
+  ack: Schema.Struct({
+    delivery_id: nonEmptyString,
+    thread_id: nonEmptyString,
+    generation: Schema.Finite,
+    state: Schema.Literals(["working"]),
+    delivery: deliveryRecordShape,
+    thread: threadSummaryShape,
+    messages: Schema.Array(messageShape),
+    captures: Schema.Array(captureShape),
+    cursor: Schema.Finite,
+  }),
+  finish: Schema.Struct({
+    delivery_id: nonEmptyString,
+    thread_id: nonEmptyString,
+    generation: Schema.Finite,
+    state: Schema.Literals(["completed"]),
+    message: messageShape,
+    cursor: Schema.Finite,
+  }),
 };
 
-function defineQuery<Input, Output>(
-  input: Schema<Input>,
-  output: Schema<Output>,
-  description: string,
-  handler: (sql: AppQueryContext["sql"], input: Input) => unknown,
-) {
-  return query(
-    { description, input, output },
-    async (context: AppQueryContext, args) =>
-      output.parse(handler(context.sql, args)),
-  );
-}
+const InboxSync = Tool.make("inbox.sync", {
+  description: "Sync worktree, project, global, or all threads.",
+  parameters: inputs.sync,
+  success: outputs.sync,
+  failure: CommentryError,
+})
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Strict, true);
 
-function defineMutation<Input, Output>(
-  input: Schema<Input>,
-  output: Schema<Output>,
-  description: string,
-  handler: (sql: AppMutationContext["sql"], input: Input) => Promise<unknown>,
-) {
-  return mutation(
-    { description, input, output },
-    async (context: AppMutationContext, args) =>
-      output.parse(await handler(context.sql, args)),
-  );
-}
+const InboxThread = Tool.make("inbox.thread", {
+  description: "Read one thread, messages, and captures.",
+  parameters: inputs.thread,
+  success: outputs.thread,
+  failure: CommentryError,
+})
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Strict, true);
 
-export const inbox = router(
-  {
-    sync: defineQuery(
-      inputs.sync,
-      outputs.sync,
-      "Sync worktree, project, global, or all threads.",
-      inboxStore.inboxSync,
-    ),
-    thread: defineQuery(
-      inputs.thread,
-      outputs.thread,
-      "Read one thread, messages, and captures.",
-      inboxStore.inboxThread,
-    ),
-    locations: defineQuery(
-      inputs.locations,
-      outputs.locations,
-      "Read file-backed captures in scope.",
-      inboxStore.inboxLocations,
-    ),
-    changes: defineQuery(
-      inputs.changes,
-      outputs.changes,
-      "Page committed changes after cursor.",
-      inboxStore.inboxChanges,
-    ),
-  },
-  {
-    title: "Inbox",
-    description: "Read worktree, project, and cross-project inbox state.",
-  },
+const InboxLocations = Tool.make("inbox.locations", {
+  description: "Read file-backed captures in scope.",
+  parameters: inputs.locations,
+  success: outputs.locations,
+  failure: CommentryError,
+})
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Strict, true);
+
+const InboxChanges = Tool.make("inbox.changes", {
+  description: "Page committed changes after cursor.",
+  parameters: inputs.changes,
+  success: outputs.changes,
+  failure: CommentryError,
+})
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Strict, true);
+
+const ThreadsCreate = Tool.make("threads.create", {
+  description: "Create one or up to 25 threads.",
+  parameters: inputs.create,
+  success: outputs.create,
+  failure: CommentryError,
+})
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.Strict, true);
+
+const ThreadsEditDraft = Tool.make("threads.edit_draft", {
+  description: "Update title and opening message of a draft.",
+  parameters: inputs.edit_draft,
+  success: outputs.edit_draft,
+  failure: CommentryError,
+})
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.Strict, true);
+
+const ThreadsDiscardDraft = Tool.make("threads.discard_draft", {
+  description: "Discard a draft thread.",
+  parameters: inputs.discard_draft,
+  success: outputs.discard_draft,
+  failure: CommentryError,
+})
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.Strict, true);
+
+const ThreadsReply = Tool.make("threads.reply", {
+  description: "Append a message and optional captures.",
+  parameters: inputs.reply,
+  success: outputs.reply,
+  failure: CommentryError,
+})
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.Strict, true);
+
+const ThreadsReadState = Tool.make("threads.read_state", {
+  description: "Advance seen_seq or toggle unread.",
+  parameters: inputs.read_state,
+  success: outputs.read_state,
+  failure: CommentryError,
+})
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.Strict, true);
+
+const ThreadsResolve = Tool.make("threads.resolve", {
+  description: "Resolve or reopen a thread.",
+  parameters: inputs.resolve,
+  success: outputs.resolve,
+  failure: CommentryError,
+})
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.Strict, true);
+
+const ThreadsOrganize = Tool.make("threads.organize", {
+  description: "Move a thread between scopes and/or update its tags.",
+  parameters: inputs.organize,
+  success: outputs.organize,
+  failure: CommentryError,
+})
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.Strict, true);
+
+const DeliveriesSend = Tool.make("deliveries.send", {
+  description: "Queue or send deliveries.",
+  parameters: inputs.send,
+  success: outputs.send,
+  failure: CommentryError,
+})
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.Strict, true);
+
+const DeliveriesDeliverQueued = Tool.make("deliveries.deliver_queued", {
+  description: "Mark queued deliveries sent.",
+  parameters: inputs.deliver_queued,
+  success: outputs.deliver_queued,
+  failure: CommentryError,
+})
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.Strict, true);
+
+const DeliveriesCancel = Tool.make("deliveries.cancel", {
+  description: "Cancel an open delivery.",
+  parameters: inputs.cancel,
+  success: outputs.cancel,
+  failure: CommentryError,
+})
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.Strict, true);
+
+const DeliveriesGet = Tool.make("deliveries.get", {
+  description: "Fetch delivery with pinned messages and captures.",
+  parameters: inputs.get,
+  success: outputs.get,
+  failure: CommentryError,
+})
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Strict, true);
+
+const DeliveriesAck = Tool.make("deliveries.ack", {
+  description:
+    "Acknowledge an active delivery generation and return pinned messages and captures.",
+  parameters: inputs.ack,
+  success: outputs.ack,
+  failure: CommentryError,
+})
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.Strict, true);
+
+const DeliveriesFinish = Tool.make("deliveries.finish", {
+  description: "Save agent answer and complete delivery.",
+  parameters: inputs.finish,
+  success: outputs.finish,
+  failure: CommentryError,
+})
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.Strict, true);
+
+export const CommentryTools = Toolkit.make(
+  InboxSync,
+  InboxThread,
+  InboxLocations,
+  InboxChanges,
+  ThreadsCreate,
+  ThreadsEditDraft,
+  ThreadsDiscardDraft,
+  ThreadsReply,
+  ThreadsReadState,
+  ThreadsResolve,
+  ThreadsOrganize,
+  DeliveriesSend,
+  DeliveriesDeliverQueued,
+  DeliveriesCancel,
+  DeliveriesGet,
+  DeliveriesAck,
+  DeliveriesFinish,
 );
 
-export const threads = router(
-  {
-    create: defineMutation(
-      inputs.create,
-      outputs.create,
-      "Create one or up to 25 threads.",
-      threadsStore.threadsCreate,
-    ),
-    edit_draft: defineMutation(
-      inputs.edit_draft,
-      outputs.edit_draft,
-      "Update title and opening message of a draft.",
-      threadsStore.threadsEditDraft,
-    ),
-    discard_draft: defineMutation(
-      inputs.discard_draft,
-      outputs.discard_draft,
-      "Discard a draft thread.",
-      threadsStore.threadsDiscardDraft,
-    ),
-    reply: defineMutation(
-      inputs.reply,
-      outputs.reply,
-      "Append a message and optional captures.",
-      threadsStore.threadsReply,
-    ),
-    read_state: defineMutation(
-      inputs.read_state,
-      outputs.read_state,
-      "Advance seen_seq or toggle unread.",
-      threadsStore.threadsReadState,
-    ),
-    resolve: defineMutation(
-      inputs.resolve,
-      outputs.resolve,
-      "Resolve or reopen a thread.",
-      threadsStore.threadsResolve,
-    ),
-    organize: defineMutation(
-      inputs.organize,
-      outputs.organize,
-      "Move a thread between scopes and/or update its tags.",
-      threadsStore.threadsOrganize,
-    ),
-  },
-  {
-    title: "Threads",
-    description:
-      "Create, draft, reply to, read-mark, resolve, and organize threads.",
-  },
-);
-
-export const deliveries = router(
-  {
-    send: defineMutation(
-      inputs.send,
-      outputs.send,
-      "Queue or send deliveries.",
-      deliveriesStore.deliveriesSend,
-    ),
-    deliver_queued: defineMutation(
-      inputs.deliver_queued,
-      outputs.deliver_queued,
-      "Mark queued deliveries sent.",
-      deliveriesStore.deliveriesDeliverQueued,
-    ),
-    cancel: defineMutation(
-      inputs.cancel,
-      outputs.cancel,
-      "Cancel an open delivery.",
-      deliveriesStore.deliveriesCancel,
-    ),
-    get: defineQuery(
-      inputs.get,
-      outputs.get,
-      "Fetch delivery with pinned messages and captures.",
-      deliveriesStore.deliveriesGet,
-    ),
-    ack: defineMutation(
-      inputs.ack,
-      outputs.ack,
-      "Acknowledge an active delivery generation and return pinned messages and captures.",
-      deliveriesStore.deliveriesAck,
-    ),
-    finish: defineMutation(
-      inputs.finish,
-      outputs.finish,
-      "Save agent answer and complete delivery.",
-      deliveriesStore.deliveriesFinish,
-    ),
-  },
-  {
-    title: "Deliveries",
-    description: "Queue, send, cancel, pick up, ack, and complete deliveries.",
-  },
+export const CommentryToolsLive = CommentryTools.toLayer(
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    return {
+      "inbox.sync": (args) => inboxStore.inboxSync(sql, args),
+      "inbox.thread": (args) => inboxStore.inboxThread(sql, args),
+      "inbox.locations": (args) => inboxStore.inboxLocations(sql, args),
+      "inbox.changes": (args) => inboxStore.inboxChanges(sql, args),
+      "threads.create": (args) => threadsStore.threadsCreate(sql, args),
+      "threads.edit_draft": (args) => threadsStore.threadsEditDraft(sql, args),
+      "threads.discard_draft": (args) =>
+        threadsStore.threadsDiscardDraft(sql, args),
+      "threads.reply": (args) => threadsStore.threadsReply(sql, args),
+      "threads.read_state": (args) => threadsStore.threadsReadState(sql, args),
+      "threads.resolve": (args) => threadsStore.threadsResolve(sql, args),
+      "threads.organize": (args) => threadsStore.threadsOrganize(sql, args),
+      "deliveries.send": (args) => deliveriesStore.deliveriesSend(sql, args),
+      "deliveries.deliver_queued": (args) =>
+        deliveriesStore.deliveriesDeliverQueued(sql, args),
+      "deliveries.cancel": (args) =>
+        deliveriesStore.deliveriesCancel(sql, args),
+      "deliveries.get": (args) => deliveriesStore.deliveriesGet(sql, args),
+      "deliveries.ack": (args) => deliveriesStore.deliveriesAck(sql, args),
+      "deliveries.finish": (args) =>
+        deliveriesStore.deliveriesFinish(sql, args),
+    };
+  }),
 );

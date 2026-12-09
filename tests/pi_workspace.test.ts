@@ -518,7 +518,7 @@ test("workspace.thread reads the latest coherent snapshot without poisoning Thre
 
 test("COMMENTRY_BATCH notice matches the Commentry Executor skill contract", () => {
   const skill = readFileSync(
-    "integrations/executor/skills/commentry/SKILL.md",
+    "integrations/executor/skill/commentry/SKILL.md",
     "utf8",
   );
   assert.match(batchNoticeBody, /^COMMENTRY_BATCH\n/);

@@ -7,8 +7,9 @@ durable records.
 ## Executor and the MCP contract
 
 - Single-owner authentication: rely directly on Executor's authenticated user or
-  org (`requirements = {}`). Do not maintain separate workspace, membership, or
-  RBAC layers inside the Commentry app.
+  org (private by default in Apps V2 with no `Access.declare` public paths). Do
+  not maintain separate workspace, membership, or RBAC layers inside the
+  Commentry app.
 - Compact schema and API: 10 `STRICT` SQLite tables (`projects`, `worktrees`,
   `threads`, `thread_tags`, `messages`, `blobs`, `captures`, `deliveries`,
   `changes`, `receipts`) and 17 unversioned MCP tools across three namespaces:

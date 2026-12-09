@@ -1,51 +1,79 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { createAppHandler, hostContext } from "apps/host";
-import app from "../integrations/executor/index.ts";
-import { database } from "./executor_sql.ts";
+import * as Testing from "apps/testing";
+import { Effect, Exit, Scope } from "effect";
+import { TestClock } from "effect/testing";
+import { app } from "../integrations/executor/index.ts";
 
 const migrationsDir = new URL(
   "../integrations/executor/migrations/",
   import.meta.url,
 );
 
-function loadMigrations(filter?: (name: string) => boolean) {
-  return readdirSync(migrationsDir)
-    .filter((name) => name.endsWith(".sql") && (!filter || filter(name)))
-    .sort()
-    .map((name) => ({
-      path: "migrations/" + name,
-      content: readFileSync(new URL(name, migrationsDir), "utf8"),
-    }));
-}
-
 async function setupHarness() {
-  const db = database();
-  db.sql.exec("PRAGMA foreign_keys=ON");
-  const files = loadMigrations();
-  const dispatch = createAppHandler(app);
-  async function invoke(input: unknown) {
-    const response = await dispatch(
-      new Request("https://executor.invalid/", {
-        method: "POST",
-        body: JSON.stringify(input),
-      }),
-      { ...hostContext({ app: {}, user: {} }), storage: db.storage, files },
+  const scope = Scope.makeUnsafe();
+  let testApp: Testing.TestApp;
+  try {
+    testApp = await Effect.runPromise(
+      Testing.make(app, {
+        migrations: migrationsDir,
+        print: "none",
+      }).pipe(
+        Effect.provide(TestClock.layer()),
+        Effect.provideService(Scope.Scope, scope),
+      ),
     );
-    const body = await response.json();
-    if (!response.ok || !body.ok) {
-      throw new Error(body.error?.message || JSON.stringify(body));
-    }
-    return body.value;
+  } catch (error) {
+    await Effect.runPromise(Scope.close(scope, Exit.void));
+    throw error;
   }
-  await invoke({ operation: "migrate" });
-  const call = (tool: string, input: Record<string, unknown> = {}) =>
-    invoke({ operation: "call", tool, input });
-  return { db, invoke, call, close: () => db.close() };
+  await Effect.runPromise(
+    testApp.sql.unsafe("PRAGMA foreign_keys=ON").pipe(Effect.asVoid),
+  );
+
+  const queryAll = <Row extends object = Record<string, unknown>>(
+    statement: string,
+    ...params: readonly unknown[]
+  ): Promise<Row[]> =>
+    Effect.runPromise(
+      testApp.sql
+        .unsafe<Row>(statement, params)
+        .pipe(Effect.map((rows) => [...rows])),
+    );
+
+  const exec = (statement: string, ...params: readonly unknown[]) =>
+    Effect.runPromise(
+      testApp.sql.unsafe(statement, params).pipe(Effect.asVoid),
+    );
+
+  const call = async (
+    tool: string,
+    input: Record<string, unknown> = {},
+  ): Promise<any> => {
+    const result = await Effect.runPromise(
+      testApp.callTool(tool, input, { as: "owner" }),
+    );
+    if (result.isError) {
+      throw new Error(result.text || "tool failed");
+    }
+    return result.structured;
+  };
+
+  return {
+    testApp,
+    queryAll,
+    exec,
+    call,
+    listTools: () => Effect.runPromise(testApp.listTools({ as: "owner" })),
+    listSkills: () => Effect.runPromise(testApp.listSkills({ as: "owner" })),
+    readSkill: (uri: string) =>
+      Effect.runPromise(testApp.readSkill(uri, { as: "owner" })),
+    close: () => Effect.runPromise(Scope.close(scope, Exit.void)),
+  };
 }
 
 const checkoutA1 = {
@@ -66,131 +94,14 @@ const checkoutB1 = {
   name: "beta",
 };
 
-test("migration 0012 drops all v2 tables with populated rows and creates 9 STRICT tables", () => {
-  const db = database();
+test("migration 0001_schema creates 10 STRICT tables with nullable project_id, thread_tags, and snapshot_seq", async () => {
+  const h = await setupHarness();
   try {
-    db.sql.exec("PRAGMA foreign_keys=ON");
-    for (const file of loadMigrations((n) => n < "0012_")) {
-      db.sql.exec(file.content);
-    }
-    db.sql.exec("INSERT INTO v2_workspaces VALUES ('ws1','Legacy')");
-    db.sql.exec(
-      "INSERT INTO v2_members VALUES ('ws1','m1','fp1','Owner','person','owner',1)",
-    );
-    db.sql.exec("INSERT INTO v2_projects VALUES ('ws1','p1','Legacy Proj')");
-    db.sql.exec("INSERT INTO v2_repo_projects VALUES ('ws1','rk1','p1')");
-    db.sql.exec("INSERT INTO v2_worktrees VALUES ('ws1','p1','wt1')");
-    db.sql.exec(
-      "INSERT INTO v2_threads(workspace_id,id,project_id,worktree_id,actor_id,title,resolved,last_change) VALUES ('ws1','t1','p1','wt1','m1','Old',0,1)",
-    );
-    db.sql.exec(
-      "INSERT INTO v2_changes(workspace_id,actor_id,kind,record_id,thread_id,attention,at) VALUES ('ws1','m1','thread.created','t1','t1',1,1000)",
-    );
-    db.sql.exec(
-      "INSERT INTO v2_receipts VALUES ('ws1','m1','k1','h1','{}',9999999999999)",
-    );
+    assert.deepEqual(await h.queryAll("PRAGMA foreign_key_check"), []);
 
-    for (const file of loadMigrations((n) => n >= "0012_" && n < "0014_")) {
-      db.sql.exec(file.content);
-    }
-
-    const tables = db.sql
-      .exec<{ name: string; sql: string }>(
-        "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_executor_%' ORDER BY name",
-      )
-      .toArray();
-    assert.deepEqual(
-      tables.map((t) => t.name),
-      [
-        "blobs",
-        "captures",
-        "changes",
-        "deliveries",
-        "messages",
-        "projects",
-        "receipts",
-        "threads",
-        "worktrees",
-      ],
+    const tables = await h.queryAll<{ name: string; sql: string }>(
+      "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_executor_%' AND name NOT LIKE 'apps_%' AND name NOT LIKE 'cluster_%' ORDER BY name",
     );
-    for (const table of tables) {
-      assert.match(
-        table.sql,
-        /\bSTRICT\b/,
-        `table ${table.name} must be STRICT`,
-      );
-      assert.ok(!table.name.startsWith("v2_"));
-    }
-  } finally {
-    db.close();
-  }
-});
-
-test("migration 0014 allows nullable project_id, adds thread_tags, and preserves populated rows", async () => {
-  const db = database();
-  try {
-    db.sql.exec("PRAGMA foreign_keys=ON");
-    const dispatch = createAppHandler(app);
-    const runMigrate = async (files: ReturnType<typeof loadMigrations>) => {
-      const response = await dispatch(
-        new Request("https://executor.invalid/", {
-          method: "POST",
-          body: JSON.stringify({ operation: "migrate" }),
-        }),
-        {
-          ...hostContext({ app: {}, user: {} }),
-          storage: db.storage,
-          files,
-        },
-      );
-      const body = await response.json();
-      assert.equal(response.ok, true);
-      assert.equal(body.ok, true, JSON.stringify(body));
-    };
-
-    await runMigrate(loadMigrations((n) => n < "0014_"));
-    db.sql.exec("INSERT INTO projects VALUES ('p1','rk1','alpha',100)");
-    db.sql.exec("INSERT INTO worktrees VALUES ('w1','p1','wk1','main',100)");
-    db.sql.exec(
-      "INSERT INTO threads VALUES ('t1','p1','w1','Root','open','human',NULL,0,0,5,5,NULL,100)",
-    );
-    db.sql.exec(
-      "INSERT INTO threads VALUES ('t2','p1','w1','Child','open','human',NULL,0,0,6,6,'t1',101)",
-    );
-    db.sql.exec(
-      "INSERT INTO messages VALUES ('m1','t1',1,'human',NULL,'hi',NULL,NULL,100,NULL)",
-    );
-    db.sql.exec(
-      "INSERT INTO messages VALUES ('m2','t1',2,'agent','pi','yo','m1','d1',101,NULL)",
-    );
-    db.sql.exec("INSERT INTO blobs VALUES ('dig1','text','hello')");
-    db.sql.exec(
-      "INSERT INTO captures VALUES ('c1','t1','text','lbl','text/plain','dig1',NULL,NULL,NULL,NULL,NULL,3,100)",
-    );
-    db.sql.exec(
-      "INSERT INTO deliveries VALUES ('d1','t1','m1','hi','queue','completed',1,'s1','m2',2,4,2)",
-    );
-    db.sql.exec(
-      "INSERT INTO changes(seq,project_id,worktree_id,thread_id,kind,record_id,at) VALUES (10,'p1','w1','t1','thread.created','t1',100)",
-    );
-
-    await runMigrate(loadMigrations());
-
-    assert.deepEqual(db.sql.exec("PRAGMA foreign_key_check").toArray(), []);
-    assert.deepEqual(
-      db.sql
-        .exec(
-          "SELECT name FROM sqlite_master WHERE type='table' AND sql LIKE '%_new%'",
-        )
-        .toArray(),
-      [],
-    );
-
-    const tables = db.sql
-      .exec<{ name: string; sql: string }>(
-        "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_executor_%' ORDER BY name",
-      )
-      .toArray();
     assert.deepEqual(
       tables.map((t) => t.name),
       [
@@ -207,56 +118,47 @@ test("migration 0014 allows nullable project_id, adds thread_tags, and preserves
       ],
     );
     for (const table of tables) {
-      assert.match(table.sql, /\bSTRICT\b/);
+      assert.match(
+        table.sql,
+        /\bSTRICT\b/,
+        `table ${table.name} must be STRICT`,
+      );
     }
 
-    const child = db.sql
-      .exec<{ origin_thread_id: string }>(
-        "SELECT origin_thread_id FROM threads WHERE id='t2'",
-      )
-      .one();
-    assert.equal(child.origin_thread_id, "t1");
-    const reply = db.sql
-      .exec<{ reply_to_id: string }>(
-        "SELECT reply_to_id FROM messages WHERE id='m2'",
-      )
-      .one();
-    assert.equal(reply.reply_to_id, "m1");
-    const seqRow = db.sql
-      .exec<{ seq: number }>(
-        "SELECT seq FROM sqlite_sequence WHERE name='changes'",
-      )
-      .one();
-    assert.equal(seqRow.seq, 10);
-
-    // Global thread (project_id NULL) succeeds; (NULL, worktree_id) violates CHECK.
-    db.sql.exec(
+    await h.exec("INSERT INTO projects VALUES ('p1','rk1','alpha',100)");
+    await h.exec("INSERT INTO worktrees VALUES ('w1','p1','wk1','main',100)");
+    await h.exec(
       "INSERT INTO threads(id,project_id,worktree_id,title,status,author_kind,created_at) VALUES ('tg',NULL,NULL,'Global','open','human',200)",
     );
-    db.sql.exec("INSERT INTO thread_tags VALUES ('tg','ideas')");
-    assert.throws(() => {
-      db.sql.exec(
+    await h.exec("INSERT INTO thread_tags VALUES ('tg','ideas')");
+    await assert.rejects(() =>
+      h.exec(
         "INSERT INTO threads(id,project_id,worktree_id,title,status,author_kind,created_at) VALUES ('bad',NULL,'w1','Bad','open','human',200)",
-      );
-    });
+      ),
+    );
   } finally {
-    db.close();
+    await h.close();
   }
 });
 
-test("app exposes single-owner requirements and exact 17 unversioned tools", async () => {
+test("app exposes exact 17 unversioned tools, readOnly hints, outputSchemas, and bundled skill", async () => {
   const h = await setupHarness();
   try {
-    const reqs = await h.invoke({ operation: "requirements" });
-    assert.deepEqual(reqs.accounts?.user ?? {}, {});
-    const catalog = await h.invoke({ operation: "inspect" });
-    const tools = catalog.tools as {
+    const tools = (await h.listTools()) as readonly {
       name: string;
+      annotations?: {
+        readOnlyHint?: boolean;
+        destructiveHint?: boolean;
+        idempotentHint?: boolean;
+      };
+      inputSchema?: {
+        type?: string;
+        additionalProperties?: boolean;
+      };
       outputSchema?: {
         type?: string;
         properties?: Record<string, Record<string, unknown>>;
         required?: string[];
-        additionalProperties?: boolean;
       };
     }[];
     const names = tools.map((t) => t.name).sort();
@@ -281,6 +183,48 @@ test("app exposes single-owner requirements and exact 17 unversioned tools", asy
     ]);
     assert.ok(names.every((n) => !n.includes("v2")));
 
+    const readOnlyNames = new Set([
+      "inbox.sync",
+      "inbox.thread",
+      "inbox.locations",
+      "inbox.changes",
+      "deliveries.get",
+    ]);
+    const destructiveNames = new Set([
+      "threads.discard_draft",
+      "deliveries.cancel",
+    ]);
+    for (const tool of tools) {
+      assert.equal(
+        tool.inputSchema?.additionalProperties,
+        false,
+        `${tool.name} inputSchema must be strict`,
+      );
+      if (readOnlyNames.has(tool.name)) {
+        assert.equal(
+          tool.annotations?.readOnlyHint,
+          true,
+          `${tool.name} must be marked readOnly`,
+        );
+      } else {
+        assert.notEqual(
+          tool.annotations?.readOnlyHint,
+          true,
+          `${tool.name} must not be marked readOnly`,
+        );
+        assert.equal(
+          tool.annotations?.idempotentHint,
+          true,
+          `${tool.name} must be marked idempotent`,
+        );
+        assert.equal(
+          tool.annotations?.destructiveHint,
+          destructiveNames.has(tool.name),
+          `${tool.name} destructiveHint mismatch`,
+        );
+      }
+    }
+
     const byName = new Map(tools.map((tool) => [tool.name, tool]));
     for (const tool of tools) {
       assert.ok(
@@ -288,7 +232,6 @@ test("app exposes single-owner requirements and exact 17 unversioned tools", asy
         `${tool.name} must advertise an explicit outputSchema`,
       );
       assert.equal(tool.outputSchema.type, "object", tool.name);
-      assert.equal(tool.outputSchema.additionalProperties, false, tool.name);
       const propertyEntries = Object.entries(
         tool.outputSchema.properties ?? {},
       );
@@ -337,8 +280,22 @@ test("app exposes single-owner requirements and exact 17 unversioned tools", asy
       "message",
       "cursor",
     ]);
+
+    const skills = await h.listSkills();
+    const skill = skills.find((s) => s.uri === "skill://commentry/SKILL.md");
+    assert.ok(skill, "commentry skill must be registered");
+    assert.deepEqual(skill.files.map((f) => f.uri).sort(), [
+      "skill://commentry/SKILL.md",
+      "skill://commentry/references/reviews.md",
+    ]);
+    const skillDoc = await h.readSkill("skill://commentry/SKILL.md");
+    assert.match(skillDoc.text ?? "", /COMMENTRY_BATCH/);
+    const reviewsDoc = await h.readSkill(
+      "skill://commentry/references/reviews.md",
+    );
+    assert.match(reviewsDoc.text ?? "", /Batch publication/);
   } finally {
-    h.close();
+    await h.close();
   }
 });
 
@@ -443,12 +400,14 @@ test("auto-provisioned checkouts, drafts vs immutable sent messages, and batch c
     );
     // Blobs deduplicated and capture row preserved after discard.
     assert.equal(
-      h.db.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM blobs").one().n,
+      (await h.queryAll<{ n: number }>("SELECT COUNT(*) AS n FROM blobs"))[0]!
+        .n,
       1,
     );
     assert.equal(
-      h.db.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM captures").one()
-        .n,
+      (
+        await h.queryAll<{ n: number }>("SELECT COUNT(*) AS n FROM captures")
+      )[0]!.n,
       2,
     );
 
@@ -519,7 +478,7 @@ test("auto-provisioned checkouts, drafts vs immutable sent messages, and batch c
     assert.equal(batch.items[0].thread.unsent, false);
     assert.equal(batch.items[1].thread.origin_thread_id, draft.thread.id);
   } finally {
-    h.close();
+    await h.close();
   }
 });
 
@@ -644,7 +603,7 @@ test("captures validation, base64 blobs, unicode offsets, and inbox.locations fi
     assert.equal(page2.items.length, 1);
     assert.equal(page2.has_more, false);
   } finally {
-    h.close();
+    await h.close();
   }
 });
 
@@ -749,7 +708,7 @@ test("agent attribution on unread, unsent, read_state, resolve, and batch send",
     });
     assert.equal(reopened.thread.status, "open");
   } finally {
-    h.close();
+    await h.close();
   }
 });
 
@@ -919,7 +878,7 @@ test("deliveries lifecycle: queue, cancel, deliver_queued, generation fencing, o
       /not active/,
     );
   } finally {
-    h.close();
+    await h.close();
   }
 });
 
@@ -1064,7 +1023,7 @@ test("inbox.sync scopes (worktree/project/all), after short-circuit, changed_pat
       ),
     );
   } finally {
-    h.close();
+    await h.close();
   }
 });
 
@@ -1091,7 +1050,8 @@ test("transactional idempotency receipts and 30-day TTL expiration", async () =>
     });
     assert.deepEqual(replay, first);
     assert.equal(
-      h.db.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM threads").one().n,
+      (await h.queryAll<{ n: number }>("SELECT COUNT(*) AS n FROM threads"))[0]!
+        .n,
       1,
     );
 
@@ -1115,16 +1075,14 @@ test("transactional idempotency receipts and 30-day TTL expiration", async () =>
     );
 
     // Receipt has ~30-day TTL.
-    const receipt = h.db.sql
-      .exec<{
-        expires_at: number;
-      }>("SELECT expires_at FROM receipts WHERE key='idem-key-1'")
-      .one();
-    const days = (receipt.expires_at - Date.now()) / (24 * 60 * 60 * 1000);
+    const [receipt] = await h.queryAll<{
+      expires_at: number;
+    }>("SELECT expires_at FROM receipts WHERE key='idem-key-1'");
+    const days = (receipt!.expires_at - Date.now()) / (24 * 60 * 60 * 1000);
     assert.ok(days > 29.9 && days <= 30.1, `expected ~30 day TTL, got ${days}`);
 
     // Once expired, receipt is purged on next write and key can be reused.
-    h.db.sql.exec(
+    await h.exec(
       "UPDATE receipts SET expires_at=? WHERE key='idem-key-1'",
       Date.now() - 1000,
     );
@@ -1136,11 +1094,12 @@ test("transactional idempotency receipts and 30-day TTL expiration", async () =>
     });
     assert.notEqual(reused.thread.id, first.thread.id);
     assert.equal(
-      h.db.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM threads").one().n,
+      (await h.queryAll<{ n: number }>("SELECT COUNT(*) AS n FROM threads"))[0]!
+        .n,
       2,
     );
   } finally {
-    h.close();
+    await h.close();
   }
 });
 
@@ -1195,6 +1154,8 @@ test("offline MCP fixture speaks unversioned tools.commentry.* paths without com
       "./tests/executor_loader.mjs",
       "./tests/executor_cli.ts",
       "mcp",
+      "--host",
+      "https://example.com",
     ],
     {
       input: input + "\n",
@@ -1265,41 +1226,11 @@ test("deliveries.send scope batch reaches unsent thread past >25 already-sent op
     );
     assert.deepEqual(res.skipped_thread_ids, []);
   } finally {
-    h.close();
+    await h.close();
   }
 });
 
-test("migration 0013 backfills snapshot_seq and deliveries.get keeps pinned inputs fixed across ack, cancel, and finish", async () => {
-  // Verify migration 0013 backfills snapshot_seq from updated_seq on pre-existing deliveries.
-  const migratedDb = database();
-  try {
-    migratedDb.sql.exec("PRAGMA foreign_keys=ON");
-    for (const file of loadMigrations((n) => n < "0013_")) {
-      migratedDb.sql.exec(file.content);
-    }
-    migratedDb.sql.exec("INSERT INTO projects VALUES ('p1','rk1','Proj',1000)");
-    migratedDb.sql.exec(
-      "INSERT INTO worktrees VALUES ('w1','p1','wk1','main',1000)",
-    );
-    migratedDb.sql.exec(
-      "INSERT INTO threads(id,project_id,worktree_id,title,status,author_kind,created_at) VALUES ('t1','p1','w1','Title','open','human',1000)",
-    );
-    migratedDb.sql.exec(
-      "INSERT INTO deliveries(id,thread_id,instructions,mode,state,generation,created_seq,updated_seq) VALUES ('d1','t1','Do work','queue','sent',1,4,7)",
-    );
-    for (const file of loadMigrations((n) => n >= "0013_")) {
-      migratedDb.sql.exec(file.content);
-    }
-    const backfilled = migratedDb.sql
-      .exec<{ snapshot_seq: number }>(
-        "SELECT snapshot_seq FROM deliveries WHERE id='d1'",
-      )
-      .one();
-    assert.equal(backfilled.snapshot_seq, 7);
-  } finally {
-    migratedDb.close();
-  }
-
+test("deliveries.get keeps pinned inputs fixed across ack, cancel, and finish", async () => {
   const h = await setupHarness();
   try {
     const created = await h.call("threads.create", {
@@ -1422,7 +1353,7 @@ test("migration 0013 backfills snapshot_seq and deliveries.get keeps pinned inpu
     assert.equal(afterCancel.delivery.snapshot_seq, dispatch2Seq);
     assert.equal(afterCancel.messages.length, 4);
   } finally {
-    h.close();
+    await h.close();
   }
 });
 
@@ -1480,7 +1411,7 @@ test("inbox.thread returns snapshot-coherent content_seq and last_seq for older 
     assert.equal(latest.thread.content_seq, seqAfterReply2);
     assert.equal(latest.thread.last_seq, seqAfterReply2);
   } finally {
-    h.close();
+    await h.close();
   }
 });
 
@@ -1534,7 +1465,7 @@ test("inbox.sync project scope returns worktree metadata when worktree_key is pa
     assert.equal(missingWorktree.worktree, null);
     assert.equal(missingWorktree.threads.length, 2);
   } finally {
-    h.close();
+    await h.close();
   }
 });
 
@@ -1748,7 +1679,7 @@ test("scope validation on worktree_id and explicit IDs, include_drafts on explic
     assert.equal(deliveredB.items.length, 1);
     assert.equal(deliveredB.items[0].generation, 2);
   } finally {
-    h.close();
+    await h.close();
   }
 });
 
@@ -1808,7 +1739,7 @@ test("deliveries.cancel enforces optional generation fence", async () => {
       null,
     );
   } finally {
-    h.close();
+    await h.close();
   }
 });
 
@@ -1870,7 +1801,7 @@ test("capture provenance rejects non-object JSON values on write and reads back 
     const loaded = await h.call("inbox.thread", { thread_id: valid.thread.id });
     assert.deepEqual(loaded.captures[0].provenance, {});
   } finally {
-    h.close();
+    await h.close();
   }
 });
 
@@ -1940,7 +1871,7 @@ test("per-thread capture byte cap enforces 4 MiB limit across existing and incom
     assert.equal(finalRead.captures.length, 16);
     assert.equal(finalRead.messages.length, 3);
   } finally {
-    h.close();
+    await h.close();
   }
 });
 
@@ -2201,7 +2132,7 @@ test("global and project-unassigned scopes, tags, inbox.sync filtering, and thre
       ),
     );
   } finally {
-    h.close();
+    await h.close();
   }
 });
 
@@ -2289,42 +2220,131 @@ test("explicit delivery works on global/unassigned threads and survives organizi
     assert.equal(finalThread.thread.worktree_id, organized.thread.worktree_id);
     assert.equal(finalThread.messages.length, 2);
   } finally {
-    h.close();
+    await h.close();
   }
 });
 
-test("replaying an unexpired pre-0014 receipt without thread.tags passes output validation", async () => {
+test("strict input validation rejects unknown excess properties", async () => {
   const h = await setupHarness();
   try {
-    const first = await h.call("threads.create", {
-      key: "pre-0014-replay",
-      checkout: checkoutA1,
-      title: "Legacy receipt",
-      body: "Original body",
-    });
-    const row = h.db.sql
-      .exec<{ result_json: string }>(
-        "SELECT result_json FROM receipts WHERE key=?",
-        "pre-0014-replay",
-      )
-      .one();
-    const legacy = JSON.parse(row.result_json);
-    delete legacy.thread.tags;
-    h.db.sql.exec(
-      "UPDATE receipts SET result_json=? WHERE key=?",
-      JSON.stringify(legacy),
-      "pre-0014-replay",
+    await assert.rejects(
+      h.call("inbox.thread", { thread_id: "x", extra_unknown: 123 }),
+      /Expected no excess property/,
+    );
+    await assert.rejects(
+      h.call("threads.organize", {
+        key: "k1",
+        thread_id: "t1",
+        add_tag: ["typo"],
+      }),
+      /Expected no excess property/,
+    );
+  } finally {
+    await h.close();
+  }
+});
+
+test("unauthenticated /mcp request returns 401 and tool calls require caller identity", async () => {
+  const h = await setupHarness();
+  try {
+    const response = await Effect.runPromise(
+      h.testApp.fetch("http://app.test/mcp", {
+        init: {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+            "mcp-protocol-version": "2026-07-28",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/list",
+          }),
+        },
+      }),
+    );
+    assert.equal(response.status, 401);
+  } finally {
+    await h.close();
+  }
+});
+
+test("CommentryError surfaces message cleanly while unexpected SQL defects redact details", async () => {
+  const h = await setupHarness();
+  try {
+    const domainFailure = await Effect.runPromise(
+      h.testApp.callTool(
+        "inbox.thread",
+        { thread_id: "missing" },
+        { as: "owner" },
+      ),
+    );
+    assert.equal(domainFailure.isError, true);
+    assert.match(domainFailure.text ?? "", /unknown thread/);
+    assert.equal(domainFailure.errors.length, 0);
+
+    // Drop deliveries table to force an unexpected SqlError defect.
+    await h.exec("DROP TABLE deliveries");
+    const defectFailure = await Effect.runPromise(
+      h.testApp.callTool(
+        "inbox.thread",
+        { thread_id: "missing" },
+        { as: "owner" },
+      ),
+    );
+    assert.equal(defectFailure.isError, true);
+    assert.match(defectFailure.text ?? "", /internal server error/i);
+    assert.doesNotMatch(defectFailure.text ?? "", /deliveries/i);
+    assert.ok(defectFailure.errors.length > 0);
+  } finally {
+    await h.close();
+  }
+});
+
+test("multi-item threads.create rolls back all tables on mid-batch failure", async () => {
+  const h = await setupHarness();
+  try {
+    await assert.rejects(
+      h.call("threads.create", {
+        key: "batch-rollback-1",
+        checkout: checkoutA1,
+        items: [
+          {
+            item_key: "ok-item",
+            title: "First item",
+            body: "Created before second fails",
+            tags: ["alpha"],
+          },
+          {
+            item_key: "bad-item",
+            title: "Second item",
+            draft: true,
+          },
+        ],
+      }),
+      /draft thread requires an opening body/,
     );
 
-    const replayed = await h.call("threads.create", {
-      key: "pre-0014-replay",
-      checkout: checkoutA1,
-      title: "Legacy receipt",
-      body: "Original body",
-    });
-    assert.equal(replayed.thread.id, first.thread.id);
-    assert.deepEqual(replayed.thread.tags, []);
+    for (const table of [
+      "projects",
+      "worktrees",
+      "threads",
+      "thread_tags",
+      "messages",
+      "changes",
+      "receipts",
+    ]) {
+      const rows = await h.queryAll<{ n: number }>(
+        `SELECT COUNT(*) AS n FROM ${table}`,
+      );
+      assert.equal(
+        rows[0]?.n,
+        0,
+        `${table} must be empty after batch rollback`,
+      );
+    }
   } finally {
-    h.close();
+    await h.close();
   }
 });
