@@ -26,7 +26,7 @@ func NewRootCmd() *cobra.Command {
 		}
 		return emit(command, nil, err)
 	})
-	root.AddCommand(newScope(&directory), newAgent(&directory), newExecutorClient())
+	root.AddCommand(newScope(&directory), newHost(&directory), newAgent(&directory), newExecutorClient(&directory))
 	return root
 }
 

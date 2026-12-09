@@ -21,6 +21,8 @@ local function run()
     PATH = repo .. "/tests/fixtures:" .. vim.env.PATH,
     PI_CODING_AGENT_DIR = root .. "/pi",
     COMMENTRY_TEST_EXECUTOR = "1",
+    COMMENTRY_EXECUTOR_HOST = "",
+    EXECUTOR_HOST = "",
     COMMENTRY_EXECUTABLE = binary,
     COMMENTRY_INBOX_DIR = root .. "/runtime",
     COMMENTRY_FIXTURE_DB = root .. "/workspace.sqlite",

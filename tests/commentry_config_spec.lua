@@ -232,4 +232,31 @@ describe("commentry config", function()
       )
     )
   end)
+
+  it("normalizes a valid executor.host origin and warns on invalid origins", function()
+    local warns = {}
+    package.loaded["commentry.util"] = {
+      warn = function(msg)
+        warns[#warns + 1] = msg
+      end,
+    }
+
+    local Config = require("commentry.config")
+    Config.setup({
+      executor = {
+        host = " HTTPS://executor.tail59a8de.ts.net/ ",
+      },
+    })
+    assert.are.same("https://executor.tail59a8de.ts.net", Config.executor.host)
+    assert.are.same(0, #warns)
+
+    Config.setup({
+      executor = {
+        host = "https://executor.example.com/mcp",
+      },
+    })
+    assert.is_nil(Config.executor.host)
+    assert.are.same(1, #warns)
+    assert.is_truthy(warns[1]:find("executor.host", 1, true))
+  end)
 end)

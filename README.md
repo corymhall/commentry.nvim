@@ -35,9 +35,19 @@ sign in to the app's host:
 executor login --host https://YOUR_EXECUTOR
 ```
 
-Commentry is single-owner and uses your Executor login directly. Use the same
-hostname for tool and app-management commands; `executor apps login` authorizes
-app management only, so Pi and Neovim still need `executor login` above.
+Commentry is single-owner and uses your Executor login directly.
+
+If you use multiple Executor hosts, pin Commentry's origin independently of the
+global `executor` default so `executor login` on another host does not switch
+Commentry's host:
+
+```sh
+commentry host set https://YOUR_EXECUTOR
+```
+
+You can also override it per-process with `COMMENTRY_EXECUTOR_HOST`, or in
+Neovim setup via `executor = { host = "https://YOUR_EXECUTOR" }` (run
+`commentry host` to inspect or `commentry host unset` to clear the pinned file).
 
 In your checkout, open the worktree inbox with `:Commentry inbox`. The first
 save auto-provisions the project and worktree. Use `:Commentry inbox project`

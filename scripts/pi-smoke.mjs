@@ -35,6 +35,8 @@ const env = {
   COMMENTRY_PI_TRANSPORT: "native",
   COMMENTRY_TEST_EXECUTOR: "1",
   COMMENTRY_FIXTURE_DB: "",
+  COMMENTRY_EXECUTOR_HOST: "",
+  EXECUTOR_HOST: "",
   COMMENTRY_EXECUTABLE: binary,
   PATH: [root, resolve("tests/fixtures"), process.env.PATH].join(":"),
   REX_SESSION: "smoke-session",

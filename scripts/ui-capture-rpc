@@ -9,7 +9,7 @@ if [[ ! -f "$fixture" || ! -x "$fixture" || $(command -v executor) != "$fixture"
   exit 1
 fi
 export COMMENTRY_TEST_EXECUTOR=1
-unset COMMENTRY_FIXTURE_DB
+unset COMMENTRY_FIXTURE_DB COMMENTRY_EXECUTOR_HOST EXECUTOR_HOST
 CACHE_ROOT="$ROOT/tmp/ui-cache"
 NVIM_CACHE="$CACHE_ROOT/nvim"
 OUT_DIR="$ROOT/tmp/ui-capture-rpc"

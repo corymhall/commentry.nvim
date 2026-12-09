@@ -20,7 +20,7 @@ from the repository root. Use `mise run ci` for the full local gate and
   or multi-tenant/lease layers without an active caller in the same change.
 - Keep `commentry executor-client` as the single Executor transport across the
   repo. Do not add new `executor call` subprocess wrappers. Keep `commentry
-  scope` and `commentry agent` pure-local with state in
+  host`, `commentry scope`, and `commentry agent` pure-local with state in
   `$XDG_STATE_HOME/commentry/`.
 - Keep modules cohesive and readable: split files when they mix unrelated
   responsibilities, and never compress code with comma expressions, cryptic

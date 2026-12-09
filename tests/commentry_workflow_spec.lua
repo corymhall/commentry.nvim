@@ -84,6 +84,8 @@ describe("unversioned inbox end-to-end workflow", function()
       COMMENTRY_FIXTURE_LOSE_SEND_REPLY = "",
       COMMENTRY_FIXTURE_BROWSER = "0",
       COMMENTRY_FIXTURE_CHECKOUT = checkout,
+      COMMENTRY_EXECUTOR_HOST = vim.NIL,
+      EXECUTOR_HOST = vim.NIL,
     }) do
       env[k], vim.env[k] = vim.env[k] or vim.NIL, value
     end

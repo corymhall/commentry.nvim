@@ -251,3 +251,44 @@ func TestAgentLinkAgyAndSyncHookContract(t *testing.T) {
 		t.Fatalf("expected {} hook output, got %q", out.String())
 	}
 }
+
+func runHostCLI(t *testing.T, args ...string) inbox.HostConfig {
+	t.Helper()
+	env, err := runCLI(t, "", args...)
+	if err != nil || !env.OK {
+		t.Fatalf("command %v failed: %+v, %v", args, env, err)
+	}
+	var cfg inbox.HostConfig
+	if err := json.Unmarshal(env.Result, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+// TestHostCommandsContract exercises host, host set, and host unset JSON
+// contracts and invalid origin validation.
+func TestHostCommandsContract(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "state")
+	t.Setenv("COMMENTRY_EXECUTOR_HOST", "")
+	t.Setenv("EXECUTOR_HOST", "")
+
+	cfg := runHostCLI(t, "--directory", state, "host")
+	if cfg.Directory != state || cfg.Source != "executor_default" || cfg.Host != "" {
+		t.Fatalf("unexpected initial host config: %+v", cfg)
+	}
+
+	badEnv, badErr := runCLI(t, "", "--directory", state, "host", "set", "ftp://bad.example.com")
+	if badErr == nil || badEnv.OK || !strings.Contains(badEnv.Error, "http or https") {
+		t.Fatalf("expected invalid origin error, got %+v, %v", badEnv, badErr)
+	}
+
+	cfg = runHostCLI(t, "--directory", state, "host", "set", "https://executor.example.com/")
+	if cfg.Host != "https://executor.example.com" || cfg.Pinned != "https://executor.example.com" || cfg.Source != "file" {
+		t.Fatalf("unexpected host set config: %+v", cfg)
+	}
+
+	cfg = runHostCLI(t, "--directory", state, "host", "unset")
+	if cfg.Pinned != "" || cfg.Source != "executor_default" || cfg.Host != "" {
+		t.Fatalf("unexpected host unset config: %+v", cfg)
+	}
+}

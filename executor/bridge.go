@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,16 +10,22 @@ import (
 	"maps"
 	"os/exec"
 	"slices"
+	"strings"
+	"sync"
 	"time"
 
+	"github.com/corymhall/commentry.nvim/inbox"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 const bridgeTimeout = 35 * time.Second
 
+const maxStartupStderr = 4096
+
 const checkBeforeRetry = "inspect the inbox before retrying a write"
 
 type bridge struct {
+	host    string
 	ready   chan struct{}
 	life    context.Context
 	stop    context.CancelFunc
@@ -30,15 +37,28 @@ func (c *stdioClient) connected(ctx context.Context) (*bridge, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	cfg, err := inbox.ResolveHost(c.host, c.directory)
+	if err != nil {
+		return nil, err
+	}
+	targetHost := cfg.EffectiveArg()
+	var old *bridge
 	c.mu.Lock()
+	if c.bridge != nil && c.bridge.host != targetHost {
+		old = c.bridge
+		c.bridge = nil
+	}
 	b := c.bridge
 	if b == nil {
 		life, stop := context.WithCancel(c.ctx)
-		b = &bridge{ready: make(chan struct{}), life: life, stop: stop}
+		b = &bridge{host: targetHost, ready: make(chan struct{}), life: life, stop: stop}
 		c.bridge = b
 		c.work.Go(func() { c.connect(b) })
 	}
 	c.mu.Unlock()
+	if old != nil {
+		old.stop()
+	}
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -67,25 +87,104 @@ func (c *stdioClient) connect(b *bridge) {
 		}
 	}
 	client := mcp.NewClient(&mcp.Implementation{Name: "commentry", Version: "1"}, options)
-	ctx, cancel := context.WithTimeout(c.ctx, bridgeTimeout)
+	ctx, cancel := context.WithTimeout(b.life, bridgeTimeout)
+	args := []string{"mcp"}
+	if b.host != "" {
+		args = append(args, "--host", b.host)
+	}
+	capture := newStartupCapture(c.stderr, &c.stderrMu)
 	// The SDK closes stdin and waits for Executor before terminating it.
-	command := exec.CommandContext(ctx, "executor", "mcp")
+	// #nosec G204 -- executable is fixed ("executor") and host is validated as an HTTP(S) origin.
+	command := exec.CommandContext(ctx, "executor", args...)
 	command.Cancel = nil
-	command.Stderr = c.stderr
+	command.Stderr = capture
 	transport := &mcp.CommandTransport{Command: command, TerminateDuration: 300 * time.Millisecond}
 	b.session, b.err = client.Connect(ctx, transport, &mcp.ClientSessionOptions{ProtocolVersion: "2025-06-18"})
+	capture.stop()
 	cancel()
 	if b.err != nil {
-		b.err = fmt.Errorf("start Executor MCP (install the official executor CLI and sign in): %w", b.err)
+		b.err = formatConnectError(b.host, capture.String(), b.err)
 		c.forget(b)
 		close(b.ready)
 		return
 	}
 	close(b.ready)
-	stop := context.AfterFunc(c.ctx, func() { _ = b.session.Close() })
+	stop := context.AfterFunc(b.life, func() { _ = b.session.Close() })
 	defer stop()
 	_ = b.session.Wait()
 	c.forget(b)
+}
+
+type startupCapture struct {
+	mu     sync.Mutex
+	active bool
+	buf    bytes.Buffer
+	tee    io.Writer
+	teeMu  *sync.Mutex
+}
+
+func newStartupCapture(tee io.Writer, teeMu *sync.Mutex) *startupCapture {
+	return &startupCapture{active: true, tee: tee, teeMu: teeMu}
+}
+
+func (s *startupCapture) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	if s.active && s.buf.Len() < maxStartupStderr {
+		limit := min(len(p), maxStartupStderr-s.buf.Len())
+		_, _ = s.buf.Write(p[:limit])
+	}
+	tee, teeMu := s.tee, s.teeMu
+	s.mu.Unlock()
+	if tee != nil {
+		if teeMu != nil {
+			teeMu.Lock()
+			defer teeMu.Unlock()
+		}
+		return tee.Write(p)
+	}
+	return len(p), nil
+}
+
+func (s *startupCapture) stop() {
+	s.mu.Lock()
+	s.active = false
+	s.mu.Unlock()
+}
+
+func (s *startupCapture) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.String()
+}
+
+func startupErrorDetail(raw string) string {
+	var nonEmpty []string
+	var kept []string
+	for line := range strings.SplitSeq(raw, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		nonEmpty = append(nonEmpty, trimmed)
+		if !strings.HasPrefix(trimmed, "This CLI (") {
+			kept = append(kept, trimmed)
+		}
+	}
+	if len(kept) > 0 {
+		return strings.Join(kept, " ")
+	}
+	return strings.Join(nonEmpty, " ")
+}
+
+func formatConnectError(host, stderr string, err error) error {
+	target := ""
+	if host != "" {
+		target = " (" + host + ")"
+	}
+	if detail := startupErrorDetail(stderr); detail != "" {
+		return fmt.Errorf("start Executor MCP%s: %s", target, detail)
+	}
+	return fmt.Errorf("start Executor MCP%s (install the official executor CLI and sign in): %w", target, err)
 }
 
 type executorPrompt struct {

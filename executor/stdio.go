@@ -40,11 +40,21 @@ type frontendMessage struct {
 	Dismiss  bool            `json:"dismiss,omitempty"`
 }
 
+// Options configures optional host and state-directory overrides for
+// ServeStdioWithOptions.
+type Options struct {
+	Host      string
+	Directory string
+}
+
 type stdioClient struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	stderr io.Writer
-	work   sync.WaitGroup
+	ctx       context.Context
+	cancel    context.CancelFunc
+	stderr    io.Writer
+	stderrMu  sync.Mutex
+	host      string
+	directory string
+	work      sync.WaitGroup
 
 	output *json.Encoder
 	write  sync.Mutex
@@ -60,9 +70,17 @@ type stdioClient struct {
 // ServeStdio shares one authenticated Executor MCP session across frontend
 // calls. It never repeats a call after a timeout or lost response.
 func ServeStdio(ctx context.Context, input io.Reader, output, stderr io.Writer) error {
+	return ServeStdioWithOptions(ctx, input, output, stderr, Options{})
+}
+
+// ServeStdioWithOptions shares one authenticated Executor MCP session across
+// frontend calls using optional explicit host and state-directory settings.
+func ServeStdioWithOptions(ctx context.Context, input io.Reader, output, stderr io.Writer, opts Options) error {
 	ctx, cancel := context.WithCancel(ctx)
 	client := &stdioClient{
 		ctx: ctx, cancel: cancel, stderr: stderr, output: json.NewEncoder(output),
+		host:       opts.Host,
+		directory:  opts.Directory,
 		calls:      make(map[int64]context.CancelFunc),
 		prompts:    make(map[int64]chan *mcp.ElicitResult),
 		promptSlot: make(chan struct{}, 1),

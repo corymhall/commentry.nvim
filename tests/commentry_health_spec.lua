@@ -153,4 +153,47 @@ describe("commentry.health", function()
     end
     assert.is_true(found)
   end)
+
+  it("reports pinned host and warns on invalid host.json or COMMENTRY_EXECUTOR_HOST", function()
+    local original_dir = vim.env.COMMENTRY_INBOX_DIR
+    local original_host = vim.env.COMMENTRY_EXECUTOR_HOST
+    local original_exec_host = vim.env.EXECUTOR_HOST
+    local dir = vim.fn.tempname()
+    vim.fn.mkdir(dir, "p")
+
+    local function restore()
+      vim.env.COMMENTRY_INBOX_DIR = original_dir
+      vim.env.COMMENTRY_EXECUTOR_HOST = original_host
+      vim.env.EXECUTOR_HOST = original_exec_host
+      vim.fn.delete(dir, "rf")
+    end
+
+    local ok, err = pcall(function()
+      vim.env.COMMENTRY_INBOX_DIR = dir
+      vim.env.COMMENTRY_EXECUTOR_HOST = nil
+      vim.env.EXECUTOR_HOST = nil
+      vim.fn.writefile({ '{"version":1,"host":"https://executor.example.com"}' }, dir .. "/host.json")
+
+      local seen = capture_health()
+      healthy_dependencies()
+      package.loaded["commentry.health"] = nil
+      require("commentry.health").check()
+      assert.is_true(contains_message(seen.ok, "Executor host: https://executor.example.com (file)"))
+      assert.are.same(0, #seen.warn)
+
+      vim.fn.writefile({ "{bad json" }, dir .. "/host.json")
+      seen = capture_health()
+      package.loaded["commentry.health"] = nil
+      require("commentry.health").check()
+      assert.is_true(contains_message(seen.warn, "Invalid Commentry host file"))
+
+      vim.env.COMMENTRY_EXECUTOR_HOST = "ftp://invalid.example.com"
+      seen = capture_health()
+      package.loaded["commentry.health"] = nil
+      require("commentry.health").check()
+      assert.is_true(contains_message(seen.warn, "Invalid COMMENTRY_EXECUTOR_HOST"))
+    end)
+    restore()
+    assert.is_true(ok, tostring(err))
+  end)
 end)

@@ -16,6 +16,9 @@ If you use the configured Executor CLI, run:
 executor skills --app commentry --name commentry
 ```
 
+When signed in to multiple Executor hosts, check `commentry host` for the
+Commentry origin and pass `--host <origin>` to `executor skills` if needed.
+
 Follow the Executor skill to call `commentry.inbox.*`, `commentry.threads.*`,
 and `commentry.deliveries.*` and to load its references. Pass the skill's
 version and revision when reading a reference. If the skill is unavailable,

@@ -100,20 +100,42 @@ local function receive(peer, line)
   return true
 end
 
+local function configured_host()
+  local config = package.loaded["commentry.config"]
+  local host = type(config) == "table" and type(config.executor) == "table" and config.executor.host or nil
+  if type(host) == "string" then
+    return vim.trim(host)
+  end
+  return ""
+end
+
 local function start()
   local executable = vim.fn.exepath("commentry")
   if executable == "" then
     return nil, "Install the local Commentry CLI and add it to PATH"
   end
-  local key = { executable, vim.fn.exepath("executor"), vim.env.EXECUTOR_HOST or "", vim.env.COMMENTRY_INBOX_DIR or "" }
+  local env_host = vim.trim(vim.env.COMMENTRY_EXECUTOR_HOST or "")
+  local config_host = configured_host()
+  local key = {
+    executable,
+    vim.fn.exepath("executor"),
+    env_host,
+    config_host,
+    vim.env.EXECUTOR_HOST or "",
+    vim.env.COMMENTRY_INBOX_DIR or "",
+  }
   if active then
     if vim.deep_equal(active.key, key) then
       return active
     end
     close(active, "Executor settings changed. " .. recovery)
   end
+  local argv = { executable, "executor-client" }
+  if env_host == "" and config_host ~= "" then
+    vim.list_extend(argv, { "--host", config_host })
+  end
   local peer = { key = key, tail = "", stderr = "", pending = {}, next = 0 }
-  local job = vim.fn.jobstart({ executable, "executor-client" }, {
+  local job = vim.fn.jobstart(argv, {
     on_stdout = function(_, data)
       if peer ~= active then
         return

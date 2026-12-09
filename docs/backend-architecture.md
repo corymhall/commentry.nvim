@@ -77,10 +77,14 @@ durable records.
   interactive approvals and elicitation. Frontends call
   `commentry.{inbox,threads,deliveries}.*` exclusively through it.
 - Pure-local Go host (`commentry`): makes zero Executor calls outside
-  `executor-client` and stores local state in `COMMENTRY_INBOX_DIR`, falling
-  back to `$XDG_STATE_HOME/commentry/` then `~/.local/state/commentry`
-  (independent of `$NVIM_APPNAME`), serializing read-modify-rename writes to
-  `overrides.json` and `targets.json` with advisory file locks:
+  `executor-client` (passing `--host` to `executor mcp` when configured via
+  `--host`, `COMMENTRY_EXECUTOR_HOST`, or `host.json`) and stores local state in
+  `COMMENTRY_INBOX_DIR`, falling back to `$XDG_STATE_HOME/commentry/` then
+  `~/.local/state/commentry` (independent of `$NVIM_APPNAME`), serializing
+  read-modify-rename writes to `overrides.json`, `host.json`, and `targets.json`
+  with advisory file locks:
+  - `commentry host` (`set`, `unset`) inspects or pins Commentry's Executor
+    origin in `host.json` independently of the `executor` CLI's default host.
   - `commentry scope` (`bind`, `unbind`) resolves canonical checkout paths,
     normalized Git `repo_key`/`worktree_key`/`name`, and explicit user
     overrides in `overrides.json`.
@@ -104,5 +108,6 @@ durable records.
 
 The official `executor` CLI owns sign-in. Local frontends capture editor and
 Git state, talk to Executor through `commentry executor-client`, and use the
-pure-local `commentry scope` and `commentry agent` commands for checkout keys,
-overrides, agent discovery, and `COMMENTRY_BATCH` delivery.
+pure-local `commentry scope`, `commentry host`, and `commentry agent` commands
+for checkout keys, overrides, pinned host configuration, agent discovery, and
+`COMMENTRY_BATCH` delivery.

@@ -40,6 +40,16 @@ Overrides are stored locally in $XDG_STATE_HOME/commentry/overrides.json
 without deleting or moving conversations, returning a Git checkout to
 automatic matching.
 
+To pin Commentry to a dedicated Executor origin when you sign in to multiple
+Executor hosts, run `commentry host set https://YOUR_EXECUTOR` (stored in
+$XDG_STATE_HOME/commentry/host.json; clear with `commentry host unset`), set
+`COMMENTRY_EXECUTOR_HOST`, or configure Neovim setup: >
+
+    require("commentry").setup({
+      executor = { host = "https://YOUR_EXECUTOR" },
+    })
+<
+
 INBOX                                             *commentry.inbox*
 
 :Commentry comment [worktree|unassigned|global] [#tag...]
@@ -216,7 +226,8 @@ must fit in 256 KiB. Unsaved editor text remains part of the capture.
 TROUBLESHOOTING                                   *commentry.troubleshooting*
 
 Run :checkhealth commentry and :Commentry diagnostics. Confirm that commentry
-and executor are on PATH and that Executor is signed in to the correct host.
+and executor are on PATH, check the resolved host with `commentry host`, and
+confirm that Executor is signed in to the host containing the Commentry app.
 Inspect the agent session before resending an uncertain delivery.
 
 =============================================================================

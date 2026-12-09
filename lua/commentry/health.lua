@@ -96,6 +96,14 @@ function M.check()
   else
     error("Install the official Executor CLI, add it to PATH, and run executor login --host ORIGIN")
   end
+  local host_info = cli.executor_host()
+  if host_info.err then
+    warn(host_info.err)
+  elseif host_info.host then
+    ok(("Executor host: %s (%s)"):format(host_info.host, host_info.source))
+  else
+    ok("Executor host: default (from executor CLI)")
+  end
   local local_cli = cli.executable()
   if local_cli ~= "" then
     ok("Commentry local CLI available: " .. local_cli)

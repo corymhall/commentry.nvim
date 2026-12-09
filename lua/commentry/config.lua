@@ -27,6 +27,7 @@ local defaults = {
   },
   log = { level = "warn", sink = "notify", file = nil },
   diagnostics = { open_style = "split" },
+  executor = { host = nil },
 }
 
 M.default_keymaps = vim.deepcopy(defaults.keymaps)
@@ -36,7 +37,7 @@ local enums = {
   ["log.sink"] = { "notify", "echo", "file" },
   ["diagnostics.open_style"] = { "split", "vsplit", "float" },
 }
-local nullable = { ["log.file"] = "string" }
+local nullable = { ["log.file"] = "string", ["executor.host"] = "string" }
 local keymap_sections = { keymaps = true, global_keymaps = true }
 
 local function warn_invalid(path, value, expected)
@@ -58,12 +59,23 @@ local function normalize_table(provided, schema, prefix, is_keymap)
     if expected == nil and nullable[path] == nil then
       Util.warn("commentry setup: unknown config key: " .. path)
     elseif nullable[path] then
-      if type(value) == nullable[path] then
+      if path == "executor.host" then
+        if type(value) ~= "string" then
+          warn_invalid(path, value, "http(s)://host[:port] origin or nil")
+        else
+          local normalized = require("commentry.inbox.cli").normalize_origin(value)
+          if normalized then
+            out[key] = normalized
+          else
+            warn_invalid(path, value, "http(s)://host[:port] origin or nil")
+          end
+        end
+      elseif type(value) == nullable[path] then
         out[key] = value
       else
         warn_invalid(path, value, nullable[path] .. "|nil")
       end
-    elseif type(expected) == "table" and not vim.islist(expected) then
+    elseif type(expected) == "table" and (not vim.islist(expected) or next(expected) == nil) then
       if type(value) ~= "table" then
         warn_invalid(path, value, "table")
       else

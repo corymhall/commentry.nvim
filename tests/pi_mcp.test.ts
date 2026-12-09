@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -12,7 +12,8 @@ const server = String.raw`#!/usr/bin/env node
 const assert = require('node:assert/strict');
 const { appendFileSync } = require('node:fs');
 const { createInterface } = require('node:readline');
-assert.deepEqual(process.argv.slice(2), ['mcp']);
+const expected = process.env.EXPECTED_HOST ? ['mcp', '--host', process.env.EXPECTED_HOST] : ['mcp'];
+assert.deepEqual(process.argv.slice(2), expected);
 const send = packet => console.log(JSON.stringify({jsonrpc:'2.0', ...packet}));
 const answer = (id, path, value) => send({id, result:{content:[],structuredContent:{
   status:'completed', execution:{ok:true, value:{path, ok:true, value}}
@@ -89,14 +90,23 @@ type Observed = { pid: number; input: Record<string, unknown> };
 async function fixture(
   t: TestContext,
   ask?: ConstructorParameters<typeof ExecutorClient>[1],
+  options?: { expectedHost?: string; envHost?: string },
 ) {
   const dir = await mkdtemp(join(tmpdir(), "commentry-mcp-"));
+  const stateDir = join(dir, "state");
+  await mkdir(stateDir, { recursive: true });
   const command = join(dir, "commentry");
   await writeFile(join(dir, "executor"), server, { mode: 0o700 });
   const quote = (text: string) => "'" + text.replaceAll("'", "'\\''") + "'";
+  const envHostLine = options?.envHost
+    ? `export COMMENTRY_EXECUTOR_HOST=${quote(options.envHost)}`
+    : "unset COMMENTRY_EXECUTOR_HOST";
+  const expectedHostLine = options?.expectedHost
+    ? `export EXPECTED_HOST=${quote(options.expectedHost)}`
+    : "unset EXPECTED_HOST";
   await writeFile(
     command,
-    `#!/bin/sh\nexport PATH=${quote(dir)}:"$PATH"\nexec ${quote(resolve("bin/commentry"))} "$@"\n`,
+    `#!/bin/sh\nexport PATH=${quote(dir)}:"$PATH"\nexport COMMENTRY_INBOX_DIR=${quote(stateDir)}\n${envHostLine}\n${expectedHostLine}\nexec ${quote(resolve("bin/commentry"))} "$@"\n`,
     { mode: 0o700 },
   );
   const client = new ExecutorClient(
@@ -113,7 +123,7 @@ async function fixture(
       .trim()
       .split("\n")
       .map((line) => JSON.parse(line));
-  return { client, wire };
+  return { client, stateDir, wire };
 }
 
 test("keeps one bridge across overlapping reads and cancels only the aborted read", async (t) => {
@@ -238,4 +248,27 @@ test("resumes the saved approval on the original bridge and handles native input
     ["call", "resume", "call", "resume", "call"],
   );
   assert.deepEqual(calls[3].params.arguments, { requestId: "pending-1" });
+});
+
+test("forwards pinned host.json and COMMENTRY_EXECUTOR_HOST through commentry executor-client", async (t) => {
+  const pinnedHost = "https://pinned.example.com";
+  const pinned = await fixture(t, undefined, { expectedHost: pinnedHost });
+  await writeFile(
+    join(pinned.stateDir, "host.json"),
+    JSON.stringify({ version: 1, host: pinnedHost }),
+  );
+  const pinnedResult = await pinned.client.call<Observed>("inbox.sync", {
+    pinned: true,
+  });
+  assert.deepEqual(pinnedResult.input, { pinned: true });
+
+  const envHost = "https://env.example.com";
+  const envFixture = await fixture(t, undefined, {
+    expectedHost: envHost,
+    envHost,
+  });
+  const envResult = await envFixture.client.call<Observed>("inbox.sync", {
+    fromEnv: true,
+  });
+  assert.deepEqual(envResult.input, { fromEnv: true });
 });

@@ -29,7 +29,14 @@ function M.dump()
     lines[#lines + 1] = ("log.sink=%s"):format(tostring(log_config.sink))
   end
 
+  local host_info = CLI.executor_host()
+  local host_line = ("inbox.executor_host=%s (%s)"):format(host_info.host or "default", host_info.source)
+  if host_info.err then
+    host_line = host_line .. " [" .. host_info.err .. "]"
+  end
+
   lines[#lines + 1] = "inbox.executor=" .. CLI.executor_executable()
+  lines[#lines + 1] = host_line
   lines[#lines + 1] = "runtime.directory=" .. CLI.directory()
   lines[#lines + 1] = "runtime.commentry=" .. CLI.executable()
 

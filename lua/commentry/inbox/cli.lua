@@ -26,6 +26,84 @@ function M.executable()
   return vim.fn.exepath("commentry")
 end
 
+---@param value any
+---@return string|nil, string|nil
+function M.normalize_origin(value)
+  if type(value) ~= "string" then
+    return nil, "expected http(s)://host[:port] origin"
+  end
+  local trimmed = vim.trim(value)
+  if trimmed == "" or trimmed:find("[%s@?#]") then
+    return nil, "expected http(s)://host[:port] origin"
+  end
+  local scheme, authority = trimmed:match("^([Hh][Tt][Tt][Pp][Ss]?)://([^/]+)/?$")
+  if not scheme or not authority then
+    return nil, "expected http(s)://host[:port] origin"
+  end
+  local valid_authority = false
+  if authority:sub(1, 1) == "[" then
+    local addr, port = authority:match("^%[([%x:]+)%]:(%d+)$")
+    local port_num = tonumber(port)
+    valid_authority = authority:match("^%[[%x:]+%]$") ~= nil
+      or (addr ~= nil and addr ~= "" and port_num ~= nil and port_num >= 1 and port_num <= 65535)
+  elseif not authority:find(":", 1, true) then
+    valid_authority = authority ~= ""
+  else
+    local host, port = authority:match("^([^:]+):(%d+)$")
+    local port_num = tonumber(port)
+    valid_authority = host ~= nil and host ~= "" and port_num ~= nil and port_num >= 1 and port_num <= 65535
+  end
+  if not valid_authority then
+    return nil, "expected http(s)://host[:port] origin"
+  end
+  return scheme:lower() .. "://" .. authority, nil
+end
+
+---@return { host: string|nil, source: string, err: string|nil }
+function M.executor_host()
+  local env_host = vim.trim(vim.env.COMMENTRY_EXECUTOR_HOST or "")
+  if env_host ~= "" then
+    local normalized, err = M.normalize_origin(env_host)
+    if not normalized then
+      return { host = nil, source = "env:COMMENTRY_EXECUTOR_HOST", err = "Invalid COMMENTRY_EXECUTOR_HOST: " .. err }
+    end
+    return { host = normalized, source = "env:COMMENTRY_EXECUTOR_HOST" }
+  end
+
+  local config = package.loaded["commentry.config"]
+  local cfg_host = type(config) == "table" and type(config.executor) == "table" and config.executor.host or nil
+  if type(cfg_host) == "string" and vim.trim(cfg_host) ~= "" then
+    local normalized, err = M.normalize_origin(cfg_host)
+    if not normalized then
+      return { host = nil, source = "config", err = "Invalid config executor.host: " .. err }
+    end
+    return { host = normalized, source = "config" }
+  end
+
+  local host_path = vim.fs.joinpath(M.directory(), "host.json")
+  if vim.uv.fs_stat(host_path) then
+    local read_ok, lines = pcall(vim.fn.readfile, host_path)
+    if not read_ok then
+      return { host = nil, source = "file", err = "Unable to read Commentry host file " .. host_path }
+    end
+    local decode_ok, data = pcall(vim.json.decode, table.concat(lines, "\n"))
+    if not decode_ok or type(data) ~= "table" then
+      return { host = nil, source = "file", err = "Invalid Commentry host file " .. host_path }
+    end
+    local normalized, err = M.normalize_origin(data.host)
+    if not normalized then
+      return { host = nil, source = "file", err = "Invalid Commentry host file " .. host_path .. ": " .. err }
+    end
+    return { host = normalized, source = "file" }
+  end
+
+  local global_host = vim.trim(vim.env.EXECUTOR_HOST or "")
+  if global_host ~= "" then
+    return { host = global_host, source = "env:EXECUTOR_HOST" }
+  end
+  return { host = nil, source = "executor_default" }
+end
+
 M.executor_executable = Executor.executable
 
 local function decode(result)

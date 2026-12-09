@@ -9,6 +9,11 @@ describe("commentry.diagnostics", function()
   local original_set_lines
   local original_open_win
 
+  local original_inbox_dir
+  local original_commentry_host
+  local original_executor_host
+  local temp_dir
+
   before_each(function()
     original_diagnostics = package.loaded["commentry.diagnostics"]
     original_config = package.loaded["commentry.config"]
@@ -17,6 +22,14 @@ describe("commentry.diagnostics", function()
     original_cmd = vim.cmd
     original_set_lines = vim.api.nvim_buf_set_lines
     original_open_win = vim.api.nvim_open_win
+    original_inbox_dir = vim.env.COMMENTRY_INBOX_DIR
+    original_commentry_host = vim.env.COMMENTRY_EXECUTOR_HOST
+    original_executor_host = vim.env.EXECUTOR_HOST
+    temp_dir = vim.fn.tempname()
+    vim.fn.mkdir(temp_dir, "p")
+    vim.env.COMMENTRY_INBOX_DIR = temp_dir
+    vim.env.COMMENTRY_EXECUTOR_HOST = nil
+    vim.env.EXECUTOR_HOST = nil
     package.loaded["commentry.diagnostics"] = nil
   end)
 
@@ -28,6 +41,11 @@ describe("commentry.diagnostics", function()
     vim.cmd = original_cmd
     vim.api.nvim_buf_set_lines = original_set_lines
     vim.api.nvim_open_win = original_open_win
+    vim.env.COMMENTRY_INBOX_DIR = original_inbox_dir
+    vim.env.COMMENTRY_EXECUTOR_HOST = original_commentry_host
+    vim.env.EXECUTOR_HOST = original_executor_host
+    vim.fn.delete(temp_dir, "rf")
+    package.loaded["commentry.diagnostics"] = nil
   end)
 
   it("dumps logging, inbox connection and Diffview state", function()
@@ -49,8 +67,20 @@ describe("commentry.diagnostics", function()
     assert.is_truthy(text:find("commentry.nvim diagnostics", 1, true))
     assert.is_truthy(text:find("log.level=info", 1, true))
     assert.is_truthy(text:find("inbox.executor=", 1, true))
+    assert.is_truthy(text:find("inbox.executor_host=default (executor_default)", 1, true))
     assert.is_truthy(text:find("runtime.commentry=", 1, true))
     assert.is_truthy(text:find("diffview.attached=true", 1, true))
+  end)
+
+  it("includes pinned Executor host and source in diagnostics dump", function()
+    vim.fn.writefile({ '{"version":1,"host":"https://executor.example.com"}' }, temp_dir .. "/host.json")
+    package.loaded["commentry.config"] = {}
+    package.loaded["commentry.log"] = { info = function() end }
+
+    local Diagnostics = require("commentry.diagnostics")
+    local text = Diagnostics.dump()
+
+    assert.is_truthy(text:find("inbox.executor_host=https://executor.example.com (file)", 1, true))
   end)
 
   it("opens diagnostics in a scratch buffer", function()
